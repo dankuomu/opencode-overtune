@@ -20,6 +20,7 @@ mod marks;
 pub mod persistent_pty;
 mod publish;
 pub mod pty;
+mod pty_worker;
 mod render_extract;
 mod selection;
 pub mod theme;
@@ -30,8 +31,8 @@ pub use ffi::GhosttyKey;
 pub use grapheme::Grapheme;
 pub use marks::CommandMark;
 pub use pty::{
-    MAX_PERSIST_SCROLLBACK, PersistedTerminal, RestoreState, SessionPersistHandle, SessionStatus,
-    StreamHandle, TerminalConfig, TerminalSession,
+    DEFAULT_SCROLLBACK_LINES, MAX_PERSIST_SCROLLBACK, PersistedTerminal, RestoreState,
+    SessionPersistHandle, SessionStatus, StreamHandle, TerminalConfig, TerminalSession,
 };
 pub use theme::{Rgb, TerminalTheme};
 pub use types::{

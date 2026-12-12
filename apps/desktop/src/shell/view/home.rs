@@ -1,7 +1,7 @@
 use super::*;
 use crate::session_menu::{Spot, Target};
 use opencode_i18n::t;
-use rune_kit::{ScrollBar, ScrollBarStyle};
+use rune_kit::{ButtonVariant, ScrollBar, ScrollBarStyle};
 
 pub(crate) mod fold;
 pub(crate) mod browse;
@@ -9,6 +9,7 @@ pub(crate) mod list;
 pub(crate) mod projects;
 mod search;
 mod servers;
+pub(crate) mod first_run;
 pub(crate) mod tip;
 
 pub(crate) use projects::home_projects_popover;
@@ -86,17 +87,52 @@ const PROJECTS_W: f32 = 256.0;
 const GRID_GAP: f32 = 32.0;
 const SESSIONS_MAX: f32 = 720.0;
 
+/// Quantizes `window` to the only values `home` observes: `Tier::of(w)` breakpoints (`MD`/`LG`)
+/// and `search::panel`'s `max_h` clamp (`min(320, 0.4 * h)`, saturated at `800 pt`).
+pub(super) fn quantize_window([w, h]: [f32; 2]) -> [f32; 2] {
+    let qw = if !w.is_finite() || w <= 0.0 {
+        0.0
+    } else if w >= LG {
+        LG
+    } else if w >= MD {
+        MD
+    } else {
+        1.0
+    };
+    let qh = if !h.is_finite() || h <= 0.0 { 0.0 } else { h.min(800.0) };
+    [qw, qh]
+}
+
+/// Untracked inputs shared between `home-region` and its nested `home-grid` region.
+pub(super) fn shared_stamp(s: &App, p: &Pal) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (
+        super::shell_region_stamp(p),
+        (super::project_servers_stamp(), crate::projects::home::store_version(), s.session_search.version()),
+        crate::plugin_host::ui::slots::slot_surfaces_version(s, opencode_plugin_spec::SlotName::HomeMain),
+        ["home-projects-scroll", "home-projects-menu-scroll", "home-search-list", "browse-projects-scroll"]
+            .map(|k| session_view::scroller::gutter(k) > 0.0),
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
 /// Home in the panel `panel` big, in a window `window` big (zeros when unknown: a story).
 pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32; 2]) -> El {
+    let local_disabled = s.live() && crate::servers::local_server_disabled();
+    if local_disabled && crate::servers::registry::visible(s).is_empty() {
+        return no_servers_connected_home(p);
+    }
     if s.project_navigation() { return browse::landing(s, p); }
     // One server that didn't answer shows the setup card, unless it answered HTTP 401 (`Signed out`);
-    // with several servers, Home lists them.
+    // with several servers, Home lists them. Skip for a disabled sidecar while switching to a remote.
     let sidecar_auth = crate::servers::health::is_unauthorized(&opencode_kit::servers::ServerKey::sidecar());
-    if crate::launch::offline(s) && !servers::grouped(s) && !sidecar_auth {
+    let switching_from_disabled_local = local_disabled && crate::servers::runtime::active(s).is_sidecar();
+    if crate::launch::offline(s) && !servers::grouped(s) && !sidecar_auth && !switching_from_disabled_local {
         return no_server_home(s, p);
     }
-    let selected = s.home_selected();
-    let panel = if panel_w > 0.0 { panel_w } else { 1280.0 / s.zoom.max(1e-3) - s.sidebar_shown_w() - 16.0 };
+    let panel = if panel_w > 0.0 { panel_w } else { 1280.0 / s.effective_zoom().max(1e-3) - s.sidebar_shown_w() - 16.0 };
     let window_w = if window[0] > 0.0 { window[0] } else { panel + s.sidebar_shown_w() + 16.0 };
     let window_h = if window[1] > 0.0 { window[1] } else { 800.0 };
     let tier = Tier::of(window_w);
@@ -108,12 +144,26 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     let grid_max = if scope { SCOPED_MAX } else { GRID_MAX };
     let grid_w = panel.min(grid_max) - 2.0 * pad;
     let column_w = if tier == Tier::Wide && !scope { (grid_w - PROJECTS_W - GRID_GAP).min(SESSIONS_MAX) } else { grid_w };
-    let sessions = sessions_column(s, p, selected, tier, scope, column_w, window_h);
-    let grid = match tier {
-        _ if scope => col().key("home-grid").w_full().max_w(SCOPED_MAX).px(pad).child(sessions),
-        Tier::Wide => row().key("home-grid").w_full().max_w(GRID_MAX).px(pad).gap(GRID_GAP).child(projects::column(s, p, selected, true, panel_h)).child(sessions),
-        Tier::Medium | Tier::Narrow => col().key("home-grid").w_full().max_w(GRID_MAX).px(pad).child(sessions),
-    };
+    // Isolate `home-grid` (projects column, search, grouped session rows) from raw `panel_w`
+    // above `grid_max`: wide-window sidebar toggles still update `gutter_end` on the outer
+    // scroller while reusing the entire `home-grid` subtree untouched.
+    let grid_inputs = (
+        shared_stamp(s, p),
+        tier as u8,
+        scope,
+        column_w.to_bits(),
+        if tier == Tier::Wide && !scope { panel_h.to_bits() } else { 0 },
+        320.0f32.min(window_h * 0.4).to_bits(),
+    );
+    let grid = rune::region_with("home-grid", grid_inputs, || {
+        let selected = s.home_selected();
+        let sessions = sessions_column(s, p, selected, tier, scope, column_w, window_h);
+        match tier {
+            _ if scope => col().key("home-grid").w_full().max_w(SCOPED_MAX).px(pad).child(sessions),
+            Tier::Wide => row().key("home-grid").w_full().max_w(GRID_MAX).px(pad).gap(GRID_GAP).child(projects::column(s, p, selected, true, panel_h)).child(sessions),
+            Tier::Medium | Tier::Narrow => col().key("home-grid").w_full().max_w(GRID_MAX).px(pad).child(sessions),
+        }
+    });
     // Out of the Tab order, as Desktop's `ScrollView` (`tabIndex={-1}`, opencode#65758): the items
     // inside take Tab focus, and a click still focuses it so the keys scroll it. No ring
     // (opencode#65690).
@@ -144,7 +194,7 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     if tier == Tier::Narrow && !project_scope {
         // `relative z-40 -mb-3 shrink-0 px-3 pt-3`.
         // Stacks over the Home scroller only, not over the shell's drawer scrim.
-        page = page.child(row().key("home-projects-bar").w_full().px(12.0).pt(12.0).mb(-12.0).child(projects::dropdown_trigger(s, p, selected)).paint_order(1));
+        page = page.child(row().key("home-projects-bar").w_full().px(12.0).pt(12.0).mb(-12.0).child(projects::dropdown_trigger(s, p, s.home_selected())).paint_order(1));
     }
     // The scroller takes what the dropdown and the foot leave; the provider tip floats over its foot (#64885).
     page = page.child(col().key("home-body").w_full().grow(1.0).shrink().min_h(0.0).child(scroller).children(tip::tip(s, p)));
@@ -228,10 +278,20 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         }
     }
     let filtering = s.settings.home_search() && !s.search.text.trim().is_empty();
-    if count == 0 && filtering && !s.home_search_loading() {
-        let query = s.search.text.trim();
-        list = list.child(text(t!("home.sessions.search.noResults", query = query)).key("home-search-empty").font(UI).color(p.muted).px(8.0).pt(24.0));
-    } else if count == 0 && !crate::launch::waiting(s) {
+    let project_loading = selected.is_some() && {
+        let (scope, _) = crate::home_search::HomeSearchHost::home_search_scope(s);
+        s.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.is_loading(&scope)
+    };
+    let waiting = crate::launch::waiting(s)
+        || (s.live()
+            && !crate::launch::offline(s)
+            && !matches!(s.launch.phase(crate::projects::home::server(s).as_str()), Some(crate::launch::Phase::Connected)));
+    if count == 0 && filtering {
+        if !s.home_search_loading() {
+            let query = s.search.text.trim();
+            list = list.child(text(t!("home.sessions.search.noResults", query = query)).key("home-search-empty").font(UI).color(p.muted).px(8.0).pt(24.0));
+        }
+    } else if count == 0 && !waiting && !project_loading {
         list = list.child(empty(p, can_create));
     }
     // The focused server's list phase (`load-machine.ts`): placeholder rows while it connects, a
@@ -283,7 +343,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
 
 fn new_session_row(p: &Pal, key: &'static str, px: f32, icon_color: Color, label_color: Color, label_font: TextStyle) -> El {
     row().key(key).role("button").label_static(t!("command.session.new")).h(28.0).px(px).gap(6.0).center_y().radius(6.0)
-        .hover(p.hover).press(p.pressed).on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx))
+        .hover(p.hover).press(p.pressed).preserve_focus_on_press(true).on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx))
         .child(icon(&ic::EDIT, 16.0).color(icon_color))
         .child(text(t!("command.session.new")).font(label_font).color(label_color))
 }
@@ -573,7 +633,10 @@ fn no_server_home(s: &App, p: &Pal) -> El {
                     tx.copy(SERVE_CMD);
                     s.mark_copied(copy_key, tx);
                 })
-                .child(crate::copied::glyph(s, copy_key, 14.0, p.icon_muted)),
+                .child({
+                    let _ = &*s.timeline_fx.copied;
+                    crate::copied::glyph(s, copy_key, 14.0, p.icon_muted)
+                }),
         );
 
     let mut retry = row()
@@ -592,6 +655,21 @@ fn no_server_home(s: &App, p: &Pal) -> El {
     if !checking {
         retry = retry.press(p.pressed).on_press(|s: &mut App, tx: &mut Tx| crate::launch::retry(s, tx));
     }
+
+    let kit = &crate::palette::kit(p);
+    let add_server = (!cfg!(target_arch = "wasm32")).then(|| {
+        crate::widgets::button(t!("dialog.server.add.button"), ButtonVariant::Neutral)
+            .icon(&ic::PLUS)
+            .on_press(|s: &mut App, tx: &mut Tx| crate::servers::dialog::open(s, None, tx))
+            .build(kit)
+            .key("no-server-add")
+    });
+    let disable_local = (local && crate::servers::has_local_server_slot()).then(|| {
+        crate::widgets::button(t!("rune.server.menu.disableLocal"), ButtonVariant::GhostMuted)
+            .on_press(|s: &mut App, tx: &mut Tx| s.set_disable_local_server(true, tx))
+            .build(kit)
+            .key("no-server-disable-local")
+    });
 
     let card = col()
         .key("no-server")
@@ -615,12 +693,50 @@ fn no_server_home(s: &App, p: &Pal) -> El {
                 ),
         )
         .children(local.then_some(cmd_row))
-        .child(row().w_full().child(retry));
+        .child(row().w_full().gap(8.0).center_y().child(retry).children(add_server).children(disable_local));
 
     // `connect-server`: a plain `overflow: auto` box's bar (`servers/connect/screen.css:5-7`).
     session_view::scroller::scroller("home").build::<App>(p, col().grow(1.0).w_full().clip_soft(0.0), col().key("home-content").w_full().center().px(24.0).pt(96.0).child(card))
 }
 
+fn no_servers_connected_home(p: &Pal) -> El {
+    let forced = crate::servers::local_server_forced_disabled();
+    let kit = &crate::palette::kit(p);
+    let add = crate::widgets::button(t!("dialog.server.add.button"), ButtonVariant::Contrast)
+        .icon(&ic::PLUS)
+        .on_press(|s: &mut App, tx: &mut Tx| crate::servers::dialog::open(s, None, tx))
+        .build(kit)
+        .key("no-servers-add");
+    let mut enable = crate::widgets::button(t!("rune.server.menu.enableLocal"), ButtonVariant::Neutral)
+        .disabled(forced)
+        .on_press(|s: &mut App, tx: &mut Tx| s.set_disable_local_server(false, tx))
+        .build(kit)
+        .key("no-servers-enable-local");
+    if forced {
+        enable = enable.help(t!("rune.settings.servers.localForcedDisabled"));
+    }
+    let desc = if forced { t!("rune.home.noServers.forcedDescription") } else { t!("rune.home.noServers.description") };
+    let card = col()
+        .key("no-servers-connected")
+        .w_full()
+        .max_w(460.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(10.0)
+        .fill(p.layer2)
+        .box_shadow(Pal::ring_out(p.ring))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text(t!("rune.home.noServers.title")).font(H2).color(p.text))
+                .child(text(desc).font(PROMPT).color(p.muted).wrap()),
+        )
+        .child(row().w_full().gap(8.0).center_y().child(add).child(enable));
+    session_view::scroller::scroller("home").build::<App>(p, col().grow(1.0).w_full().clip_soft(0.0), col().key("home-content").w_full().center().px(24.0).pt(96.0).child(card))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 mod no_server_story {
     use rune::{El, Play, col};
 

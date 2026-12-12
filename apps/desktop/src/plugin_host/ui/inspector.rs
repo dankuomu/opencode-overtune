@@ -4,6 +4,8 @@
 //! `opencode_kernel::Slot` registered by `PluginHostFeature` so `struct App` gains zero fields.
 //! Renders through `opencode_ui::widgets::sized_modal` with `DialogSize::Large`.
 
+use std::fmt::Write as _;
+
 use opencode_i18n::t;
 use opencode_ui::dialog::{DialogSize, TITLE};
 use opencode_ui::focus::FocusExt;
@@ -39,6 +41,7 @@ pub(crate) static PLUGIN_INSPECTOR: opencode_kernel::Slot<InspectorSlot> = openc
 pub enum SceneEval {
     #[default]
     Idle,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Pending { vm_logs: Vec<String>, repl: Vec<String> },
 }
 
@@ -79,14 +82,23 @@ pub enum InspectorEvent {
     TakeSceneEval,
 }
 
+pub struct SceneEvalRun {
+    pub plugin_id: String,
+    pub vm_logs: Vec<String>,
+    pub repl: Vec<String>,
+}
+
 pub enum InspectorEffect {
     OverlayOpened { return_focus: Option<String>, focus_repl: bool },
     OverlayClosed,
     Eval { plugin_id: String, source: String },
     ClearPluginLogs { plugin_id: String },
     ConsoleChanged,
-    RunSceneEvals { plugin_id: String, vm_logs: Vec<String>, repl: Vec<String> },
+    RunSceneEvals(Box<SceneEvalRun>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<InspectorEffect>() <= 56);
 
 /// Pure transition function for [`InspectorState`].
 pub fn step(state: &mut InspectorState, event: InspectorEvent) -> Vec<InspectorEffect> {
@@ -142,7 +154,11 @@ pub fn step(state: &mut InspectorState, event: InspectorEvent) -> Vec<InspectorE
             if let InspectorState::Open(session) = state
                 && let SceneEval::Pending { vm_logs, repl } = std::mem::take(&mut session.scene_eval)
             {
-                effects.push(InspectorEffect::RunSceneEvals { plugin_id: session.plugin_id.clone(), vm_logs, repl });
+                effects.push(InspectorEffect::RunSceneEvals(Box::new(SceneEvalRun {
+                    plugin_id: session.plugin_id.clone(),
+                    vm_logs,
+                    repl,
+                })));
             }
         }
     }
@@ -235,7 +251,8 @@ fn run_effects(app: &mut App, effects: Vec<InspectorEffect>, mut tx: Option<&mut
                 sync_console_version(app);
             }
             InspectorEffect::ConsoleChanged => {}
-            InspectorEffect::RunSceneEvals { plugin_id, vm_logs, repl } => {
+            InspectorEffect::RunSceneEvals(run) => {
+                let SceneEvalRun { plugin_id, vm_logs, repl } = *run;
                 if !ensure_plugin_running(app, &plugin_id) {
                     boot_builtin(app, &plugin_id);
                 }
@@ -306,7 +323,7 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         Some(lp) => inspector_card(p, lp, session),
         None => missing_card(p, &session.plugin_id),
     };
-    sized_modal("plugin-inspector", p, DialogSize::Large, Fit::Fixed, dialog_window(cx, *s.zoom), card)
+    sized_modal("plugin-inspector", p, DialogSize::Large, Fit::Fixed, dialog_window(cx, s.effective_zoom()), card)
 }
 
 fn dialog_shell(p: &Pal, label: String, inner: El) -> El {
@@ -583,7 +600,7 @@ fn log_row(p: &Pal, idx: usize, line: &console::Line) -> El {
 fn format_logs_for_copy(lines: &[console::Line], last_error: Option<&str>) -> String {
     let mut out = String::new();
     if let Some(err) = last_error {
-        out.push_str(&format!("[LAST ERROR]\n{err}\n"));
+        write!(out, "[LAST ERROR]\n{err}\n").ok();
     }
     for line in lines {
         let lvl = match line.level {
@@ -591,8 +608,11 @@ fn format_logs_for_copy(lines: &[console::Line], last_error: Option<&str>) -> St
             LogLevel::Warn => "WARN",
             LogLevel::Error => "ERROR",
         };
-        let count = if line.count > 1 { format!(" x{}", line.count) } else { String::new() };
-        out.push_str(&format!("[{lvl}{count}] {}\n", line.message));
+        write!(out, "[{lvl}").ok();
+        if line.count > 1 {
+            write!(out, " x{}", line.count).ok();
+        }
+        writeln!(out, "] {}", line.message).ok();
     }
     out
 }
@@ -638,6 +658,7 @@ fn repl_bar(p: &Pal, lp: &Plugin, session: &InspectorSession) -> El {
 
 // `--scene plugin-inspector`: opens Settings › Extensions › Plugins with the Plugin Inspector modal
 // live on the `browser` plugin, real console output, and a live evaluated REPL expression.
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("plugin-inspector", |s| {
         crate::open_scene(s);

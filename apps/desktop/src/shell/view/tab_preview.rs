@@ -31,10 +31,9 @@ use super::*;
 use card::{ANCHOR_GAP, W, card_body, resolve_card};
 use scroll::{ScrollGate, ScrollHoldEffect, ScrollHoldEvent, step_scroll_hold};
 
-pub(crate) use floating::{
-    PopupBridge, estimated_bytes, install, on_frame_drawn, on_visibility, on_window_focus,
-    trim_idle, wake_epoch,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use floating::{PopupBridge, install, on_frame_drawn, on_window_focus};
+pub(crate) use floating::{estimated_bytes, on_visibility, trim_idle, wake_epoch};
 pub(crate) use scroll::{ScrollSurface, watch_scroll};
 
 /// Diagnostic surface policy for the session-tab hover preview card.
@@ -203,8 +202,9 @@ pub struct Preview {
 fn resolved_anchor_key(id: &str, raw_anchor: &str, vertical: bool) -> String {
     // Beside a side tab, its top is the row's as drawn (`right-start` of the 28 tall trigger),
     // not the top of the slot that reaches half the gap above it.
-    if vertical && raw_anchor == format!("t-{id}") {
-        format!("{raw_anchor}-pill")
+    // Compares `t-{id}` in place (no `format!` probe) and builds the pill key at its exact size.
+    if vertical && raw_anchor.strip_prefix("t-") == Some(id) {
+        [raw_anchor, "-pill"].concat()
     } else {
         raw_anchor.to_owned()
     }

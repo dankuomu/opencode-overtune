@@ -6,14 +6,17 @@
 //! (`settings.search.focus`) focuses the field; Escape clears it, then leaves Settings. The same
 //! index answers the command palette's Settings results ([`palette`], [`reveal`]).
 
+use std::rc::Rc;
+
 use opencode_i18n::{key, t};
 use opencode_kit::servers::ServerKey;
 use opencode_ui::keymap::{self, Bind};
 use rune::{Icon, Key, KeyEvent, TextEdit, Tx};
 
-use crate::host::SettingsHost;
+use crate::host::{PluginSearchItem, SettingsHost};
 use crate::pages::{self, ExtensionsTab, Page};
 
+mod cache;
 mod view;
 
 pub use view::{field, results};
@@ -141,6 +144,16 @@ pub fn reveal_of(s: &dyn SettingsHost, target: &str) -> Option<bool> {
     }
 }
 
+/// Active search-reveal target and phase (`Some((target, lit))`, or `None` when idle) for
+/// invalidating memoized plugin Settings sections across `Idle -> Lit -> Fading -> Idle`.
+pub fn reveal_stamp(s: &dyn SettingsHost) -> Option<(&str, bool)> {
+    match &s.settings_pages().find.reveal {
+        Reveal::Lit { target, .. } => Some((target.as_str(), true)),
+        Reveal::Fading { target, .. } => Some((target.as_str(), false)),
+        Reveal::Idle => None,
+    }
+}
+
 /// Clears the search, as Escape or closing Settings does.
 pub fn clear(s: &mut dyn SettingsHost) {
     let find = &mut s.settings_pages_mut().find;
@@ -182,9 +195,29 @@ pub fn poll(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
 
 /// Every entry: the pages, then each page's rows, the plugins', the server and its projects.
 pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
+    cache::cached_index(s).entries.iter().map(|p| p.entry.clone()).collect()
+}
+
+/// Looks up one indexed entry by id from the cached Settings search index.
+pub fn find_by_id(s: &dyn SettingsHost, id: &str) -> Option<Entry> {
+    cache::find_by_id(s, id)
+}
+
+fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs) -> Vec<Entry> {
     let mut out = Vec::new();
+    let servers = &inputs.servers;
+    let selected = &inputs.selected;
+    let multiple = servers.len() > 1;
     for page in crate::shell::groups(s).into_iter().flatten() {
-        let label = crate::shell::label(s, &page);
+        let label = match &page {
+            Page::Plugin(id) => inputs
+                .plugin_pages
+                .iter()
+                .find(|p| p.id == *id)
+                .map_or_else(|| id.clone(), |p| p.title.clone()),
+            Page::Servers if multiple => t!("settings.tab.servers").to_owned(),
+            other => other.tab_label().to_owned(),
+        };
         let keywords = match page {
             Page::Shortcuts => "keybind keyboard hotkey",
             Page::About => "version license credits",
@@ -196,7 +229,8 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
             Page::Secrets => "env environment api key secret token",
             _ => "",
         };
-        out.push(entry(&page, &label, &label, None, keywords, "", true));
+        let id = format!("{}::{label}", page.id());
+        out.push(entry(id, &page, &label, &label, None, keywords, "", true));
     }
     let mut add = |page: Page, target: &str, title: opencode_i18n::Key, section: Option<opencode_i18n::Key>, description: Option<opencode_i18n::Key>, keywords: &str| {
         let text = |key: opencode_i18n::Key| opencode_i18n::I18N.text(key);
@@ -205,19 +239,11 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
             (_, Some(s)) => text(s).to_owned(),
             _ => page.label().to_owned(),
         };
-        let mut e = entry(&page, text(title), &where_, Some(target), keywords, description.map_or("", text), false);
-        e.id = format!("{}:{target}", page.id());
-        out.push(e);
+        let id = format!("{}:{target}", page.id());
+        out.push(entry(id, &page, text(title), &where_, Some(target), keywords, description.map_or("", text), false));
     };
     // A server's own rows are indexed only for the server its pages show, while they can load
     // (`canIndexServerSettings`).
-    let servers = pages::servers::inventory::list(s);
-    let selected = servers
-        .iter()
-        .find(|x| x.key == s.settings_pages().server.key)
-        .or_else(|| servers.first())
-        .cloned()
-        .unwrap_or_else(pages::servers::inventory::fallback_own);
     let new_nav = s.settings().new_navigation_enabled();
     let proto = !new_nav && s.settings().navigation_prototype();
     // Single-source switch and choice rows share titles, descriptions, keywords, and visibility
@@ -307,58 +333,66 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
         (ExtensionsTab::Plugins, "plugins", t!("settings.extensions.tab.plugins"), "extension gui built-in"),
         (ExtensionsTab::Skills, "skills", t!("settings.extensions.tab.skills"), ""),
     ] {
-        let mut e = entry(&Page::Extensions, title, Page::Extensions.label(), None, keywords, "", false);
-        e.id = format!("extensions:{id}");
+        let mut e = entry(format!("extensions:{id}"), &Page::Extensions, title, Page::Extensions.label(), None, keywords, "", false);
         e.subtab = Some(tab);
         out.push(e);
     }
     for b in keymap::all().iter().filter(|b| b.listed) {
-        let mut e = entry(&Page::Shortcuts, &b.title(), Page::Shortcuts.label(), Some(&format!("shortcut-{}", b.id)), "shortcut keybind", "", false);
-        e.id = format!("shortcut:{}", b.id);
-        out.push(e);
+        let target = format!("shortcut-{}", b.id);
+        out.push(entry(format!("shortcut:{}", b.id), &Page::Shortcuts, &b.title(), Page::Shortcuts.label(), Some(&target), "shortcut keybind", "", false));
     }
-    plugin_entries(s, &mut out);
-    let multiple = servers.len() > 1;
+    plugin_entries(s, &inputs.plugin_search, &mut out);
     for e in out.iter_mut().filter(|e| e.page.per_server() || e.target.as_deref() == Some("settings-shell")) {
         if multiple {
             e.owner = selected.name.clone();
             e.server = Some(selected.key.clone());
         }
     }
-    for server in &servers {
-        out.push(Entry {
-            id: format!("server:{}", server.key),
-            title: server.name.clone(),
-            where_: t!("settings.server.section.connection").into(),
-            owner: t!("settings.tab.servers").into(),
-            entity: true,
-            server: multiple.then(|| server.key.clone()),
-            ..entry(&Page::Servers, "", "", None, "", "", false)
-        });
+    for server in servers {
+        let mut e = entry(
+            format!("server:{}", server.key),
+            &Page::Servers,
+            &server.name,
+            t!("settings.server.section.connection"),
+            None,
+            "",
+            "",
+            false,
+        );
+        e.owner = t!("settings.tab.servers").into();
+        e.entity = true;
+        e.server = multiple.then(|| server.key.clone());
+        out.push(e);
     }
     // The projects of the server the pages show, once the window has read them.
-    if selected.availability.can_index() && s.active_server_key() == selected.key {
+    if selected.availability.can_index() && inputs.active_server_key == selected.key {
         for project in s.projects() {
             let name = pages::projects::name(project);
-            out.push(Entry {
-                id: format!("project:{}:{}", selected.key, project.directory),
-                title: name,
-                where_: t!("settings.tab.projects").into(),
-                owner: selected.name.clone(),
-                entity: true,
-                project: Some(project.directory.clone()),
-                target: Some(format!("project-{}", project.directory)),
-                server: multiple.then(|| selected.key.clone()),
-                ..entry(&Page::Projects, "", "", None, "", "", false)
-            });
+            let target = format!("project-{}", project.directory);
+            let mut e = entry(
+                format!("project:{}:{}", selected.key, project.directory),
+                &Page::Projects,
+                &name,
+                t!("settings.tab.projects"),
+                Some(&target),
+                "",
+                "",
+                false,
+            );
+            e.owner = selected.name.clone();
+            e.entity = true;
+            e.project = Some(project.directory.clone());
+            e.server = multiple.then(|| selected.key.clone());
+            out.push(e);
         }
     }
     out
 }
 
-fn entry(page: &Page, title: &str, where_: &str, target: Option<&str>, keywords: &str, description: &str, top: bool) -> Entry {
+#[allow(clippy::too_many_arguments)]
+fn entry(id: String, page: &Page, title: &str, where_: &str, target: Option<&str>, keywords: &str, description: &str, top: bool) -> Entry {
     Entry {
-        id: format!("{}:{}:{title}", page.id(), target.unwrap_or_default()),
+        id,
         title: title.to_owned(),
         description: description.to_owned(),
         keywords: keywords.to_owned(),
@@ -377,8 +411,8 @@ fn entry(page: &Page, title: &str, where_: &str, target: Option<&str>, keywords:
 
 /// What plugins declare: their manifests' `[[settings_search]]` rows (known before they load),
 /// their settings rows (Extensions › Plugins) and their pages' entries.
-fn plugin_entries(s: &dyn SettingsHost, out: &mut Vec<Entry>) {
-    for e in s.plugin_search_entries() {
+fn plugin_entries(s: &dyn SettingsHost, items: &[PluginSearchItem], out: &mut Vec<Entry>) {
+    for e in items {
         let (page, where_) = match e.page.as_str() {
             "general" => (Page::General, format!("{} / {}", Page::General.label(), e.owner)),
             "plugins" => (Page::Extensions, Page::Extensions.label().to_owned()),
@@ -389,9 +423,7 @@ fn plugin_entries(s: &dyn SettingsHost, out: &mut Vec<Entry>) {
             }
         };
         let top = matches!(page, Page::Plugin(_)) && e.id == e.page;
-        let mut x = entry(&page, &e.title, &where_, (!top).then_some(e.id.as_str()), &e.keywords, &e.description, top);
-        x.id = format!("plugin:{}:{}", e.owner, e.id);
-        out.push(x);
+        out.push(entry(format!("plugin:{}:{}", e.owner, e.id), &page, &e.title, &where_, (!top).then_some(e.id.as_str()), &e.keywords, &e.description, top));
     }
 }
 
@@ -410,6 +442,10 @@ const CUSTOM_ROWS: &[Row] = &[
     (Page::Appearance, "settings-terminal-font", key!("settings.general.row.terminalFont.title"), None, None, "terminal typeface"),
     (Page::Appearance, "settings-zoom", key!("settings.appearance.row.zoom.title"), None, None, "scale size text font larger bigger accessibility"),
     (Page::Appearance, "settings-text-renderer", key!("rune.textRendering.title"), None, Some(key!("rune.textRendering.description")), "font antialiasing smoothing windfoil directwrite cleartype retina"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (Page::Appearance, "settings-renderer", key!("rune.renderer.title"), None, Some(key!("rune.renderer.description")), "graphics gpu cpu software hardware acceleration memory remote desktop rdp vm restart"),
+    #[cfg(target_arch = "wasm32")]
+    (Page::Appearance, "settings-renderer", key!("rune.renderer.title"), None, Some(key!("rune.renderer.description.web")), "graphics gpu cpu software hardware acceleration memory webgpu canvas reload"),
     (Page::Servers, "settings-shell", key!("settings.general.row.shell.title"), None, Some(key!("settings.general.row.shell.description")), "bash zsh powershell"),
 ];
 
@@ -420,32 +456,45 @@ pub fn rank(query: &str, items: Vec<Entry>) -> Vec<Entry> {
     if value.is_empty() {
         return Vec::new();
     }
+    let mut title = String::new();
+    let mut primary = String::new();
+    let mut description = String::new();
+    let mut context = String::new();
     let mut scored: Vec<(Entry, u8)> = items
         .into_iter()
         .filter_map(|item| {
-            let tokens: Vec<&str> = value.split(' ').collect();
-            let title = normalize(&item.title);
-            let primary = normalize(&format!("{} {}", item.title, item.keywords));
-            let description = normalize(&item.description);
-            let context = normalize(&format!("{} {}", item.owner, if item.entity { "" } else { &item.where_ }));
-            let fuzzy = fuzzy(&value, &title);
-            let named = tokens.iter().any(|t| format!("{primary} {description}").contains(t));
-            if !named && !fuzzy {
+            title.clear();
+            normalize_into(&mut title, &item.title);
+            primary.clear();
+            primary.push_str(&title);
+            normalize_into(&mut primary, &item.keywords);
+            description.clear();
+            normalize_into(&mut description, &item.description);
+            let is_fuzzy = fuzzy(&value, &title);
+            let named = value.split(' ').any(|t| primary.contains(t) || description.contains(t));
+            if !named && !is_fuzzy {
                 return None;
             }
-            let all = |hay: &str| tokens.iter().all(|t| hay.contains(t));
+            let all_in = |hay: &str| value.split(' ').all(|t| hay.contains(t));
             let score = if title == value {
                 5
-            } else if all(&title) {
+            } else if all_in(&title) {
                 4
-            } else if all(&primary) {
+            } else if all_in(&primary) {
                 3
-            } else if all(&format!("{primary} {description} {context}")) {
-                2
-            } else if fuzzy {
-                1
             } else {
-                0
+                context.clear();
+                normalize_into(&mut context, &item.owner);
+                if !item.entity {
+                    normalize_into(&mut context, &item.where_);
+                }
+                if value.split(' ').all(|t| primary.contains(t) || description.contains(t) || context.contains(t)) {
+                    2
+                } else if is_fuzzy {
+                    1
+                } else {
+                    0
+                }
             };
             (score > 0).then_some((item, score))
         })
@@ -460,8 +509,27 @@ fn fuzzy(query: &str, title: &str) -> bool {
     opencode_search::model_search::score(query, &[title]).is_some_and(|s| s >= 18 * len)
 }
 
+fn normalize_into(out: &mut String, value: &str) {
+    for word in value.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.is_ascii() {
+            let start = out.len();
+            out.push_str(word);
+            out[start..].make_ascii_lowercase();
+        } else {
+            for ch in word.chars() {
+                out.extend(ch.to_lowercase());
+            }
+        }
+    }
+}
+
 fn normalize(value: &str) -> String {
-    value.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::new();
+    normalize_into(&mut out, value);
+    out
 }
 
 /// A result's group (`category`): Pages, Settings, Projects or Servers.
@@ -488,17 +556,8 @@ fn category_label(group: &str) -> &'static str {
 }
 
 /// The results as shown: the first 60, each group's together in the order they first rank.
-fn shown(s: &dyn SettingsHost) -> (Vec<Entry>, bool) {
-    let all = rank(&s.settings_pages().find.query.text, index(s));
-    let more = all.len() > SHOWN;
-    let top: Vec<Entry> = all.into_iter().take(SHOWN).collect();
-    let mut order: Vec<&'static str> = Vec::new();
-    for e in &top {
-        if !order.contains(&category(e)) {
-            order.push(category(e));
-        }
-    }
-    (order.into_iter().flat_map(|c| top.iter().filter(move |e| category(e) == c).cloned()).collect(), more)
+fn shown(s: &dyn SettingsHost) -> (Rc<[Entry]>, bool) {
+    cache::shown_cached(s)
 }
 
 /// Opens result `e`: its page, its row scrolled to the middle and lit.
@@ -532,6 +591,8 @@ fn reveal_entry(s: &mut dyn SettingsHost, e: &Entry, tx: &mut Tx) {
     }
     if s.settings_pages().page != e.page || moved {
         pages::show_page(s, e.page.clone());
+    } else if s.settings_open() {
+        s.wake_settings_plugins();
     }
     if let Some(tab) = e.subtab {
         s.settings_pages_mut().tab = tab;
@@ -553,7 +614,13 @@ fn reveal_entry(s: &mut dyn SettingsHost, e: &Entry, tx: &mut Tx) {
 /// The command palette's Settings results for `query` (VP-09): the same index and ranking as
 /// the rail, at most `max`.
 pub fn palette(s: &dyn SettingsHost, query: &str, max: usize) -> Vec<Entry> {
-    rank(query, index(s)).into_iter().take(max).collect()
+    cache::rank_cached(s, query, max, |_| true)
+}
+
+/// Command-palette Settings results (excluding server/project entities and shortcut rows),
+/// filtered before fuzzy scoring and sorting.
+pub fn palette_settings(s: &dyn SettingsHost, query: &str) -> Vec<Entry> {
+    cache::rank_cached(s, query, usize::MAX, |e| !e.entity && !e.id.starts_with("shortcut:"))
 }
 
 /// The field's and results' keys: ↑↓ light a result, Enter opens it, Escape clears the query;

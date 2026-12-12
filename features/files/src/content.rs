@@ -5,7 +5,7 @@
 //! session is off screen isn't read when it changes, only marked stale (`Outdated`), and reads
 //! when its session shows.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -13,6 +13,7 @@ use opencode_code_view::prepared::{Prepared, Prior};
 use opencode_kit::client::Server;
 use rune::Waker;
 use rune::time::Instant;
+use rustc_hash::FxHashMap;
 
 use super::data::{FilePayload, fetch_live_file_payload};
 use super::{delimited, html};
@@ -91,6 +92,8 @@ pub(crate) fn step(state: Option<Read>, event: ReadEvent, next: u64) -> (Option<
 /// A read's answer, made ready on its worker.
 pub(crate) enum Body {
     Text(Prepared),
+    /// A Markdown file with its structure/virtualization plan precomputed off the UI thread.
+    Markdown(Prepared, Box<super::markdown::PrebuiltPlan>),
     /// An SVG: its source, byte length, and optional pre-queued decode handle (omitted when
     /// opened in forced source mode so huge SVGs never rasterize eagerly).
     Svg { text: Prepared, len: usize, image: Option<rune::Image> },
@@ -109,6 +112,7 @@ pub(crate) enum Body {
 impl Body {
     /// Everything proportional to the file's size happens here, off the UI thread.
     fn prepare(
+        sid: &str,
         path: &str,
         payload: FilePayload,
         find: Option<String>,
@@ -120,6 +124,12 @@ impl Body {
                 let len = text.len();
                 let image = image_cache.map(|c| c.load(Arc::<[u8]>::from(text.as_bytes())));
                 Body::Svg { text: Prepared::new(text, find, prior), len, image }
+            }
+            FilePayload::Text(text)
+                if super::markdown::is_markdown(path) && text.len() <= super::markdown::RENDER_LIMIT =>
+            {
+                let plan = super::markdown::precompute_plan(sid, path, &text);
+                Body::Markdown(Prepared::new(text, find, prior), Box::new(plan))
             }
             FilePayload::Text(text) => Body::Text(Prepared::new(text, find, prior)),
             FilePayload::Html { source, document } => Body::Html(Prepared::new(source, find, prior), document),
@@ -159,7 +169,7 @@ pub(crate) struct Landed {
 
 /// Every file's reads in this window.
 pub struct Reads {
-    states: HashMap<(String, String), Read>,
+    states: FxHashMap<(String, String), Read>,
     next: u64,
     sender: Sender<Landed>,
     landed: Receiver<Landed>,
@@ -169,7 +179,7 @@ pub struct Reads {
 impl Default for Reads {
     fn default() -> Self {
         let (sender, landed) = channel();
-        Self { states: HashMap::new(), next: 0, sender, landed, waker: None }
+        Self { states: FxHashMap::default(), next: 0, sender, landed, waker: None }
     }
 }
 
@@ -180,14 +190,27 @@ impl Reads {
 
     fn step(&mut self, sid: &str, path: &str, event: ReadEvent) -> ReadEffect {
         let key = (sid.to_owned(), path.to_owned());
-        let (state, effect) = step(self.states.get(&key).copied(), event, self.next + 1);
+        let entry = self.states.entry(key);
+        let cur = match &entry {
+            Entry::Occupied(e) => Some(*e.get()),
+            Entry::Vacant(_) => None,
+        };
+        let (state, effect) = step(cur, event, self.next + 1);
         if matches!(effect, ReadEffect::Start { .. } | ReadEffect::ShowThenStart { .. }) {
             self.next += 1;
         }
-        match state {
-            Some(s) => self.states.insert(key, s),
-            None => self.states.remove(&key),
-        };
+        match (entry, state) {
+            (Entry::Occupied(mut e), Some(s)) => {
+                e.insert(s);
+            }
+            (Entry::Vacant(v), Some(s)) => {
+                v.insert(s);
+            }
+            (Entry::Occupied(e), None) => {
+                e.remove();
+            }
+            (Entry::Vacant(_), None) => {}
+        }
         effect
     }
 
@@ -231,7 +254,16 @@ impl Reads {
     }
 
     pub fn running(&self, sid: &str, path: &str) -> bool {
-        matches!(self.states.get(&(sid.to_owned(), path.to_owned())), Some(Read::Reading { .. }))
+        if !self.has_active() {
+            return false;
+        }
+        if self.states.len() <= 32 {
+            self.states
+                .iter()
+                .any(|((s, p), r)| s == sid && p == path && matches!(r, Read::Reading { .. }))
+        } else {
+            matches!(self.states.get(&(sid.to_owned(), path.to_owned())), Some(Read::Reading { .. }))
+        }
     }
 
     /// True when any file read is currently in flight on a background worker.
@@ -294,7 +326,7 @@ impl Reads {
                 }
             };
             let fetched = Instant::now();
-            let body = Body::prepare(&path, payload, find, prior, image_cache);
+            let body = Body::prepare(&sid, &path, payload, find, prior, image_cache);
             let times = [started, fetched, Instant::now()];
             if sender.send(Landed { sid, path, attempt, body, times }).is_ok()
                 && let Some(w) = waker

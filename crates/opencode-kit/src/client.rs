@@ -16,6 +16,7 @@ use crate::model::{self, Delivery, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
 mod automations;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod browser_rpc;
 mod downloads;
 pub(crate) mod http;
@@ -26,6 +27,7 @@ mod machine_files;
 pub mod mcp;
 mod media;
 mod mentions;
+pub use media::MAX_MEDIA_BYTES;
 #[cfg(not(target_arch = "wasm32"))]
 pub use media::TempMediaFile;
 mod output_head;
@@ -40,6 +42,8 @@ pub mod rewrite;
 mod secrets;
 mod sse;
 #[cfg(not(target_arch = "wasm32"))]
+mod sse_reactor;
+#[cfg(not(target_arch = "wasm32"))]
 mod streams;
 mod upload;
 #[cfg(target_arch = "wasm32")]
@@ -49,7 +53,7 @@ mod worker;
 
 pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
 pub use downloads::{export_filename, save_download, set_download_dir};
-pub use hub::{EventHub, HUB_AT, connect_workers, heard_at, try_coalesce_delta};
+pub use hub::{CoalesceOutcome, EventHub, EventReceiver, EventTryIter, HUB_AT, connect_workers, heard_at, try_coalesce_delta, try_coalesce_stream_event};
 pub use ids::{message_id, session_id};
 pub use jobs::{JobEndpoint, is_job_endpoint_unsupported};
 pub use machine_files::{MachineFileTicket, machine_file_route};
@@ -61,7 +65,7 @@ pub use streams::verify as verify_streams;
 #[cfg(target_arch = "wasm32")]
 pub fn verify_streams() {}
 pub use upload::UploadError;
-pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
+pub use wire::{EventLocation, FlagsOutcome, Incoming, PreparedToolEvent, Request, Ticket, TicketKind, Write};
 pub use worker::{SESSION_INDEX_LIMIT, SESSION_INDEX_PATH, connect, connect_with_idle};
 
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";
@@ -150,6 +154,9 @@ pub struct Server {
     /// Its files aren't this machine's even on a loopback address (a WSL distro's server, an SSH
     /// tunnel), as Desktop treats a contributed server.
     pub(crate) remote_files: bool,
+    /// Optional server scope key (`ServerKey`) for per-server project/worktree/VCS metadata
+    /// isolation across worker threads.
+    pub(crate) scope: Option<std::sync::Arc<str>>,
     /// Every request's connections, kept alive between them ([`http::agent_for`]), made on the
     /// first request ([`Server::agent`]) and shared across clones with the same `base` and `auth`.
     /// Records the `base` it was initialized for so mutating `pub base` never reuses a mismatched
@@ -159,7 +166,7 @@ pub struct Server {
 
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Server").field("base", &self.base).finish_non_exhaustive()
+        f.debug_struct("Server").field("base", &crate::servers::redact_url_userinfo(&self.base)).finish_non_exhaustive()
     }
 }
 
@@ -188,26 +195,45 @@ impl Server {
             .ok()
             .or_else(|| crate::local_service::password_for_base(&clean));
         let auth = password
-            .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
             .map(|p| format!("Basic {}", base64(format!("opencode:{p}").as_bytes())));
-        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth, media_refs: false, remote_files: false, scope: None }
     }
 
     /// `base` with no password (not even the environment's), for a caller that brings its own.
     pub fn anonymous(base: &str) -> Server {
         let clean = base.trim_end_matches('/').to_owned();
-        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth: None, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth: None, media_refs: false, remote_files: false, scope: None }
     }
 
-    /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
-    pub fn with_password(mut self, password: &str) -> Server {
-        let next = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
+    /// Binds this connection to server scope `scope` (typically `ServerKey::as_str()`) so
+    /// off-thread project/worktree/VCS metadata stays isolated per server.
+    pub fn with_scope(mut self, scope: impl AsRef<str>) -> Server {
+        let s = scope.as_ref();
+        self.scope = (!s.is_empty()).then(|| std::sync::Arc::from(s));
+        self
+    }
+
+    /// Server scope key for per-server project/worktree/VCS metadata isolation.
+    pub fn project_scope(&self) -> &str {
+        self.scope.as_deref().unwrap_or(crate::servers::ServerKey::SIDECAR)
+    }
+
+    /// Uses HTTP Basic credentials (`username`, defaulting to `"opencode"` when absent or empty,
+    /// and `password`) in place of any credentials `new` found.
+    pub fn with_basic_auth(mut self, username: Option<&str>, password: &str) -> Server {
+        let user = username.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("opencode");
+        let next = (!password.is_empty()).then(|| format!("Basic {}", base64(format!("{user}:{password}").as_bytes())));
         if self.auth != next {
             self.auth = next;
             self.agent = std::sync::Arc::new(std::sync::OnceLock::new());
         }
         self
+    }
+
+    /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
+    pub fn with_password(self, password: &str) -> Server {
+        self.with_basic_auth(None, password)
     }
 
     /// The `Authorization` header value this connection sends, if any.
@@ -554,25 +580,14 @@ impl Server {
 
     /// Lists the server's non-archived projects (`GET /api/project`).
     pub fn projects(&self) -> Result<Vec<model::Project>, WireError> {
-        self.get("/api/project").map(|v| model::parse_projects(&v))
+        self.get("/api/project")
+            .map(|v| crate::project::with_project_scope(self.project_scope(), || model::parse_projects(&v)))
     }
 
     /// Every direct subagent session of `session`, newest first, in pages of 200 (Desktop's
     /// `listChildren`).
     pub fn children(&self, session: &str) -> Result<Vec<model::SessionInfo>, WireError> {
-        const PAGE: usize = 200;
-        let mut out = Vec::new();
-        let mut path = format!("/api/session?parentID={}&order=desc&limit={PAGE}", encode_component(session));
-        loop {
-            let page = self.get(&path)?;
-            let sessions = model::parse_sessions(&page);
-            let full = sessions.len() >= PAGE;
-            out.extend(sessions);
-            match page["cursor"]["next"].as_str() {
-                Some(next) if full => path = format!("/api/session?cursor={}&limit={PAGE}", encode_component(next)),
-                _ => return Ok(out),
-            }
-        }
+        self.fetch_children(session)
     }
 
     /// Registers `directory` as a project on the server and returns its resolved location and the

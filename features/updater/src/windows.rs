@@ -35,6 +35,9 @@
 
 pub(super) mod bundle;
 pub(super) mod receipt;
+mod sweep;
+
+pub(super) use sweep::sweep_post_apply;
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -42,9 +45,9 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::engine::{self, Engine, Facts};
+use super::engine::{self, DeltaBase, Engine, Facts};
 use super::feed;
-use super::platform::Platform;
+use super::platform::{Platform, Report, StagePhase};
 use super::protocol::Target;
 
 pub const EXE: &str = "opencode-desktop.exe";
@@ -54,6 +57,8 @@ pub const EXE: &str = "opencode-desktop.exe";
 /// Artifact Signing gives OpenCode's and Hex's Windows builds too. The release workflow's
 /// `verify-windows` job reads it from here.
 pub const EXPECTED_PUBLISHER: &str = "Anomaly Innovations, Inc https://anoma.ly/";
+
+pub use authenticode::ACCEPTED_PUBLISHERS;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -110,8 +115,11 @@ pub fn platform(exe: &Path, version: &str, build_channel: &str, updates: PathBuf
     }
     let root = exe.parent()?.to_path_buf();
     let owned = owned(&root, &trust);
-    sweep(&root, &updates);
+    if !root.join(EXE).is_file() {
+        sweep::repair_interrupted(&root);
+    }
     let _ = receipt::at(&root);
+    sweep::sweep(&root, &updates, version, None);
     let facts = Facts { version: version.to_owned(), channel: feed::feed_channel(), service, updates };
     let args = rune::tooling::without_relaunch_drops(std::env::args_os().skip(1).collect());
     Some(Windows { engine: Engine::new(facts), version: version.to_owned(), root, trust, owned, staged: Mutex::new(None), args })
@@ -159,11 +167,11 @@ fn release_signed(exe: &Path, build_channel: &str) -> bool {
     }
     let started = rune::time::Instant::now();
     let signer = authenticode::embedded_signer(exe);
-    if signer.as_deref() == Some(EXPECTED_PUBLISHER) {
+    if signer.as_deref().is_some_and(|name| authenticode::publisher_matches(name, EXPECTED_PUBLISHER)) {
         return true;
     }
     let found = signer.map_or_else(|| "no trusted signature".to_owned(), |s| format!("signed by {s}"));
-    log(&format!("updater: off: this build isn't signed by {EXPECTED_PUBLISHER} ({found}, read in {} µs)", started.elapsed().as_micros()));
+    log(&format!("updater: off: this build requires one of {} ({found}, read in {} µs)", ACCEPTED_PUBLISHERS.join(" or "), started.elapsed().as_micros()));
     false
 }
 
@@ -173,6 +181,15 @@ impl Platform for Windows {
     }
 
     fn check(&self) -> Result<Option<super::machine::Target>, String> {
+        // Re-sweep on checks too so bundles deferred while a post-update helper was still
+        // retiring `.old-*` at launch (or transiently locked by a scanner) are reclaimed.
+        let active_staged = self.staged.lock().ok().and_then(|s| s.as_ref().map(|st| (st.dir.clone(), st.version.clone())));
+        sweep::sweep(
+            &self.root,
+            &self.engine.facts.updates,
+            &self.version,
+            active_staged.as_ref().map(|(d, v)| (d.as_path(), v.as_str())),
+        );
         // A racing launch can own the workspace on the old image. That process must never
         // replace the newer tree it is no longer running from, even on an offline check.
         if let Some(installed) = receipt::at(&self.root)
@@ -189,7 +206,7 @@ impl Platform for Windows {
         Ok(Some(super::machine::Target::Restart(version)))
     }
 
-    fn stage(&self, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+    fn stage(&self, report: Report<'_>) -> Result<(), String> {
         let found = self.engine.found().ok_or_else(|| "No update to download".to_owned())?;
         let matched_staged = std::iter::once(&found.target)
             .chain(found.fallback.as_ref())
@@ -197,42 +214,81 @@ impl Platform for Windows {
         if let Some((sha256, staged_dir)) = matched_staged {
             self.verify_quick(&staged_dir)?;
             first_start(&staged_dir.join(EXE));
-            *self.staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(Staged { version: found.version, sha256, dir: staged_dir });
+            let (keep, keep_ver) = (staged_dir.clone(), found.version.clone());
+            let previous = self.staged.lock().unwrap_or_else(|e| e.into_inner()).replace(Staged { version: found.version, sha256, dir: staged_dir });
+            // Retire any superseded stage from earlier in this session outside the mutex.
+            if let Some(prev) = previous && prev.dir != keep {
+                bundle::retire_retrying(&prev.dir).ok();
+            }
+            sweep::sweep(&self.root, &self.engine.facts.updates, &self.version, Some((&keep, &keep_ver)));
             return Ok(());
         }
-        if let Ok(staged) = self.staged.lock()
-            && let Some(st) = staged.as_ref()
-            && found.matches_sha256(&st.sha256)
-            && st.dir.join(EXE).is_file()
+        // Only metadata is read under the guard; disk checks run once the mutex is free.
+        let in_mem = self.staged.lock().ok().and_then(|slot| {
+            let st = slot.as_ref()?;
+            Some((st.version.clone(), st.sha256.clone(), st.dir.clone()))
+        });
+        if let Some((_, sha256, dir)) = &in_mem
+            && found.matches_sha256(sha256)
+            && dir.join(EXE).is_file()
         {
             return Ok(());
         }
+        let persisted_base = receipt::staged().and_then(|r| {
+            let path = r.staged_path(&self.root);
+            (bundle::matches_id(&path, &r.bundle) && self.verify_quick(&path).is_ok())
+                .then_some((r.sha256, r.version, path))
+        });
+        let preferred_base = in_mem
+            .filter(|(_, _, dir)| dir.join(EXE).is_file())
+            .map(|(version, sha256, dir)| (sha256, version, dir))
+            .or(persisted_base);
+        let delta_base = preferred_base
+            .as_ref()
+            .map(|(sha256, version, root)| DeltaBase { sha256, version, root });
         check_replaceable(&self.root)?;
-        let staged = self.engine.stage_found(&found, |target, patch| {
+        let staged = self.engine.stage_found(&found, delta_base, &self.root, |target, delta| {
             self.stage_in_dir(&found.version, target, |download, unpack| {
-                if let Some(patch) = patch {
-                    self.engine.download_and_apply_delta(&found.version, patch, target, &self.root, (download, unpack), progress, |app| {
-                        self.verify(app)?;
-                        self.verify_reconstructed_version(app, &found.version)
-                    })?;
+                if let Some((patch, source_dir)) = delta {
+                    self.engine.download_and_apply_delta(
+                        &found.version,
+                        patch,
+                        target,
+                        source_dir,
+                        unpack,
+                        None,
+                        report,
+                        |app| {
+                            self.verify(app)?;
+                            self.verify_reconstructed_version(app, &found.version)
+                        },
+                    )?;
                     Ok(unpack.to_path_buf())
                 } else {
-                    self.engine.download_and_unpack_archive(&found.version, target, (download, unpack), false, progress, unpack_zip)?;
+                    self.engine.download_and_unpack_archive(&found.version, target, (download, unpack), false, report, unpack_zip)?;
                     let app = locate(unpack)?;
+                    report(StagePhase::Verifying, 0, 0);
                     self.verify(&app)?;
                     Ok(app)
                 }
             })
         })?;
         log(&format!("updater: {} staged in {}", staged.version, staged.dir.display()));
-        if let Ok(mut slot) = self.staged.lock() {
-            *slot = Some(staged);
+        let (keep, keep_ver) = (staged.dir.clone(), staged.version.clone());
+        let previous = self.staged.lock().ok().and_then(|mut slot| slot.replace(staged));
+        if let Some(prev) = previous && prev.dir != keep {
+            bundle::retire_retrying(&prev.dir).ok();
         }
+        sweep::sweep(&self.root, &self.engine.facts.updates, &self.version, Some((&keep, &keep_ver)));
         Ok(())
     }
 
     fn install(&self) -> Result<(), String> {
         self.hand_off(true)
+    }
+
+    fn supports_install_on_quit(&self) -> bool {
+        self.owned
     }
 
     /// Opt-in install-on-quit (`packages/gui-plugins/src/updater/platform.ts`, `opencode#66501`).
@@ -296,7 +352,10 @@ impl Windows {
                 return Err(format!("could not stage the update: stage path {} already exists", dest.display()));
             }
             std::fs::rename(&app, &dest).map_err(|e| format!("could not stage the update: {e}"))?;
-            receipt::stage(&dest, version, &target.sha256)?;
+            if let Err(e) = receipt::stage(&self.root, &dest, version, &target.sha256) {
+                bundle::retire_retrying(&dest).ok();
+                return Err(e);
+            }
             flush(&dest);
             first_start(&dest.join(EXE));
             Ok(Staged { version: version.to_owned(), sha256: target.sha256.clone(), dir: dest })
@@ -362,10 +421,10 @@ impl Windows {
         for file in &files {
             let name = file.strip_prefix(app).unwrap_or(file).display().to_string();
             match (authenticode::signer(file), &self.trust) {
-                (Ok(signer), _) if signer == EXPECTED_PUBLISHER => {}
+                (Ok(signer), _) if authenticode::publisher_matches(&signer, EXPECTED_PUBLISHER) => {}
                 (Ok(signer), Trust::Anything) => log(&format!("updater: {name} is signed by {signer}; allowed from a local feed")),
                 (Err(e), Trust::Anything) => log(&format!("updater: {name}: {e}; allowed from a local feed")),
-                (Ok(signer), Trust::Publisher) => return Err(format!("{name} is signed by {signer}, not {EXPECTED_PUBLISHER}")),
+                (Ok(signer), Trust::Publisher) => return Err(format!("{name} is signed by {signer}; expected {}", ACCEPTED_PUBLISHERS.join(" or "))),
                 (Err(e), Trust::Publisher) => return Err(format!("the update couldn't be verified: {name}: {e}")),
             }
         }
@@ -388,8 +447,12 @@ impl Windows {
         self.verify_quick(&dir)?;
         rune::marks::mark("update.handoff.verified");
         // The swap replaces the whole folder, so the setup's receipt goes into the next version.
-        if self.root.join(win_install::RECEIPT).is_file() {
-            std::fs::copy(self.root.join(win_install::RECEIPT), dir.join(win_install::RECEIPT)).map_err(|e| format!("could not carry the install receipt: {e}"))?;
+        let receipt_src = self.root.join(win_install::RECEIPT);
+        match std::fs::copy(&receipt_src, dir.join(win_install::RECEIPT)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && receipt_src.is_dir() => {}
+            Err(e) => return Err(format!("could not carry the install receipt: {e}")),
         }
         rune::marks::mark("update.handoff.receipt");
         let updates = &self.engine.facts.updates;
@@ -445,7 +508,7 @@ impl Windows {
             return Err(format!("the staged update lost {}", exe.display()));
         }
         match (authenticode::signer(&exe), &self.trust) {
-            (Ok(signer), Trust::Publisher) if signer != EXPECTED_PUBLISHER => Err(format!("the staged update is signed by {signer}, not {EXPECTED_PUBLISHER}")),
+            (Ok(signer), Trust::Publisher) if !authenticode::publisher_matches(&signer, EXPECTED_PUBLISHER) => Err(format!("the staged update is signed by {signer}; expected {}", ACCEPTED_PUBLISHERS.join(" or "))),
             (Err(e), Trust::Publisher) => Err(format!("the staged update couldn't be verified: {e}")),
             _ => Ok(()),
         }
@@ -550,12 +613,23 @@ fn unpack_zip(zip: &Path, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// True when `entry` is a directory (following symlinks/junctions to match `Path::is_dir`),
+/// reading `WIN32_FIND_DATAW` with zero extra syscalls for non-link entries.
+fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|ft| if ft.is_symlink() { entry.path().is_dir() } else { ft.is_dir() })
+}
+
 /// The unpacked install folder: the archive's root, or its one folder.
 fn locate(unpacked: &Path) -> Result<PathBuf, String> {
     if unpacked.join(EXE).is_file() {
         return Ok(unpacked.to_path_buf());
     }
-    let dirs: Vec<PathBuf> = std::fs::read_dir(unpacked).map_err(|e| format!("could not read unpacked dir: {e}"))?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let dirs: Vec<PathBuf> = std::fs::read_dir(unpacked)
+        .map_err(|e| format!("could not read unpacked dir: {e}"))?
+        .flatten()
+        .filter(entry_is_dir)
+        .map(|e| e.path())
+        .collect();
     match dirs.as_slice() {
         [one] if one.join(EXE).is_file() => Ok(one.clone()),
         _ => Err(format!("the update archive has no {EXE}")),
@@ -566,105 +640,14 @@ fn locate(unpacked: &Path) -> Result<PathBuf, String> {
 fn binaries(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            binaries(&p, out);
-        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("dll")) {
-            out.push(p);
-        }
-    }
-}
-
-/// Clears what an earlier update left: the previous version's folder, unfinished unpacks and
-/// downloads, and the helper's links or copies.
-fn sweep(root: &Path, updates: &Path) {
-    repair_interrupted(root);
-    let mut helper_running = false;
-    if let Ok(entries) = std::fs::read_dir(updates) {
-        for e in entries.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.strip_prefix("download-").and_then(parse_pid_prefix).is_some_and(bundle::process_gone) {
-                std::fs::remove_dir_all(e.path()).ok();
-            } else if let Some(rest) = n.strip_prefix("opencode-update-helper-") {
-                // A helper's copy can't be removed while it runs. A hard-linked helper can (its
-                // file has another name, the staged executable's), so the app it waits on, the
-                // pid in its name, stands for it, and its link stays until that app is gone.
-                let waiting = rest.strip_suffix(".exe").and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| pid != std::process::id() && !bundle::process_gone(pid));
-                if waiting || std::fs::remove_file(e.path()).is_err() {
-                    helper_running = true;
-                }
+        if entry_is_dir(&e) {
+            binaries(&e.path(), out);
+        } else {
+            let name = e.file_name();
+            if Path::new(&name).extension().is_some_and(|x| x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("dll")) {
+                out.push(e.path());
             }
         }
-    }
-    let root_intact = root.join(EXE).is_file();
-    let name = dir_name(root);
-    let keep_ready = receipt::staged()
-        .and_then(|st| st.staged_path(root).file_name().map(|n| n.to_string_lossy().into_owned()));
-    if let Some(parent) = root.parent()
-        && let Ok(entries) = std::fs::read_dir(parent)
-    {
-        let (old_prefix, staging_prefix, ready_prefix) = (format!(".{name}.old-"), format!(".{name}.staging-"), format!(".{name}.ready-"));
-        let entries: Vec<(String, PathBuf)> = entries.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
-        let swap_in_progress = entries
-            .iter()
-            .any(|(n, _)| n.strip_prefix(&old_prefix).and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| !bundle::process_gone(pid)));
-        for (n, path) in &entries {
-            if root_intact && n.strip_prefix(&old_prefix).and_then(|p| p.parse::<u32>().ok()).is_some_and(bundle::process_gone)
-                || n.strip_prefix(&staging_prefix).and_then(parse_pid_prefix).is_some_and(bundle::process_gone)
-            {
-                // A locked image does not protect the assets beside it. Never remove even one
-                // entry on a refusal; another launch tries again. Stages belong to their helper.
-                bundle::retire(path).ok();
-            } else if root_intact
-                && !swap_in_progress
-                && !helper_running
-                && let Some(rest) = n.strip_prefix(&ready_prefix)
-                && keep_ready.as_deref().is_none_or(|k| !k.eq_ignore_ascii_case(n))
-            {
-                // Reclaim orphaned `.ready-*` folders from skipped releases (matching official
-                // `installer.nsh:152-215` `removeStagedUpdates`), keeping any stage owned by a
-                // still-living process (including another profile sharing this install root).
-                let live_owner = rest.split_once('-').and_then(|(_, tail)| parse_pid_prefix(tail))
-                    .is_some_and(|pid| pid == std::process::id() || !bundle::process_gone(pid));
-                if !live_owner {
-                    bundle::retire(path).ok();
-                }
-            }
-        }
-    }
-}
-
-/// If a non-transacted helper was killed in the window after moving `root` to `.old-<pid>` and
-/// before placing the verified stage, restore `root` from the verified stage (or `.old-<pid>`)
-/// once that helper PID is gone, before any `.old-*` retirement can run.
-fn repair_interrupted(root: &Path) {
-    if root.exists() {
-        return;
-    }
-    let Some(parent) = root.parent() else { return };
-    let name = dir_name(root);
-    let Ok(entries) = std::fs::read_dir(parent) else { return };
-    let mut dead_old: Option<PathBuf> = None;
-    for e in entries.flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if let Some(pid) = n.strip_prefix(&format!(".{name}.old-")).and_then(|p| p.parse::<u32>().ok())
-            && bundle::process_gone(pid)
-            && e.path().join(EXE).is_file()
-        {
-            dead_old = Some(e.path());
-            break;
-        }
-    }
-    let Some(old) = dead_old else { return };
-    if let Some(st) = receipt::staged() {
-        let staged_dir = st.staged_path(root);
-        if bundle::matches_id(&staged_dir, &st.bundle) && std::fs::rename(&staged_dir, root).is_ok() {
-            log(&format!("updater: completed interrupted swap of {} into {}", st.version, root.display()));
-            return;
-        }
-    }
-    if std::fs::rename(&old, root).is_ok() {
-        log(&format!("updater: restored {} from {}", root.display(), old.display()));
     }
 }
 

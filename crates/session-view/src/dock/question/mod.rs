@@ -108,6 +108,7 @@ pub struct Dock {
     pub typed: HashMap<String, TextEdit>,
     custom: HashSet<String>,
     pub permission: super::permission::QueueState,
+    pub(super) permission_sync: RefCell<Option<super::permission::SettledSync>>,
     arrival_guard: RefCell<ArrivalGuard>,
     pub secret: super::secret::State,
 }
@@ -142,6 +143,7 @@ impl Dock {
         self.arrival_guard.get_mut().step(ArrivalEvent::Forget(form));
         if matches!(&self.permission, super::permission::QueueState::Showing { request_id, .. } if request_id == form) {
             super::permission::step(&mut self.permission, super::permission::QueueEvent::Clear);
+            *self.permission_sync.get_mut() = None;
         }
         self.secret.forget(form);
     }
@@ -323,12 +325,14 @@ impl Form {
 }
 
 pub fn asking<S: DockHost>(s: &S) -> Option<Form> {
-    let id = s.active_session_id()?;
-    if s.dock_parent(id).is_some() {
-        return None;
-    }
-    s.dock_pending(id).into_iter().find_map(|p| match p {
-        Pending::Form { id, fields, secret: None, .. } if !fields.is_empty() => Some(Form { id, fields }),
+    let active = s.active_session_id()?;
+    let is_child = s.dock_parent(active).is_some();
+    s.dock_pending(active).into_iter().find_map(|p| match p {
+        Pending::Form { id, session, fields, secret: None, .. }
+            if !fields.is_empty() && (!is_child || super::permission::under(s, &session, active)) =>
+        {
+            Some(Form { id, fields })
+        }
         _ => None,
     })
 }

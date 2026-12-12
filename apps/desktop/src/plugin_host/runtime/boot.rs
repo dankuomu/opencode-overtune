@@ -1,21 +1,41 @@
 //! Plugin discovery, staged startup (first screen before first frame, dormant records, and
 //! one-per-turn deferred loading), plugin folder scanning, and tier adoption.
 
+mod later;
+#[cfg(target_arch = "wasm32")]
+mod page_later;
+
+pub use later::{ensure_plugin_running, has_more_mobile_views, wake_narrow_tab_panels};
+pub(in crate::plugin_host) use later::{
+    adopt_later_for_command, adopt_later_for_key, adopt_later_for_mcp, adopt_later_for_menu,
+    adopt_later_for_panel_key, adopt_later_id, adopt_later_kinds, adopt_later_mobile_panels,
+    adopt_later_signal,
+};
+#[cfg(target_arch = "wasm32")]
+pub(super) use later::merge_fresh_dormant_records;
+pub(super) use later::{adopt_asked_later, adopt_later_for_session, has_ready_asked};
+use later::visible_session_tab_plugins;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use page_later::PageLater;
 pub(crate) use opencode_plugin_runtime::boot::{Boot, BootEffect, BootEvent, Doze};
 use opencode_plugin_spec::Manifest;
 use rune::{Tx, Waker};
 
 use super::{app_half, dormant, first_screen, hot, plugin, sources};
 use crate::App;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::plugin_host::process;
 use crate::plugin_host::{
-    Half, Hot, Life, LifeEvent, Plugin, Tier, Trust, contrib, drive, process, servers, services, stores, tasks,
+    Half, Hot, Life, LifeEvent, Plugin, Tier, Trust, contrib, drive, servers, services, stores, tasks,
 };
 
 /// Starts a single built-in plugin synchronously on `app` when not yet running (used by
 /// standalone storybook stages, which construct a fresh `App` without booting every plugin).
 pub fn boot_builtin(app: &mut App, id: &str) {
-    if app.plugins.waker.is_none() {
-        app.plugins.waker = (*app.waker).clone();
+    if app.plugins.waker.is_none()
+        && let Some(w) = (*app.waker).clone()
+    {
+        let _ = app.plugins.set_waker(w);
     }
     if app.plugins.find(id).is_some_and(|i| app.plugins.list[i].running()) {
         return;
@@ -35,10 +55,10 @@ pub fn boot_builtin(app: &mut App, id: &str) {
 /// Discovers and starts the plugins once the window's waker exists (`--no-plugins` skips it).
 pub fn setup(app: &mut App, waker: Waker) {
     let host = &mut app.plugins;
-    host.shared.images.borrow_mut().start(waker.clone());
-    host.shared.videos.borrow_mut().start(waker.clone());
-    host.shared.audio.borrow_mut().start(waker.clone());
-    host.waker = Some(waker);
+    let media = host.set_waker(waker);
+    host.shared.images.borrow_mut().start(media.clone());
+    host.shared.videos.borrow_mut().start(media.clone());
+    host.shared.audio.borrow_mut().start(media);
     if host.boot.is_started() || crate::flag("--no-plugins") {
         return;
     }
@@ -53,11 +73,12 @@ pub fn setup(app: &mut App, waker: Waker) {
     // plugin files weren't imported yet knows them only from stage B, so nothing starts before it.
     let known = ensure_records_known(app);
     // Plugins start processes and compare against the app's own server's version.
-    services::process::init_resolver();
-    process::warm();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        services::process::init_resolver();
+        process::warm();
+    }
     servers::read_own_version(app);
-    // The servers added by address are in the registry from launch, their health checked.
-    crate::servers::refresh(app);
     // The built-ins this launch's first screen shows start now, the rest after its first frame
     // (`first_screen`); a headless run (no first-frame hook) starts them all.
     let builtins = sources::builtins();
@@ -76,6 +97,14 @@ pub fn setup(app: &mut App, waker: Waker) {
         let mut queued = now;
         queued.extend(later);
         (Vec::new(), queued)
+    };
+    // On `wasm32`, order hidden `debug` last in deferred boot so user-facing built-ins record
+    // first (when the debug bar is open, `first_screen::plan` already puts `debug` in `now`).
+    #[cfg(target_arch = "wasm32")]
+    let later = {
+        let mut later = later;
+        later.sort_by_key(|f| f.manifest.id == "debug");
+        later
     };
     app.plugins.boot.step(BootEvent::Start { later, doze });
     if !adopt_now.is_empty() {
@@ -197,25 +226,12 @@ fn start_later(app: &mut App) {
         }
         if app.settings_open() {
             dormant::wake_settings(app);
-        }
-        if let Some(sid) = app.active_session_id().map(str::to_owned) {
-            let root = app.panel_root(&sid).to_owned();
-            let tab_plugins: Vec<String> = app
-                .kernel
-                .slots
-                .get(&crate::panels::SIDE)
-                .sessions
-                .get(&root)
-                .map(|st| {
-                    st.tab_state
-                        .tabs
-                        .all
-                        .iter()
-                        .filter_map(|k| crate::panels::tabs::split_panel_key(k).map(|(p, _)| p.to_owned()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for id in tab_plugins {
+        } else if let Some(sid) = app.active_session_id().map(str::to_owned) {
+            // Wake only plugins owning tabs currently visible on screen (the active narrow-view tab
+            // on narrow windows, or visible side/split/bottom pane tabs on desktop) plus matching
+            // file viewers for visible `file://` tabs; hidden panes stay dormant until opened
+            // (`wake_for_pane` / `wake_shown_pane_plugins`).
+            for id in visible_session_tab_plugins(app, &sid) {
                 adopt_later_id(app, &id);
                 dormant::wake(app, &id, dormant::Why::Use);
             }
@@ -224,7 +240,7 @@ fn start_later(app: &mut App) {
             crate::plugin_host::notify_picker_after_boot(app, kind, tx);
         }
         #[cfg(target_arch = "wasm32")]
-        next_later(app, PAGE_LATER_AFTER);
+        schedule_page_later(app, page_later::PAGE_LATER_AFTER);
         #[cfg(not(target_arch = "wasm32"))]
         start_one_later(app, tx);
     });
@@ -250,65 +266,6 @@ fn settle_later(app: &mut App) {
     }
 }
 
-fn adopt_later_where(app: &mut App, pred: impl Fn(&sources::Found) -> bool) -> bool {
-    if !app.plugins.boot.later().iter().any(&pred) || !ensure_records_known(app) {
-        return false;
-    }
-    let (now, keep): (Vec<_>, Vec<_>) = app.plugins.boot.take_later().into_iter().partition(pred);
-    app.plugins.boot.set_later(keep);
-    if now.is_empty() {
-        return false;
-    }
-    adopt(app, now);
-    true
-}
-
-/// Adopts, now, any queued plugins still in `later` whose static contribution kinds intersect
-/// `kinds` (or non-bundled plugins, whose contributions aren't pre-scanned), so opening a surface
-/// like the command palette, slash menu, Settings, or panel launchers on a first launch before
-/// `start_one_later` reaches them lists their entries at once.
-pub(in crate::plugin_host) fn adopt_later_kinds(app: &mut App, kinds: &[&str]) -> bool {
-    adopt_later_where(app, |f| {
-        let contrib_kinds = sources::contributions(&f.manifest.id);
-        f.tier != Tier::Bundled || kinds.iter().any(|k| contrib_kinds.contains(k))
-    })
-}
-
-/// Adopts, now, any queued plugins still in `later` that connect to watched host signal `signal`
-/// (or non-bundled plugins, whose signals aren't pre-scanned), so opening a host surface before
-/// `start_one_later` reaches them delivers the event in that same turn.
-pub(in crate::plugin_host) fn adopt_later_signal(app: &mut App, signal: &str) -> bool {
-    adopt_later_where(app, |f| {
-        f.tier != Tier::Bundled || sources::signals(&f.manifest.id).contains(&signal)
-    })
-}
-
-/// Ensures plugin `id` is running now when it is an eligible dormant or deferred plugin (never
-/// overriding user disable, trust refusal, or `--no-plugins`). Returns `true` if `id` is running.
-pub fn ensure_plugin_running(app: &mut App, id: &str) -> bool {
-    if app.plugins.find(id).is_some_and(|i| app.plugins.list[i].running()) {
-        return true;
-    }
-    if !app.plugins.boot.is_started() {
-        return false;
-    }
-    doze_owed(app);
-    if let Some(i) = app.plugins.find(id) {
-        if app.plugins.list[i].running() {
-            return true;
-        }
-        return matches!(app.plugins.list[i].life, Life::Dormant)
-            && dormant::wake(app, id, dormant::Why::Use);
-    }
-    adopt_later_id(app, id)
-        && app.plugins.find(id).is_some_and(|i| app.plugins.list[i].running())
-}
-
-/// Adopts queued plugin `id` from `later` immediately when its enabled/trust records are known.
-pub(in crate::plugin_host) fn adopt_later_id(app: &mut App, id: &str) -> bool {
-    adopt_later_where(app, |f| f.manifest.id == id)
-}
-
 /// Whether built-in `id` has window-half work of its own to do from launch without a use (the
 /// updater's What's New check on a new version). Pairing's `Power.KeepAwake` lives in `app.js`
 /// and boots `app_half`-only via `first_screen`.
@@ -316,21 +273,26 @@ pub(super) fn background(id: &str) -> bool {
     id == "updater" && crate::updater::needs_whats_new()
 }
 
-/// In a page, how long after the first frame its other built-ins start: a key typed in that time
-/// isn't held behind their JS start-up on the page's one thread (about 200 ms in all).
+/// Arms the single-flight `wasm32` deferred-boot timer via [`page_later::PageLater`].
 #[cfg(target_arch = "wasm32")]
-const PAGE_LATER_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+fn schedule_page_later(app: &App, after: std::time::Duration) {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let has_more = !plugins.boot.later().is_empty();
+    if let page_later::PageLaterEffect::ArmTimer { token, after } =
+        plugins.page_later.step(page_later::PageLaterEvent::Schedule { after, has_more })
+    {
+        spawn_page_later(app, token, after);
+    }
+}
 
-/// In a page, how long without input before the next built-in starts (`start_one_later`).
+/// Spawns one `wasm32` `plugin-later` timer carrying generation `token` so stale callbacks are
+/// ignored and consecutive boots always yield to browser input and painting.
 #[cfg(target_arch = "wasm32")]
-const PAGE_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// In a page, the next built-in starts from a timer task of its own: the page takes the input that
-/// came meanwhile first, where the next turn (`App::later`) runs before it.
-#[cfg(target_arch = "wasm32")]
-fn next_later(app: &App, after: std::time::Duration) {
+fn spawn_page_later(app: &App, token: u64, after: std::time::Duration) {
     let deliver = app.deliverer();
-    let _ = rune::task::spawn_after("plugin-later", after, move || deliver(Box::new(start_one_later)));
+    let _ = rune::task::spawn_after("plugin-later", after, move || {
+        deliver(Box::new(move |app: &mut App, tx: &mut Tx| start_one_later(app, tx, token)));
+    });
 }
 
 /// The built-ins the first screen doesn't draw that have a record of this build go to sleep with
@@ -377,32 +339,23 @@ pub fn first_frame(app: &mut App) -> bool {
     later
 }
 
-/// Starts the next built-in the first screen didn't show, and queues the one after for the next turn.
-fn start_one_later(app: &mut App, tx: &mut Tx) {
-    if app.plugins.boot.later().is_empty() {
-        return;
-    }
-    // In a page, a start waits for a second without input: Safari's engine takes 200-650 ms to
-    // start a built-in (Chromium about 17), so one started between keys holds the next key that
-    // long. Typing pushes them back; the first pause starts them, one per timer task.
-    #[cfg(target_arch = "wasm32")]
-    if let Some(wait) = rune::last_input()
-        .map(|at| PAGE_IDLE.saturating_sub(at.elapsed()))
-        .filter(|w| !w.is_zero())
-    {
-        next_later(app, wait);
-        return;
-    }
-    // The user's input waiting for this frame goes first: the start waits a turn, so the
-    // input's frame comes without it.
-    if tx.input_waiting() {
-        app.later(Box::new(start_one_later));
-        return;
-    }
-    // In pieces, one a turn: its app half first, then the rest, so the input that comes meanwhile
-    // waits for one piece.
+/// Advances deferred post-first-frame boot by one piece: starts the front plugin's `app_half`
+/// first when needed, otherwise pops and adopts the front plugin (putting newly-recorded bundled
+/// built-ins straight to sleep and persisting partial records immediately on `wasm32`).
+fn step_one_later(app: &mut App, tx: &mut Tx) {
     let Some(first) = app.plugins.boot.later().first() else { return };
     if let Some(entry) = first.manifest.app.clone()
+        && first.error.is_none()
+        && runs_here(&first.manifest)
+        && !app.plugins.disabled.contains(&first.manifest.id)
+        && first.manifest.id != "opencode"
+        && !(first.tier == Tier::User && sources::builtin_ids().any(|b| b == first.manifest.id.as_str()))
+        && Trust::at_launch(
+            first.tier.needs_trust(),
+            first.hash.as_deref().unwrap_or_default(),
+            app.plugins.trusted.get(&first.manifest.id),
+        )
+        .allows()
         && !app_half::runs(&first.manifest.id)
         && stores::answers_for(&first.manifest.id)
     {
@@ -411,7 +364,6 @@ fn start_one_later(app: &mut App, tx: &mut Tx) {
         let folder = super::lifecycle::plugin_folder(&first.origin, &manifest.id);
         let sources = first.origin.own_scripts(&folder, &entry);
         app_half::ensure(app, first.tier, &manifest, catalogs, &first.origin, sources, None);
-        app.later(Box::new(start_one_later));
         tx.instant();
         return;
     }
@@ -420,17 +372,57 @@ fn start_one_later(app: &mut App, tx: &mut Tx) {
     adopt(app, vec![found]);
     if bundled {
         super::dormant_sweep::sleep_recorded(app, &id);
-    }
-    if !app.plugins.boot.later().is_empty() {
         #[cfg(target_arch = "wasm32")]
-        next_later(app, std::time::Duration::ZERO);
-        #[cfg(not(target_arch = "wasm32"))]
-        app.later(Box::new(start_one_later));
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::purge_free_pages_soft();
+        dormant::save(app);
     }
     tx.instant();
+}
+
+/// Starts the next built-in the first screen didn't show, pacing one step per quiet timer turn on
+/// `wasm32` through [`page_later::PageLater`] so browser input, paint, scrolling, and transcript
+/// loads are never stalled behind back-to-back JS VM boots.
+#[cfg(target_arch = "wasm32")]
+fn start_one_later(app: &mut App, tx: &mut Tx, token: u64) {
+    let has_more = !rune::Tracked::untracked(&app.plugins).boot.later().is_empty();
+    let defer = if has_more { page_later::defer_reason(app, tx) } else { page_later::DeferReason::None };
+    let effect = rune::Tracked::untracked(&app.plugins).page_later.step(
+        page_later::PageLaterEvent::TimerFired { token, has_more, defer },
+    );
+    match effect {
+        page_later::PageLaterEffect::None => {}
+        page_later::PageLaterEffect::ArmTimer { token, after } => spawn_page_later(app, token, after),
+        page_later::PageLaterEffect::RunStep => {
+            step_one_later(app, tx);
+            let has_more = !rune::Tracked::untracked(&app.plugins).boot.later().is_empty();
+            if let page_later::PageLaterEffect::ArmTimer { token, after } =
+                rune::Tracked::untracked(&app.plugins)
+                    .page_later
+                    .step(page_later::PageLaterEvent::StepFinished { has_more })
+            {
+                spawn_page_later(app, token, after);
+            }
+        }
+    }
+}
+
+/// Starts the next built-in the first screen didn't show, and queues the one after for the next turn.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_one_later(app: &mut App, tx: &mut Tx) {
+    if app.plugins.boot.later().is_empty() {
+        return;
+    }
+    // The user's input waiting for this frame goes first: the start waits a turn, so the
+    // input's frame comes without it.
+    if tx.input_waiting() {
+        app.later(Box::new(start_one_later));
+        return;
+    }
+    step_one_later(app, tx);
+    if !app.plugins.boot.later().is_empty() {
+        app.later(Box::new(start_one_later));
+    } else {
+        crate::purge_free_pages_soft();
+    }
 }
 
 fn spawn_read_folders(app: &mut App) {
@@ -701,6 +693,9 @@ pub(super) fn adopt_one(
             app.plugins.list.len() - 1
         }
     };
+    if !matches!(first, LifeEvent::Load) {
+        app.plugins.dormant.catch_up.remove(&id);
+    }
     match (first, record) {
         (LifeEvent::Load, Some(record)) => dormant::doze(app, i, record, background(&id)),
         (first, _) => drive(app, i, first),

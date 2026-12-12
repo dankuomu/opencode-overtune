@@ -10,6 +10,7 @@
 pub mod catalog;
 pub mod dialog;
 pub mod form;
+pub mod go_onboarding;
 mod list_intern;
 pub mod machine;
 pub mod picker_reads;
@@ -28,10 +29,11 @@ use opencode_kit::model::Model;
 use opencode_kit::servers::ServerKey;
 
 pub use catalog::{
-    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, invalidate_catalogs,
+    CatalogRead, Catalogs, ProviderInfo, ProviderModelsRead, SyncAfter, apply_provider_models,
+    fetch_provider_models, integration_of, integrations, invalidate_catalogs,
     on_credential_or_integration_updated, provider_infos, seed_catalogs, sync_catalogs,
 };
-pub use picker_reads::{PickerList, PickerRead, PickerReads};
+pub use picker_reads::{PickerList, PickerRead, PickerReads, SyncActiveStamp};
 pub use run::{ConnectJob, ConnectReply, ConnectRequest, apply_reply, execute_request};
 
 use dialog::{Accounts, Dialog, Event, Provider, Step};
@@ -44,6 +46,8 @@ pub const WELCOME_OVERLAY_ID: &str = "dialog.connect.welcome";
 pub const USAGE_LIMIT_OVERLAY_ID: &str = "dialog.connect.usage-limit";
 /// Overlay stack identifier for the unpaid free-model picker (`opencode_kernel::OverlayStack`).
 pub const UNPAID_OVERLAY_ID: &str = "dialog.connect.unpaid";
+/// Overlay stack identifier for the OpenCode Go onboarding dialog (`opencode_kernel::OverlayStack`).
+pub const GO_ONBOARDING_OVERLAY_ID: &str = "dialog.connect.go-onboarding";
 
 /// `providers/connect/remote.tsx::authServerName`. An HTTP connection on *any* loopback
 /// port counts as local here. A plugin's SSH tunnel remains remote even when it listens on
@@ -99,7 +103,7 @@ pub enum CopyStatus {
 }
 
 /// Active modal owned by [`Connect`]: mutually exclusive across Connect, ChatGPT welcome,
-/// ChatGPT usage limit, and unpaid free-model picker.
+/// ChatGPT usage limit, unpaid free-model picker, and OpenCode Go onboarding.
 #[derive(Default)]
 pub enum Modal {
     #[default]
@@ -108,6 +112,7 @@ pub enum Modal {
     Welcome,
     UsageLimit { workspace: bool, copy: CopyStatus },
     Unpaid { active: Option<usize> },
+    GoOnboarding(Box<go_onboarding::GoOnboarding>),
 }
 
 pub enum ModalEvent {
@@ -129,6 +134,10 @@ pub enum ModalEvent {
     OpenUnpaid,
     /// Close the unpaid free-model picker modal.
     CloseUnpaid,
+    /// Open the OpenCode Go onboarding dialog, replacing any active modal.
+    OpenGoOnboarding(Box<go_onboarding::GoOnboarding>),
+    /// Close the OpenCode Go onboarding dialog.
+    CloseGoOnboarding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +157,7 @@ impl Modal {
             Self::Welcome => Some(WELCOME_OVERLAY_ID),
             Self::UsageLimit { .. } => Some(USAGE_LIMIT_OVERLAY_ID),
             Self::Unpaid { .. } => Some(UNPAID_OVERLAY_ID),
+            Self::GoOnboarding(_) => Some(GO_ONBOARDING_OVERLAY_ID),
         }
     }
 
@@ -202,14 +212,37 @@ impl Modal {
                 *m = Self::Closed;
                 Effects::two(ModalEffect::CloseOverlay(UNPAID_OVERLAY_ID), ModalEffect::FocusComposer)
             }
+            (m, ModalEvent::OpenGoOnboarding(open)) => {
+                *m = Self::GoOnboarding(open);
+                match prev {
+                    Some(id) if id != GO_ONBOARDING_OVERLAY_ID => Effects::two(ModalEffect::CloseOverlay(id), ModalEffect::OpenOverlay(GO_ONBOARDING_OVERLAY_ID)),
+                    _ => Effects::one(ModalEffect::OpenOverlay(GO_ONBOARDING_OVERLAY_ID)),
+                }
+            }
+            (m @ Self::GoOnboarding(_), ModalEvent::CloseGoOnboarding) => {
+                *m = Self::Closed;
+                Effects::two(ModalEffect::CloseOverlay(GO_ONBOARDING_OVERLAY_ID), ModalEffect::FocusComposer)
+            }
             _ => Effects::none(),
         }
     }
 }
 
+/// One-shot override skipping project-navigation's automatic tab restore after an explicit remote
+/// Home landing from Connect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HomeRestore {
+    #[default]
+    Normal,
+    SkipOnce,
+}
+
 #[derive(Default)]
 pub struct Connect {
     pub modal: Modal,
+    home_restore: std::cell::Cell<HomeRestore>,
+    pub(crate) go_session_seq: u64,
+    pub(crate) late_recheck: Option<go_onboarding::LateRecheck>,
 }
 
 impl Connect {
@@ -249,8 +282,27 @@ impl Connect {
         }
     }
 
-    /// Whether any Connect modal (provider dialog, ChatGPT welcome/usage limit, or unpaid picker)
-    /// is open.
+    /// Whether the OpenCode Go onboarding dialog is open.
+    pub fn is_go_onboarding_open(&self) -> bool {
+        matches!(self.modal, Modal::GoOnboarding(_))
+    }
+
+    pub fn go_onboarding(&self) -> Option<&go_onboarding::GoOnboarding> {
+        match &self.modal {
+            Modal::GoOnboarding(open) => Some(open),
+            _ => None,
+        }
+    }
+
+    pub fn go_onboarding_mut(&mut self) -> Option<&mut go_onboarding::GoOnboarding> {
+        match &mut self.modal {
+            Modal::GoOnboarding(open) => Some(open),
+            _ => None,
+        }
+    }
+
+    /// Whether any Connect modal (provider dialog, ChatGPT welcome/usage limit, unpaid picker,
+    /// or Go onboarding) is open.
     pub fn is_modal_open(&self) -> bool {
         !matches!(self.modal, Modal::Closed)
     }
@@ -267,6 +319,16 @@ impl Connect {
             Modal::Dialog(open) => Some(open),
             _ => None,
         }
+    }
+
+    /// Arms a one-shot skip of project-navigation's automatic tab restore on the next Home landing.
+    pub fn skip_next_home_restore(&self) {
+        self.home_restore.set(HomeRestore::SkipOnce);
+    }
+
+    /// Consumes the one-shot Home landing tab-restore skip if armed.
+    pub fn take_skip_home_restore(&self) -> bool {
+        self.home_restore.replace(HomeRestore::Normal) == HomeRestore::SkipOnce
     }
 
     pub(crate) fn search_mut(&mut self) -> Option<&mut TextEdit> {
@@ -307,6 +369,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
         let dir = self.active_directory();
         (!dir.is_empty()).then_some(dir)
     }
+    /// Borrowed variant of [`Self::agent_directory`] avoiding per-frame `String` allocations on
+    /// hosts that can borrow directly from state.
+    fn agent_directory_ref(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.agent_directory().map(std::borrow::Cow::Owned)
+    }
     /// Whether the active live server has finished initial connect so location-scoped reads may run.
     fn server_connected(&self) -> bool {
         self.is_live()
@@ -322,6 +389,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     /// Stable window identifier passed as Console OAuth `return_window`, or empty if none.
     fn window_id(&self) -> &str {
         ""
+    }
+    /// Whether this build handles the production `opencode://` URL scheme so Console OAuth may
+    /// append `client_id=opencode-desktop&return_window=<id>`. False on dev/beta/local/wasm32.
+    fn console_desktop_return(&self) -> bool {
+        false
     }
 
     /// Whether this window may mutate server state (defaults to [`opencode_kernel::AppEnv::is_live`]).
@@ -347,6 +419,24 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     }
     /// Selects a free model from the unpaid free-model picker.
     fn select_free_model(&mut self, _provider: &str, _id: &str, _tx: &mut Tx) {}
+    /// Selects an activated OpenCode Go model (marking it visible and recent).
+    fn select_go_model(&mut self, _provider: &str, _id: &str, _scope: Option<&str>, _tx: &mut Tx) {}
+    /// Opens the Usage dialog (`/usage`, `usage.view`).
+    fn open_usage(&mut self, _tx: &mut Tx) {}
+    /// Opens the model picker filtered to OpenCode Go models.
+    fn open_go_model_picker(&mut self, _tx: &mut Tx) {}
+    /// This install's Go onboarding A/B experiment arm at `dir` (or default location when `None`,
+    /// `useGoOnboardingArm`, `packages/app/src/onboarding/arm.ts`, `opencode#70459`): defined for
+    /// both arms on Desktop when `go_onboarding` is on so device sign-in reports control installs.
+    fn go_onboarding_arm(&self, _dir: Option<&str>) -> Option<go_onboarding::GoArm> {
+        None
+    }
+    /// Whether the new Go onboarding surfaces are enabled at `dir`: Desktop, `go_onboarding` on,
+    /// the remote `desktop_go_onboarding_kill` switch off, and this install in the treatment arm
+    /// (`useGoOnboardingEnabled`, `opencode#70459`, `#70468`).
+    fn go_onboarding_enabled(&self, dir: Option<&str>) -> bool {
+        self.go_onboarding_arm(dir) == Some(go_onboarding::GoArm::On)
+    }
 
     /// Models currently known to the composer's pickers.
     fn models(&self) -> &[Model];
@@ -471,8 +561,31 @@ fn open_with(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: 
     catalog::sync_catalogs(host, dir);
     if let Some(id) = provider {
         let accounts = accounts_of(host, id);
+        // A provider that isn't connected yet opens at its group, as picking it from the list does
+        // (`controller.ts` `initial`, `opencode#70138`).
+        if accounts.count == 0 && grouped(host, id) {
+            return connect_event(host, Event::GroupSelected(id.to_owned()), tx);
+        }
         connect_event(host, Event::Selected { provider: id.to_owned(), from_picker: accounts_step, accounts }, tx);
     }
+}
+
+/// A provider with others listed under it shows them, beside its own sign-in, before it connects
+/// (`controller.ts` `grouped`, `opencode#70138`).
+fn grouped(host: &dyn ConnectHost, id: &str) -> bool {
+    let standalone = host.connect().dialog().is_some_and(|o| o.dialog.standalone);
+    let list = catalog::integrations(host, connect_dir(host)).unwrap_or_default();
+    !standalone && list.iter().any(|i| view::listed_under(&i.id) == Some(id))
+}
+
+/// Picks `id` from the list: a grouped provider opens its group first (`controller.ts` `select`).
+pub(crate) fn select(host: &mut dyn ConnectHost, id: &str, tx: &mut Tx) {
+    let in_group = host.connect().dialog().is_some_and(|o| o.dialog.group.as_deref() == Some(id));
+    if !in_group && grouped(host, id) {
+        return connect_event(host, Event::GroupSelected(id.to_owned()), tx);
+    }
+    let accounts = accounts_of(host, id);
+    connect_event(host, Event::Selected { provider: id.to_owned(), from_picker: true, accounts }, tx);
 }
 
 /// Activates a stored credential directly from outside the Connect dialog (for example, the
@@ -548,10 +661,11 @@ pub fn connect_event(host: &mut dyn ConnectHost, event: Event, tx: &mut Tx) {
     };
     if moved {
         fresh_inputs(host);
+        view::enter_group(host);
         let in_models = host.connect().dialog().and_then(|o| o.dialog.provider.as_ref()).is_some_and(|p| matches!(p.step, Step::Models));
         if in_models {
             tx.focus("connect-models-search", false);
-        } else if host.connect().dialog().is_some_and(|o| o.dialog.provider.is_some()) {
+        } else if host.connect().dialog().is_some_and(|o| o.dialog.provider.is_some() || o.dialog.group.is_some()) {
             tx.focus("connect-focus-host", false);
         }
     }
@@ -571,13 +685,14 @@ fn fresh_inputs(host: &mut dyn ConnectHost) {
         open.search = focused("");
         open.active = None;
     } else {
-        open.search.focused = open.dialog.provider.is_none();
+        open.search.focused = open.dialog.provider.is_none() && open.dialog.group.is_none();
     }
     open.menu = None;
 }
 
 /// The catalogs changed: the dialog follows the accounts and Claude Agent's login.
 pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
+    go_onboarding::on_catalogs_changed(host, tx);
     let server = host.server_key();
     let Some((id, claude)) = host
         .connect()
@@ -600,7 +715,7 @@ pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
 pub fn connection_models(host: &dyn ConnectHost, id: &str) -> Vec<Model> {
     let infos = catalog::provider_infos(host, connect_dir(host)).unwrap_or_default();
     let of = |provider: &str| provider == id || infos.iter().any(|p| p.id == provider && p.integration.as_deref() == Some(id));
-    host.models().iter().filter(|m| of(&m.provider)).cloned().collect()
+    host.models().iter().filter(|m| of(m.provider())).cloned().collect()
 }
 
 /// Whether the connection offers any models to pick from (`controller.ts:hasModels`).
@@ -620,7 +735,11 @@ pub fn provider_name(host: &dyn ConnectHost, id: &str) -> String {
 /// The dialog's keys: Escape closes it (or its open account menu), and the list's arrows and
 /// Enter pick a provider.
 pub fn key(host: &mut dyn ConnectHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if welcome::key(host, ev, tx) || usage_limit::key(host, ev, tx) || unpaid::key(host, ev, tx) {
+    if welcome::key(host, ev, tx)
+        || usage_limit::key(host, ev, tx)
+        || unpaid::key(host, ev, tx)
+        || go_onboarding::key(host, ev, tx)
+    {
         return true;
     }
     let (menu_open, in_picker, in_models) = match host.connect().dialog() {

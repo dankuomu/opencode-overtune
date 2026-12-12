@@ -114,8 +114,20 @@ pub trait LineNotes<S> {
     /// Whether the `+` stays hidden under a pointer that hasn't moved since a box opened or
     /// closed: Pierre redraws the lines then, and they lose `[data-hovered]` until the next move.
     fn plus_quiet(&self, s: &S) -> bool;
+    /// Per-file form of [`Self::plus_quiet`] for single-file viewers; defaults to
+    /// [`Self::plus_quiet`].
+    fn plus_quiet_on(&self, s: &S, _path: &str) -> bool {
+        self.plus_quiet(s)
+    }
     /// The pointer moved over the view.
     fn pointer_moved(&self, s: &mut S, tx: &mut Tx);
+    /// Whether `path` shows no comment state a `PoseOnly` scroll could replay stale: no saved
+    /// comment, no selected lines, draft or comment editor, and no reveal on its way. A host
+    /// that doesn't say keeps the view off the pose-only scroll path.
+    fn pose_quiet(&self, s: &S, path: &str) -> bool {
+        let _ = (s, path);
+        false
+    }
 }
 
 /// Read both ends from the same selection snapshot. A range crossing files can't be a file comment.

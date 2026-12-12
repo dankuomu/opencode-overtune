@@ -2,11 +2,12 @@
 //! both for every root on attachment; scanning the catalog per root is quadratic.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use opencode_kit::model::SessionInfo;
 use rune::Tracked;
+use rustc_hash::FxHashMap;
 
 /// Minimum session count that builds the indexed snapshot (below the 500-row root index page).
 pub const THRESHOLD: usize = 128;
@@ -38,7 +39,7 @@ pub struct CostDelta {
 }
 
 #[derive(Default)]
-pub struct Catalog(RefCell<Vec<Snapshot>>);
+pub struct Catalog(RefCell<VecDeque<Snapshot>>);
 
 #[derive(Default)]
 struct Snapshot {
@@ -46,10 +47,10 @@ struct Snapshot {
     row_len: usize,
     lineage_key: Option<(u64, u64)>,
     costs_key: Option<(u64, u64)>,
-    row: HashMap<Arc<str>, u32>,
-    levels: HashMap<u32, Vec<f64>>,
+    row: FxHashMap<Arc<str>, u32>,
+    levels: FxHashMap<u32, Vec<f64>>,
     /// Only families with children need a sum, kept in the scalar path's depth/row order.
-    total: HashMap<u32, f64>,
+    total: FxHashMap<u32, f64>,
 }
 
 impl Snapshot {
@@ -201,18 +202,20 @@ impl Catalog {
         let cost_key = (epochs.cost.0 == cell_id).then_some(epochs.cost);
         let mut slots = self.0.borrow_mut();
         let is_new = if let Some(pos) = slots.iter().rposition(|s| s.key.0 == cell_id) {
-            if pos + 1 != slots.len() {
-                slots[pos..].rotate_left(1);
+            if pos + 1 != slots.len()
+                && let Some(existing) = slots.remove(pos)
+            {
+                slots.push_back(existing);
             }
             false
         } else {
             if slots.len() >= MAX_SERVERS {
-                slots.remove(0);
+                slots.pop_front();
             }
-            slots.push(Snapshot::default());
+            slots.push_back(Snapshot::default());
             true
         };
-        let snap = slots.last_mut()?;
+        let snap = slots.back_mut()?;
         snap.sync_rows(raw, key, lineage, is_new);
         if with_costs {
             snap.sync_costs(raw, cost_key);
@@ -315,5 +318,59 @@ impl Catalog {
             return;
         }
         snap.apply_cost_delta(raw, cell_id, change);
+    }
+
+    /// Untracked pre-check whether any cached per-server snapshot belongs to a session cell not
+    /// in `keep_cells` (or the outer snapshot vector retains excess capacity while empty).
+    pub fn has_inactive(&self, keep_cells: &[u64]) -> bool {
+        let Ok(slots) = self.0.try_borrow() else { return false };
+        slots.iter().any(|s| !keep_cells.contains(&s.key.0))
+            || (slots.is_empty() && slots.capacity() > 0)
+    }
+
+    /// Drops cached snapshots whose `Tracked<Vec<SessionInfo>>` cell ID is not in `keep_cells`
+    /// and shrinks excess outer deque capacity without requiring `&mut self` (so callers holding
+    /// an untracked `Slot<Catalog>` reference never bump its `Tracked` version). Returns the
+    /// number of dropped server snapshots.
+    pub fn prune_inactive(&self, keep_cells: &[u64]) -> usize {
+        let Ok(mut slots) = self.0.try_borrow_mut() else { return 0 };
+        let before = slots.len();
+        slots.retain(|s| keep_cells.contains(&s.key.0));
+        let len = slots.len();
+        if len == 0 {
+            slots.shrink_to_fit();
+        } else if slots.capacity() > len.saturating_mul(2).max(2) {
+            slots.shrink_to(len.max(2));
+        }
+        before.saturating_sub(len)
+    }
+
+    /// Approximate heap bytes retained across all cached server snapshots (excluding shared
+    /// `Arc<str>` session ID payloads owned by `SessionInfo`).
+    pub fn estimated_bytes(&self) -> usize {
+        let Ok(slots) = self.0.try_borrow() else { return 0 };
+        let mut total = slots.capacity().saturating_mul(size_of::<Snapshot>());
+        for snap in slots.iter() {
+            total = total
+                .saturating_add(
+                    snap.row
+                        .capacity()
+                        .saturating_mul(size_of::<Arc<str>>() + size_of::<u32>() + 1),
+                )
+                .saturating_add(
+                    snap.levels
+                        .capacity()
+                        .saturating_mul(size_of::<u32>() + size_of::<Vec<f64>>() + 1),
+                )
+                .saturating_add(
+                    snap.total
+                        .capacity()
+                        .saturating_mul(size_of::<u32>() + size_of::<f64>() + 1),
+                );
+            for v in snap.levels.values() {
+                total = total.saturating_add(v.capacity().saturating_mul(size_of::<f64>()));
+            }
+        }
+        total
     }
 }

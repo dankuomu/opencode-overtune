@@ -4,9 +4,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    ContextKind, ContextMenuCommand, PermissionKind, PointerBtn, PreviewSpec, RemoteProxyConfig,
-    SitePermissionEntry, WireCookie,
+    ContextKind, ContextMenuCommand, CpuPixelFormat, PermissionKind, PointerBtn, PreviewSpec,
+    RemoteProxyConfig, SitePermissionEntry, WireCookie,
 };
+
+fn default_frame_accepted() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -26,6 +30,12 @@ pub enum HostMsg {
         /// This app manages multi-pane tab visibility via `SetVisibleTabs` and `SetTabUnthrottled`.
         #[serde(default)]
         tab_lifecycle: bool,
+        /// This app settled on software rendering and requires CPU BGRA frames.
+        #[serde(default)]
+        software_frames: bool,
+        /// Highest damage-aware shared-memory CPU OSR protocol version supported by this host.
+        #[serde(default)]
+        cpu_shm_version: u32,
     },
     OpenTab {
         tab_id: u64,
@@ -87,9 +97,14 @@ pub enum HostMsg {
     /// Pages draw in the app's scheme (their `prefers-color-scheme`, scrollbars, blank page), as
     /// Desktop's follow `nativeTheme.themeSource`. An engine from before it ignores the line.
     SetColorScheme { dark: bool },
-    /// The window's display refresh rate in Hz (clamped by the engine to 60..=240). An engine
-    /// from before it ignores the line.
-    SetFrameRate { fps: u32 },
+    /// The window's display refresh rate in Hz (clamped by the engine to 60..=240), scoped to
+    /// `tab_id` so windows on mixed-refresh displays never clobber each other. An engine from
+    /// before it ignores the line.
+    SetFrameRate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<u64>,
+        fps: u32,
+    },
     Resize { tab_id: u64, width_pt: f32, height_pt: f32, scale: f32 },
     Emulate { tab_id: u64, device: Option<crate::device::Device>, scale: f32 },
     MouseMove { tab_id: u64, x: f32, y: f32, mods: u8, leave: bool },
@@ -129,11 +144,58 @@ pub enum HostMsg {
     },
     SiteCookies { tab_id: u64, request_id: u64 },
     ClearSite { tab_id: u64, request_id: u64 },
-    /// Linux: this app's GPU has finished reading `frame_id` (and every frame before it) of
-    /// buffer set `pool`.
-    FrameRead { tab_id: u64, pool: u64, frame_id: u64 },
+    /// Linux: releases dmabuf slot(s) up to `frame_id` of buffer set `pool`, and when `accepted`
+    /// is `true`, confirms the host imported/pushed the frame (`pool > 0` for dmabuf GPU read,
+    /// `pool == 0` for Linux `State::Readback` BGRA `CpuFrame` acceptance). When `accepted` is
+    /// `false` (missing surface, pure-CPU skip, or forgotten pool), the engine frees the dmabuf
+    /// slot without disarming the first-frame watchdog.
+    /// macOS: confirms the host received, imported, and pushed an accelerated `IOSurface` frame
+    /// for `tab_id` (`pool == 0`, `accepted == true`).
+    FrameRead {
+        tab_id: u64,
+        pool: u64,
+        frame_id: u64,
+        #[serde(default = "default_frame_accepted")]
+        accepted: bool,
+    },
     /// Linux: this app can't import the engine's dmabufs; it paints BGRA from now on.
     DmabufFailed { reason: String },
+    /// Host grants bounded shared-memory ring slots for a tab's software OSR frames.
+    CpuShmGrant {
+        tab_id: u64,
+        request_id: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        slots: u32,
+        #[serde(default)]
+        format: CpuPixelFormat,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        handles: Vec<u64>,
+    },
+    /// Host declined shared-memory slot allocation; engine falls back to base64 `CpuFrame`.
+    CpuShmDeny {
+        tab_id: u64,
+        request_id: u64,
+        reason: String,
+    },
+    /// Host finished reading dirty regions out of `slot` for `seq` and releases it for reuse.
+    CpuShmAck {
+        tab_id: u64,
+        generation: u64,
+        slot: u32,
+        seq: u64,
+        #[serde(default = "default_frame_accepted")]
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        need_keyframe: bool,
+    },
+    /// Host evicted or no longer holds `generation` for `tab_id`; engine drops to `Idle` and re-negotiates.
+    CpuShmReset {
+        tab_id: u64,
+        generation: u64,
+    },
     AnswerDialog { tab_id: u64, id: u64, accept: bool, text: String },
     AnswerPermission {
         tab_id: u64,
@@ -182,6 +244,10 @@ pub enum HostMsg {
         #[serde(default)]
         partition: Option<String>,
         cookies: Vec<WireCookie>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        only_if_empty: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preserve_existing: bool,
     },
     ProfileCookieDelete {
         request_id: u64,

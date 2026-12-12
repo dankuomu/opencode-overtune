@@ -12,39 +12,45 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use opencode_kit::client::{Request, Server};
-use opencode_kit::model::{self, SessionInfo};
+use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use opencode_search::path_index::LivePaths;
-use opencode_search::query::percent_encode;
 use rune::machine::{Attempt, Seq};
-use rune::{Cx, El, KeyEvent, Latest, PointerPress, TextEdit, Tx, Waker, icon};
-use rune_theme_opencode::icons as ic;
+use rune::{KeyEvent, Latest, PointerPress, TextEdit, Tx, Waker};
 use serde_json::Value;
-use opencode_ui::palette::Pal;
-use opencode_ui::style::SESSION as SPEECH_BUBBLE;
 
 pub mod attachment;
 pub mod badge;
+mod bytes;
 pub mod directory;
 pub mod fuzzysort;
 pub mod index;
 pub mod list;
+mod popover;
 pub mod refs;
 pub mod search;
+mod search_runtime;
 pub mod wire;
 
 pub use attachment::{AttachedItem, active_mention_range, attachment_mention_labels, demote_attachment_pills, insert_attachment_mention};
 pub use badge::{bubble, bubble_text, echo, echo_mentions, echo_wire_mentions, kind_of, mention_title, open_mentioned};
 pub use index::{SessionsStamp, mention_items, mention_sessions, merged_roots, shown_mention};
+pub use popover::view;
 pub use refs::{ContextMenuItem, ContextMenuSpec, open_session_chip_menu, session_ref_of};
+pub(crate) use search_runtime::parse_session_id_word;
+pub use search_runtime::{poll, sync_search};
 pub use wire::{Wire, context_input, mention_wire, wire};
 
-use list::{Row, Spec, data_list, popup, upsert_sessions};
+use list::data_list;
 
 /// Session rows: Desktop shows at most 5 (`composer/model.ts:405`).
 pub(crate) const SESSIONS: usize = 5;
 /// The server's default `limit` for `/api/fs/find`.
 pub(crate) const FILE_LIMIT: usize = 50;
+/// Hard cap on server-found sessions cached per server in `ServerMentions::found`.
+pub(crate) const MAX_FOUND_PER_SERVER: usize = 128;
+/// Non-kept sessions retained in `ServerMentions::found` after a quiet maintenance sweep.
+const MAINTENANCE_CLOSED_FOUND: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -311,6 +317,110 @@ impl Mentions {
         self.directory.forget(server);
         self.invalidate_cache();
     }
+
+    /// Untracked pre-check whether maintenance pruning would drop stale server catalogs, excess
+    /// `ServerMentions::found` entries, or oversized vector/map capacity.
+    pub fn has_prunable(
+        &self,
+        keep_server: &dyn Fn(&ServerKey) -> bool,
+        keep_session: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let idle = self.is_idle();
+        let closed_cap = if idle { MAINTENANCE_CLOSED_FOUND } else { MAX_FOUND_PER_SERVER };
+        if self.by_server.capacity() > self.by_server.len().max(4).saturating_mul(2) {
+            return true;
+        }
+        for (srv, entry) in &self.by_server {
+            if !keep_server(srv) && self.search_server.as_ref() != Some(srv) {
+                return true;
+            }
+            if !idle && self.search_server.as_ref() == Some(srv) {
+                continue;
+            }
+            if entry.found.capacity() > entry.found.len().max(16).saturating_mul(2)
+                || entry.found.iter().filter(|s| !keep_session(&s.id)).count() > closed_cap
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Prunes dead servers and trims `ServerMentions::found` to kept sessions plus a bounded
+    /// recency tail, shrinking oversized buffers and invalidating the projection cache on change.
+    pub fn prune_maintenance(
+        &mut self,
+        keep_server: &dyn Fn(&ServerKey) -> bool,
+        keep_session: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let idle = self.is_idle();
+        let mut changed = false;
+        let prev_servers = self.by_server.len();
+        let active_search_srv = self.search_server.clone();
+        self.by_server.retain(|srv, _| keep_server(srv) || active_search_srv.as_ref() == Some(srv));
+        changed |= self.by_server.len() != prev_servers;
+        if self.by_server.is_empty() && self.by_server.capacity() > 0 {
+            self.by_server.shrink_to_fit();
+        } else if self.by_server.capacity() > self.by_server.len().max(4).saturating_mul(2) {
+            let len = self.by_server.len();
+            self.by_server.shrink_to(len);
+        }
+        let closed_cap = if idle { MAINTENANCE_CLOSED_FOUND } else { MAX_FOUND_PER_SERVER };
+        for (srv, entry) in &mut self.by_server {
+            if !idle && active_search_srv.as_ref() == Some(srv) {
+                continue;
+            }
+            let before = entry.found.len();
+            let closed = entry.found.iter().filter(|s| !keep_session(&s.id)).count();
+            if closed > closed_cap {
+                let mut kept = Vec::with_capacity(before.saturating_sub(closed) + closed_cap);
+                let mut extra = Vec::with_capacity(closed);
+                for s in entry.found.drain(..) {
+                    if keep_session(&s.id) { kept.push(s); } else { extra.push(s); }
+                }
+                extra.sort_by(|a, b| b.updated.cmp(&a.updated));
+                extra.truncate(closed_cap);
+                kept.extend(extra);
+                entry.found = kept;
+            }
+            changed |= entry.found.len() != before;
+            if (entry.found.is_empty() && entry.found.capacity() > 0)
+                || entry.found.capacity() > entry.found.len().max(16).saturating_mul(2)
+            {
+                entry.found.shrink_to_fit();
+            }
+        }
+        if changed {
+            self.invalidate_cache();
+        }
+        changed
+    }
+}
+
+/// Bounds `found` toward `max` entries, preserving 100% of `protect` entries (the active
+/// search reply) and evicting historical non-matching entries oldest-`updated` first.
+pub(crate) fn cap_found(found: &mut Vec<SessionInfo>, max: usize, protect: &dyn Fn(&str) -> bool) {
+    if found.len() > max {
+        let mut protected = Vec::new();
+        let mut historical = Vec::new();
+        for s in found.drain(..) {
+            if protect(&s.id) {
+                protected.push(s);
+            } else {
+                historical.push(s);
+            }
+        }
+        let room = max.saturating_sub(protected.len());
+        if historical.len() > room {
+            historical.sort_by(|a, b| b.updated.cmp(&a.updated));
+            historical.truncate(room);
+        }
+        protected.extend(historical);
+        *found = protected;
+    }
+    if found.capacity() > found.len().max(max).saturating_mul(2) {
+        found.shrink_to_fit();
+    }
 }
 
 /// Display title for a session, falling back to the localized "Untitled session" label.
@@ -462,267 +572,4 @@ pub fn pick(host: &mut dyn MentionsHost, key: &str) {
         composer.insert(" ");
     }
     host.on_mention_inserted(&item);
-}
-
-/// The open list's searches follow its query (`context.changed`, `context.closed`), and the
-/// directory's catalog is read once it opens.
-pub fn sync_search(host: &mut dyn MentionsHost, tx: &mut Tx) {
-    let now = tx.clock();
-    let server = host.is_live();
-    let server_key = host.server_key();
-    let query = host.mention_query().map(str::to_owned);
-    if query.is_none() && matches!(host.mentions().search, search::Search::Closed) {
-        return;
-    }
-    let effects = {
-        let m = host.mentions_mut();
-        if m.search_server.as_ref() != Some(&server_key) {
-            search::step(&mut m.seq, &mut m.search, search::Event::Closed);
-            m.search_server = Some(server_key.clone());
-        }
-        match query.as_deref() {
-            Some(q) => search::step(&mut m.seq, &mut m.search, search::Event::Changed { query: q, files: server, sessions: server, literal: false, now }),
-            None => search::step(&mut m.seq, &mut m.search, search::Event::Closed),
-        }
-    };
-    run_search(host, effects, tx);
-    let Some(server) = host.live_server() else { return };
-    if query.is_none() {
-        return;
-    }
-    let directory = host.active_directory();
-    let opened = match host.mentions().by_server.get(&server_key).map(|s| &s.catalog) {
-        None | Some(search::Catalog::Unread | search::Catalog::Failed { .. }) => true,
-        Some(search::Catalog::Reading { directory: d, .. } | search::Catalog::Read { directory: d }) if d == &directory => return,
-        Some(search::Catalog::Reading { .. } | search::Catalog::Read { .. }) => false,
-    };
-    let m = host.mentions_mut();
-    for (k, entry) in &mut m.by_server {
-        if *k != server_key && matches!(entry.catalog, search::Catalog::Reading { .. }) {
-            entry.catalog = search::Catalog::Unread;
-        }
-    }
-    let entry = m.by_server.entry(server_key.clone()).or_default();
-    let Some((attempt, directory)) = search::step_catalog(&mut m.seq, &mut entry.catalog, search::CatalogEvent::Wanted { directory: &directory, opened }) else {
-        return;
-    };
-    // `/api/skill` answers 503 until the server's plugins load, which `get_ready` waits out.
-    m.catalog_fetch.request(directory, move |directory| {
-        let at = format!("location%5Bdirectory%5D={}", percent_encode(&directory));
-        let agents = server.get(&format!("/api/agent?{at}")).ok().map(|v| subagents(&v));
-        let skills = server.get_ready(&format!("/api/skill?{at}")).ok().map(|v| skills(&v));
-        let references = server.get(&format!("/api/reference?{at}")).ok().map(|v| references(&v));
-        (server_key, attempt, agents, skills, references)
-    });
-}
-
-/// Parses a direct session-ID query word (`ses_...`, `session:ses_...`, or `@session:ses_...`),
-/// matching `packages/util/src/session-mention.ts::parseSessionID` (including `session:` after
-/// `trigger()` strips the leading `@`) and rejecting whitespace/path chars.
-pub(crate) fn parse_session_id_word(text: &str) -> Option<&str> {
-    let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix("@session:").or_else(|| trimmed.strip_prefix("session:")) {
-        return rest
-            .strip_prefix("ses_")
-            .filter(|s| s.len() == 26 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .map(|_| rest);
-    }
-    if trimmed.len() > 20
-        && trimmed.starts_with("ses_")
-        && !trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
-    {
-        return Some(trimmed);
-    }
-    None
-}
-
-fn run_search(host: &mut dyn MentionsHost, effects: impl IntoIterator<Item = search::Effect>, tx: &mut Tx) {
-    let Some(server) = host.live_server() else {
-        for effect in effects {
-            if let search::Effect::WakeAt(due) = effect {
-                tx.wake_at(due);
-            }
-        }
-        return;
-    };
-    let server_key = host.server_key();
-    let directory = host.active_directory();
-    for effect in effects {
-        match effect {
-            search::Effect::WakeAt(due) => tx.wake_at(due),
-            search::Effect::SearchFiles { attempt, query } => {
-                let (server, server_key, directory) = (server.clone(), server_key.clone(), directory.clone());
-                host.mentions_mut().files_fetch.request(query, move |query| {
-                    let path = format!("/api/fs/find?location%5Bdirectory%5D={}&query={}", percent_encode(&directory), percent_encode(&query));
-                    (server_key, attempt, server.get(&path).ok().map(|v| found_paths(&v)))
-                });
-            }
-            search::Effect::SearchSessions { attempt, word } => {
-                let (server, server_key) = (server.clone(), server_key.clone());
-                // Preserve original case from the active query because generated session IDs use
-                // base62 suffixes (`packages/schema/src/identifier.ts`), while `search::word`
-                // lowercases the search term (`mentionSearchWord`).
-                let exact_id = host
-                    .mention_query()
-                    .and_then(|q| q.split(' ').next())
-                    .and_then(parse_session_id_word)
-                    .or_else(|| parse_session_id_word(&word))
-                    .map(str::to_owned);
-                host.mentions_mut().sessions_fetch.request(word, move |word| {
-                    let path = format!("/api/session?parentID=null&archived=false&limit=50&search={}", percent_encode(&word));
-                    let mut listed = server.get(&path).ok().map(|v| model::parse_sessions(&v));
-                    // Match `createServerSessionEntries` exact-ID lookup (`packages/app/src/composer/model.ts:212-233`).
-                    let exact = exact_id
-                        .as_deref()
-                        .and_then(|id| server.get(&format!("/api/session/{}", percent_encode(id))).ok())
-                        .map(|v| model::parse_session(v.get("data").unwrap_or(&v)))
-                        .filter(|s| !s.id.is_empty() && s.archived.is_none());
-                    if let Some(session) = exact {
-                        listed.get_or_insert_with(Vec::new).push(session);
-                    }
-                    (server_key, attempt, listed)
-                });
-            }
-        }
-    }
-}
-
-/// Takes in what the searches answered and the timers that came due; the open list's rows
-/// land with this frame, without fading in or sliding.
-pub fn poll(host: &mut dyn MentionsHost, tx: &mut Tx) -> bool {
-    let now = tx.clock();
-    let active_server = host.server_key();
-    // Every poll comes here: what arrived is taken without writing, and the mentions are
-    // written only when something did or the search came due.
-    let (catalog, files, sessions, due, indexed) = {
-        let m = host.mentions();
-        (
-            m.catalog_fetch.take(),
-            m.files_fetch.take(),
-            m.sessions_fetch.take(),
-            m.search.next_due().is_some_and(|due| now + 1e-9 >= due),
-            m.fixture_paths.borrow_mut().poll(),
-        )
-    };
-    if catalog.is_none() && files.is_none() && sessions.is_none() && !due {
-        if indexed {
-            host.mentions_mut().invalidate_cache();
-        }
-        if host.is_live() && host.mention_query().is_some() && host.mentions().catalog_unread(&active_server) {
-            sync_search(host, tx);
-            return true;
-        }
-        return indexed;
-    }
-    let (changed, effects) = {
-        let m = host.mentions_mut();
-        let mut changed = indexed;
-        let mut effects = Vec::new();
-        if let Some((srv, attempt, agents, skills, references)) = catalog {
-            // A failed read keeps what was there, as Desktop's location data does, rather than
-            // settling on an empty list.
-            let failed = agents.is_none() || skills.is_none() || references.is_none();
-            if let Some(entry) = m.by_server.get_mut(&srv) {
-                if matches!(&entry.catalog, search::Catalog::Reading { attempt: a, .. } if *a == attempt) {
-                    if let Some(a) = agents { entry.agents = a; }
-                    if let Some(s) = skills { entry.skills = s; }
-                    if let Some(r) = references { entry.references = r; }
-                    *m.cache.get_mut() = Default::default();
-                    changed |= srv == active_server;
-                }
-                search::step_catalog(&mut m.seq, &mut entry.catalog, search::CatalogEvent::Answered { attempt, failed });
-            }
-        }
-        if let Some((srv, attempt, paths)) = files && m.search_server.as_ref() == Some(&srv) {
-            changed |= step_mention_reply(m, search::Event::Files { attempt, paths }, &mut effects);
-        }
-        if let Some((srv, attempt, list)) = sessions && m.search_server.as_ref() == Some(&srv) {
-            if let Some(list) = list
-                && matches!(&m.search, search::Search::Active { sessions: search::Sessions::Loading { attempt: current, .. }, .. } if *current == attempt)
-            {
-                upsert_sessions(&mut m.by_server.entry(srv).or_default().found, list);
-                *m.cache.get_mut() = Default::default();
-                changed = true;
-            }
-            effects.extend(search::step(&mut m.seq, &mut m.search, search::Event::Sessions { attempt }));
-        }
-        if m.search.next_due().is_some_and(|due| now + 1e-9 >= due) {
-            changed |= step_mention_reply(m, search::Event::Due { now }, &mut effects);
-        }
-        (changed, effects)
-    };
-    run_search(host, effects, tx);
-    if changed && host.mention_query().is_some() {
-        host.refresh_suggestions(tx);
-        // Async results are not the keystroke that started the search.
-        // This also covers a refresh that closes an empty whitespace query.
-        tx.animated();
-    }
-    changed
-}
-
-// ---------------------------------------------------------------------------------------------
-// View
-
-/// A row's mark (`editor.tsx:1916-1943`): 16 pt attachment preview/icon, `comment` (session) and
-/// `post-skill` (skill), 14 pt `brain` (`size="small"`, `icon-info-active`), 16 pt file/folder.
-fn row_icon(p: &Pal, item: &Item, attached: &HashMap<String, &AttachedItem>) -> El {
-    let ink = if p.dark { rune::Color::WHITE } else { rune::Color::BLACK };
-    let info = rune::color::hex(if p.dark { "#fabbff" } else { "#912a9a" }).unwrap_or(p.info);
-    match item.kind {
-        Kind::Attachment => attachment::row_icon(p, item.key.strip_prefix("attachment:").and_then(|id| attached.get(id)).copied(), &item.label),
-        Kind::Session => icon(&SPEECH_BUBBLE, 16.0).color(ink),
-        Kind::Agent => icon(&ic::BRAIN, 14.0).color(info),
-        Kind::Skill => icon(&ic::POST_SKILL, 16.0).color(ink),
-        Kind::File => icon(rune_theme_opencode::file_icons::file(&item.label), 16.0).color(p.text),
-        Kind::Reference => icon(rune_theme_opencode::file_icons::folder(item.key.strip_prefix("reference:").unwrap_or(&item.label), false), 16.0).color(p.text),
-    }
-}
-
-fn prepare_view(host: &dyn MentionsHost, p: &Pal, width: f32, boundary: Option<f32>) -> Option<(Spec, Vec<Row>, Option<String>)> {
-    host.mention_query()?;
-    let items = index::mention_items(host);
-    let active = host.mention_active().map(str::to_owned);
-    let attachment_list = host.mention_attachments();
-    let attached_map: HashMap<String, &AttachedItem> =
-        attachment_list.iter().map(|a| (a.id.clone(), a)).collect();
-    let att_count = items.iter().take_while(|i| i.kind == Kind::Attachment).count();
-    let section = (att_count > 0 && att_count < items.len())
-        .then(|| (opencode_i18n::t!("ui.promptInput.attachmentsSection").to_owned(), att_count));
-    let rows = items
-        .iter()
-        .map(|i| Row {
-            id: i.key.clone(),
-            key: format!("mention-{}", i.key),
-            label: i.label.clone(),
-            lead: Some(row_icon(p, i, &attached_map)),
-            description: i.description.clone(),
-            trail: None,
-        })
-        .collect();
-    let spec = Spec {
-        key: "mentions",
-        label: opencode_i18n::t!("rune.composer.mentions"),
-        empty: opencode_i18n::t!("ui.promptInput.noMatchingItems"),
-        width,
-        boundary,
-        search: None,
-        section,
-    };
-    Some((spec, rows, active))
-}
-
-fn step_mention_reply(m: &mut Mentions, ev: search::Event<'_>, effects: &mut Vec<search::Effect>) -> bool {
-    let before = m.search.clone();
-    effects.extend(search::step(&mut m.seq, &mut m.search, ev));
-    m.search != before
-}
-
-/// The popover over the composer, full width, 8 points up: rows of icon, label and a muted
-/// description. It appears and goes at once.
-pub fn view<H: MentionsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Option<El> {
-    s.mention_query()?;
-    let width = cx.layout_size("composer").map_or(0.0, |[w, _]| w);
-    let (spec, rows, active) = prepare_view(s, p, width, list::boundary(cx))?;
-    Some(popup(p, spec, rows, active.as_deref(), |s: &mut H, key, tx| s.suggest_pointed(key, tx), |s: &mut H, key, tx| s.suggest_pick(key, tx)))
 }

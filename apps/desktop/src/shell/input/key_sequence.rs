@@ -64,13 +64,7 @@ fn suppress_in_text_field(chord: Chord) -> bool {
 /// a dialog is open.
 fn is_blocked(s: &App) -> bool {
     let recording = s.settings_open()
-        && s.kernel
-            .slots
-            .untracked(&crate::settings::SETTINGS_PAGES)
-            .shortcuts
-            .capture
-            .recording()
-            .is_some();
+        && s.kernel.slots.untracked(&crate::settings::SETTINGS_PAGES).shortcuts.capture.recording().is_some();
     recording || s.kernel.overlays.has_kind(OverlayKind::Dialog)
 }
 
@@ -122,7 +116,7 @@ pub(crate) fn window_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     // The field that passed this key on already showed it to the sequence.
-    if tx.focused().is_some() && s.kernel.slots.untracked(&SEQUENCE).seen == Seen::Passed(ev.clone()) {
+    if tx.focused().is_some() && matches!(&s.kernel.slots.untracked(&SEQUENCE).seen, Seen::Passed(passed) if passed == ev) {
         s.kernel.slots.get_mut(&SEQUENCE).seen = Seen::Nothing;
         return false;
     }
@@ -207,14 +201,7 @@ pub(crate) fn terminal_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> TerminalK
         && !tx.key_repeat()
         && leader.matches_tx(ev, tx)
     {
-        let stroke = BufferedKey {
-            ev: ev.clone(),
-            physical_key: tx.physical_key(),
-            key_base: tx.key_base(),
-            key_modifier_state: tx.key_modifier_state(),
-            key_fallback: tx.key_fallback(),
-            chord: leader,
-        };
+        let stroke = buffered(ev, tx, leader);
         let slot = s.kernel.slots.get_mut(&SEQUENCE);
         slot.leader_armed = true;
         slot.leader_stroke = Some(stroke);
@@ -235,6 +222,24 @@ pub(crate) fn terminal_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> TerminalK
     TerminalKeyIntercept::Pass
 }
 
+/// `ev` as the chord machine buffers it: the stroke's platform details from `tx`, matched as `chord`.
+fn buffered(ev: &KeyEvent, tx: &Tx, chord: Chord) -> BufferedKey {
+    BufferedKey {
+        ev: ev.clone(),
+        physical_key: tx.physical_key(),
+        key_base: tx.key_base(),
+        key_modifier_state: tx.key_modifier_state(),
+        key_fallback: tx.key_fallback(),
+        chord,
+    }
+}
+
+/// Buffers `key` with no timeout: a pending chord waits until a key ends it.
+fn buffer(key: BufferedKey) -> ChordEvent {
+    let scope = PendingScope::default();
+    ChordEvent::Buffer { key, has_exact_match: false, scope, now: 0.0, timeout_secs: f64::INFINITY }
+}
+
 fn try_leader_multi_stroke(s: &mut App, leader_buf: BufferedKey, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(chords) = keymap::overrides::chords_keymap() else {
         return false;
@@ -243,7 +248,8 @@ fn try_leader_multi_stroke(s: &mut App, leader_buf: BufferedKey, ev: &KeyEvent, 
     let strokes = [leader_buf.as_stroke(), StrokeRef::from_tx(ev, tx)];
     let matched = chords.match_strokes_filtered(&strokes, &ctx, &[&ctx], |_| false);
     if let Some(id) = matched.exact.into_iter().flatten().next() {
-        run(s, &id, tx);
+        let chord = exact_matched_chord(&id, &strokes, tx.key_platform()).or(matched.last_chord);
+        run(s, &id, chord, tx);
         return true;
     }
     if matched.has_longer_prefix
@@ -251,27 +257,8 @@ fn try_leader_multi_stroke(s: &mut App, leader_buf: BufferedKey, ev: &KeyEvent, 
     {
         let mut machine = s.kernel.slots.untracked(&SEQUENCE).machine.clone();
         drop(machine.step(ChordEvent::Cancel));
-        drop(machine.step(ChordEvent::Buffer {
-            key: leader_buf,
-            has_exact_match: false,
-            scope: PendingScope::default(),
-            now: 0.0,
-            timeout_secs: f64::INFINITY,
-        }));
-        drop(machine.step(ChordEvent::Buffer {
-            key: BufferedKey {
-                ev: ev.clone(),
-                physical_key: tx.physical_key(),
-                key_base: tx.key_base(),
-                key_modifier_state: tx.key_modifier_state(),
-                key_fallback: tx.key_fallback(),
-                chord,
-            },
-            has_exact_match: false,
-            scope: PendingScope::default(),
-            now: 0.0,
-            timeout_secs: f64::INFINITY,
-        }));
+        drop(machine.step(buffer(leader_buf)));
+        drop(machine.step(buffer(buffered(ev, tx, chord))));
         s.kernel.slots.get_mut(&SEQUENCE).machine = machine;
         tx.instant();
         return true;
@@ -330,14 +317,11 @@ fn dispatch_leader_shorthand(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn synthesize_shorthand(ev: &KeyEvent, tx: &Tx, primary: bool, mac: bool) -> Option<KeyEvent> {
-    let mods = if primary {
-        if mac {
-            Mods { shift: ev.mods.shift, cmd: true, logo: true, alt: false, ctrl: false }
-        } else {
-            Mods { shift: ev.mods.shift, cmd: true, ctrl: true, alt: false, logo: false }
-        }
-    } else {
-        Mods { shift: ev.mods.shift, ctrl: true, cmd: false, alt: false, logo: false }
+    let shift = ev.mods.shift;
+    let mods = match (primary, mac) {
+        (true, true) => Mods { shift, cmd: true, logo: true, alt: false, ctrl: false },
+        (true, false) => Mods { shift, cmd: true, ctrl: true, alt: false, logo: false },
+        (false, _) => Mods { shift, ctrl: true, cmd: false, alt: false, logo: false },
     };
     let key = match &ev.key {
         Key::Text(t) => {
@@ -357,20 +341,8 @@ fn synthesize_shorthand(ev: &KeyEvent, tx: &Tx, primary: bool, mac: bool) -> Opt
                 if primary { Key::Command(base) } else { Key::Text(base.to_string()) }
             }
         }
-        Key::Up
-        | Key::Down
-        | Key::Left
-        | Key::Right
-        | Key::Home
-        | Key::End
-        | Key::PageUp
-        | Key::PageDown
-        | Key::Tab
-        | Key::Enter
-        | Key::Backspace
-        | Key::Delete
-        | Key::Insert
-        | Key::Function(_) => ev.key.clone(),
+        Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown
+        | Key::Tab | Key::Enter | Key::Backspace | Key::Delete | Key::Insert | Key::Function(_) => ev.key.clone(),
         _ => return None,
     };
     Some(KeyEvent { key, mods })
@@ -392,7 +364,7 @@ fn key(s: &mut App, ev: &KeyEvent, editing: bool, tx: &mut Tx) -> bool {
     let bare = ev.mods == Mods::default();
     let blocked = is_blocked(s);
     let mut machine = s.kernel.slots.untracked(&SEQUENCE).machine.clone();
-    let mut run_id: Option<String> = None;
+    let mut run_id: Option<(String, Option<Chord>)> = None;
     let (took, effects) = if blocked {
         (false, machine.step(ChordEvent::Cancel))
     } else if matches!(ev.key, Key::Escape) && bare {
@@ -409,8 +381,9 @@ fn key(s: &mut App, ev: &KeyEvent, editing: bool, tx: &mut Tx) -> bool {
         }
     } else if let Some(chords) = keymap::overrides::chords_keymap() {
         let ctx = KeyContext::new();
-        let mut strokes: Vec<StrokeRef<'_>> =
-            machine.pending_keys().iter().map(BufferedKey::as_stroke).collect();
+        let pending = machine.pending_keys();
+        let mut strokes: Vec<StrokeRef<'_>> = Vec::with_capacity(pending.len() + 1);
+        strokes.extend(pending.iter().map(BufferedKey::as_stroke));
         strokes.push(StrokeRef::from_tx(ev, tx));
         let matched = chords.match_strokes_filtered(
             &strokes,
@@ -419,26 +392,13 @@ fn key(s: &mut App, ev: &KeyEvent, editing: bool, tx: &mut Tx) -> bool {
             |c| editing && suppress_in_text_field(c),
         );
         if let Some(id) = matched.exact.into_iter().flatten().next() {
-            run_id = Some(id);
+            let chord = exact_matched_chord(&id, &strokes, tx.key_platform()).or(matched.last_chord);
+            run_id = Some((id, chord));
             (true, machine.step(ChordEvent::Completed))
         } else if matched.has_longer_prefix
             && let Some(chord) = matched.last_chord
         {
-            let fx = machine.step(ChordEvent::Buffer {
-                key: BufferedKey {
-                    ev: ev.clone(),
-                    physical_key: tx.physical_key(),
-                    key_base: tx.key_base(),
-                    key_modifier_state: tx.key_modifier_state(),
-                    key_fallback: tx.key_fallback(),
-                    chord,
-                },
-                has_exact_match: false,
-                scope: PendingScope::default(),
-                now: 0.0,
-                timeout_secs: f64::INFINITY,
-            });
-            (true, fx)
+            (true, machine.step(buffer(buffered(ev, tx, chord))))
         } else {
             (false, machine.step(ChordEvent::Mismatch { scope_matches: false }))
         }
@@ -449,23 +409,35 @@ fn key(s: &mut App, ev: &KeyEvent, editing: bool, tx: &mut Tx) -> bool {
         tx.instant();
         s.kernel.slots.get_mut(&SEQUENCE).machine = machine;
     }
-    if let Some(id) = run_id {
-        run(s, &id, tx);
+    if let Some((id, chord)) = run_id {
+        run(s, &id, chord, tx);
     }
     took
+}
+
+/// Returns the final `Chord` of the exact binding for `id` whose strokes match `strokes`
+/// (avoiding `StrokeMatch::last_chord`, which Rune may pick from a longer matching prefix).
+fn exact_matched_chord(id: &str, strokes: &[StrokeRef<'_>], platform: KeyPlatform) -> Option<Chord> {
+    let kb = keymap::overrides::bindings(id)?;
+    kb.sequences().iter().rev().find_map(|seq| {
+        let chords = seq.chords();
+        (chords.len() == strokes.len()
+            && strokes.iter().zip(chords.iter()).all(|(s, c)| s.matches(c, platform)))
+        .then(|| chords[chords.len() - 1])
+    })
 }
 
 /// Runs the command whose chord just finished. A table row's command lives in the key handler
 /// that owns its shortcut, so the handlers run once more with that row fired: each
 /// `Bind::matches` then answers for it alone, and the stand-in key (a modifier's release) is
 /// nobody's shortcut. Any other command runs by its id, as the palette runs it.
-fn run(s: &mut App, id: &str, tx: &mut Tx) {
+fn run(s: &mut App, id: &str, chord: Option<Chord>, tx: &mut Tx) {
     if Bind::by_id(id).is_none() {
         s.run_command(id, tx);
         return;
     }
     let stand_in = KeyEvent { key: Key::Modifier { modifier: Modifier::Fn, pressed: false }, mods: Mods::default() };
-    sequence::with_fired(id, || super::keys::on_key(s, &stand_in, tx));
+    sequence::with_fired_chord(id, chord, || super::keys::on_key(s, &stand_in, tx));
 }
 
 /// The command's title for the hint (`command.title(id)`), its id when it has none here.
@@ -491,28 +463,71 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
 }
 
 fn pending_chord_view(s: &App, p: &Pal, machine: &ChordMachine) -> El {
-    let ghost = |chord: Chord| {
-        keycap::chord(p, keymap::caps(chord), KeycapSize::Md, KeycapTone::Quiet)
-    };
     let chords = keymap::overrides::chords_keymap();
     let ctx = KeyContext::new();
     let next = chords
         .as_deref()
         .map(|km| km.pending_continuations_in(machine, &ctx, &[&ctx]))
         .unwrap_or_default();
-    let mut keys = col().key("key-sequence-keys").gap(4.0);
-    let mut names = col().key("key-sequence-names").gap(4.0).grow(1.0).shrink().min_w(0.0);
-    for (n, cont) in next.into_iter().enumerate() {
+    let rows = next.into_iter().map(|cont| {
         // A stroke that both runs a command and goes on shows as going on.
         let name = if cont.has_more {
             "…".to_owned()
         } else {
             cont.action.map_or_else(|| "…".to_owned(), |id| title(s, id))
         };
-        keys = keys.child(row().key(format!("key-{n}")).h(18.0).center_y().child(ghost(cont.chord)));
-        names = names.child(row().key(format!("name-{n}")).h(18.0).center_y().child(text(name).font(ROW).color(p.text).truncate()));
-    }
+        (keycap::chord(p, keymap::caps(cont.chord), KeycapSize::Md, KeycapTone::Quiet), name)
+    });
     let held_caps: Vec<String> = machine.pending_chords().flat_map(keymap::caps).collect();
+    let held = keycap::chord(p, &held_caps, KeycapSize::Md, KeycapTone::Selected);
+    hint_card(p, held, hint_rows(p, rows))
+}
+
+fn leader_view(s: &App, p: &Pal) -> Option<El> {
+    let leader = s.settings.terminal_leader_key()?;
+    if is_blocked(s) || s.terminal_focus().is_none() {
+        return None;
+    }
+    let leader_caps = keymap::caps(leader);
+    // Two fixed rows plus up to four live shortcuts: one allocation, no regrowth on `extend`.
+    let mut hints: Vec<(Vec<String>, String)> = Vec::with_capacity(6);
+    hints.push((leader_caps.clone(), t!("rune.keySequence.sendToTerminal").to_owned()));
+    hints.push((keymap::caps(Chord::new(ChordKey::Escape)), t!("rune.keySequence.cancel").to_owned()));
+    let live: [(Vec<String>, String); 4] = [
+        (Bind::Palette.keycaps(), Bind::Palette.binding().title()),
+        (keymap::TERMINAL_TOGGLE.keycaps(), t!("desktop.menu.toggleTerminal").to_owned()),
+        (Bind::TabClose.keycaps(), Bind::TabClose.binding().title()),
+        (
+            if s.shows_sidebar() { Bind::Sidebar.keycaps() } else { Vec::new() },
+            Bind::Sidebar.binding().title(),
+        ),
+    ];
+    hints.extend(live.into_iter().filter(|(caps, _)| !caps.is_empty()));
+    let rows = hints
+        .into_iter()
+        .map(|(caps, name)| (keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Quiet), name));
+    let header = row()
+        .gap(8.0)
+        .center_y()
+        .child(keycap::chord(p, &leader_caps, KeycapSize::Md, KeycapTone::Selected))
+        .child(text(t!("rune.keySequence.leader")).font(ROW).color(p.muted));
+    Some(hint_card(p, header, hint_rows(p, rows)))
+}
+
+/// The hint's keycap and name columns: a row per `(keycaps, name)`.
+fn hint_rows(p: &Pal, rows: impl Iterator<Item = (El, String)>) -> El {
+    let mut keys = col().key("key-sequence-keys").gap(4.0);
+    let mut names = col().key("key-sequence-names").gap(4.0).grow(1.0).shrink().min_w(0.0);
+    for (n, (caps, name)) in rows.enumerate() {
+        keys = keys.child(row().key(format!("key-{n}")).h(18.0).center_y().child(caps));
+        let name = text(name).font(ROW).color(p.text).truncate();
+        names = names.child(row().key(format!("name-{n}")).h(18.0).center_y().child(name));
+    }
+    row().gap(12.0).child(keys).child(names)
+}
+
+/// `KeySequenceHint`'s card, `header` over `rows`, centred at the window's foot.
+fn hint_card(p: &Pal, header: El, rows: El) -> El {
     let card = col()
         .key("key-sequence-hint")
         .role("status")
@@ -523,68 +538,7 @@ fn pending_chord_view(s: &App, p: &Pal, machine: &ChordMachine) -> El {
         .radius(10.0)
         .fill(p.bg_base)
         .elevate(p.floating)
-        .child(keycap::chord(p, &held_caps, KeycapSize::Md, KeycapTone::Selected))
-        .child(row().gap(12.0).child(keys).child(names));
-    row().key("key-sequence").pin(Some(0.0), None, Some(0.0), Some(24.0)).justify_center().inert().raise().child(card)
-}
-
-fn leader_view(s: &App, p: &Pal) -> Option<El> {
-    let leader = s.settings.terminal_leader_key()?;
-    if is_blocked(s) || s.terminal_focus().is_none() {
-        return None;
-    }
-    let leader_caps = keymap::caps(leader);
-    let mut hints: Vec<(Vec<String>, String)> = vec![
-        (leader_caps.clone(), t!("rune.keySequence.sendToTerminal").to_owned()),
-        (keymap::caps(Chord::new(ChordKey::Escape)), t!("rune.keySequence.cancel").to_owned()),
-    ];
-    let live: [(Vec<String>, String); 4] = [
-        (Bind::Palette.keycaps(), Bind::Palette.binding().title()),
-        (keymap::TERMINAL_TOGGLE.keycaps(), t!("desktop.menu.toggleTerminal").to_owned()),
-        (Bind::TabClose.keycaps(), Bind::TabClose.binding().title()),
-        (
-            if s.shows_sidebar() { Bind::Sidebar.keycaps() } else { Vec::new() },
-            Bind::Sidebar.binding().title(),
-        ),
-    ];
-    for (caps, label) in live {
-        if !caps.is_empty() {
-            hints.push((caps, label));
-        }
-    }
-    let mut keys = col().key("key-sequence-keys").gap(4.0);
-    let mut names = col().key("key-sequence-names").gap(4.0).grow(1.0).shrink().min_w(0.0);
-    for (n, (caps, name)) in hints.into_iter().enumerate() {
-        keys = keys.child(
-            row()
-                .key(format!("key-{n}"))
-                .h(18.0)
-                .center_y()
-                .child(keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Quiet)),
-        );
-        names = names.child(
-            row()
-                .key(format!("name-{n}"))
-                .h(18.0)
-                .center_y()
-                .child(text(name).font(ROW).color(p.text).truncate()),
-        );
-    }
-    let header = row()
-        .gap(8.0)
-        .center_y()
-        .child(keycap::chord(p, &leader_caps, KeycapSize::Md, KeycapTone::Selected))
-        .child(text(t!("rune.keySequence.leader")).font(ROW).color(p.muted));
-    let card = col()
-        .key("key-sequence-hint")
-        .role("status")
-        .min_w(240.0)
-        .padding(12.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(p.bg_base)
-        .elevate(p.floating)
         .child(header)
-        .child(row().gap(12.0).child(keys).child(names));
-    Some(row().key("key-sequence").pin(Some(0.0), None, Some(0.0), Some(24.0)).justify_center().inert().raise().child(card))
+        .child(rows);
+    row().key("key-sequence").pin(Some(0.0), None, Some(0.0), Some(24.0)).justify_center().inert().raise().child(card)
 }

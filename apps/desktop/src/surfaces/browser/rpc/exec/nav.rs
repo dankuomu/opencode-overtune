@@ -8,10 +8,10 @@ use std::time::Duration;
 use browser_pane::PreviewSpec;
 use browser_pane::policy::local_file_path;
 use browser_pane::policy::preview::relative_to_root;
-use opencode_kit::browser_rpc::{Command, Outcome, failure_code};
+use opencode_kit::browser_rpc::{Command, Outcome, Tab, failure_code};
 use rune::Tx;
 use rune::time::Instant;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::super::session::SessionAttachment;
 use super::same_doc::SameDocProbe;
@@ -25,6 +25,67 @@ use crate::App;
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const LOAD_SETTLE_GRACE: Duration = Duration::from_millis(1_200);
+/// Hard wall-clock cap for extending load/command waits while a cold browser engine downloads
+/// and verifies on first use.
+const ENGINE_DOWNLOAD_CAP: Duration = Duration::from_secs(300);
+/// Deadline extension granted when a cold engine download advances or enters verification
+/// (exceeds `net_trust::sidecar::STALL_TIMEOUT` = 25 s so slow chunks do not time out early).
+const ENGINE_PROGRESS_EXTENSION: Duration = Duration::from_secs(30);
+
+/// Explicit progress state while waiting on a cold browser-engine download or verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EngineWaitProgress {
+    /// Normal wait (not currently extending for an engine download/verify).
+    #[default]
+    Idle,
+    /// Engine is downloading; records the highest byte count seen so only forward progress extends
+    /// the deadline (capped at `origin + ENGINE_DOWNLOAD_CAP`).
+    Downloading { downloaded_bytes: u64 },
+    /// Engine archive finished downloading and is verifying signatures/unpacking; grants one verify
+    /// extension (capped at `origin + ENGINE_DOWNLOAD_CAP`).
+    Verifying,
+}
+
+impl EngineWaitProgress {
+    /// Advances on `status` and extends `*deadline` while a cold download makes forward progress
+    /// or enters verification, capped at `origin + ENGINE_DOWNLOAD_CAP`. Leaving
+    /// `Downloading | Verifying` grants a fresh `base_timeout` window (still capped) so cold
+    /// startup/navigation does not expire right after a download finishes.
+    pub(super) fn extend(
+        &mut self,
+        status: &browser_pane::EngineStatus,
+        now: Instant,
+        origin: Instant,
+        base_timeout: Duration,
+        deadline: &mut Instant,
+    ) {
+        let cap = origin + ENGINE_DOWNLOAD_CAP;
+        match (*self, status) {
+            (Self::Idle | Self::Verifying, browser_pane::EngineStatus::Downloading { downloaded_bytes, .. }) => {
+                *self = Self::Downloading { downloaded_bytes: *downloaded_bytes };
+                *deadline = (*deadline).max((now + ENGINE_PROGRESS_EXTENSION).min(cap));
+            }
+            (
+                Self::Downloading { downloaded_bytes: prev },
+                browser_pane::EngineStatus::Downloading { downloaded_bytes, .. },
+            ) => {
+                if *downloaded_bytes > prev {
+                    *self = Self::Downloading { downloaded_bytes: *downloaded_bytes };
+                    *deadline = (*deadline).max((now + ENGINE_PROGRESS_EXTENSION).min(cap));
+                }
+            }
+            (Self::Idle | Self::Downloading { .. }, browser_pane::EngineStatus::Verifying) => {
+                *self = Self::Verifying;
+                *deadline = (*deadline).max((now + ENGINE_PROGRESS_EXTENSION).min(cap));
+            }
+            (Self::Verifying, browser_pane::EngineStatus::Verifying) | (Self::Idle, _) => {}
+            (Self::Downloading { .. } | Self::Verifying, _) => {
+                *self = Self::Idle;
+                *deadline = (*deadline).max((now + base_timeout).min(cap));
+            }
+        }
+    }
+}
 
 /// State carried while waiting for a tab navigation/load to settle.
 pub(super) struct WaitLoadState {
@@ -39,8 +100,10 @@ pub(super) struct WaitLoadState {
     /// Back/forward while extensions run: the page's own answer for a same-document entry.
     pub same_doc: Option<SameDocProbe>,
     pub prev_rejected: u64,
+    pub created_at: Instant,
     pub started_at: Instant,
     pub deadline: Instant,
+    pub engine_wait: EngineWaitProgress,
 }
 
 fn commit_baseline(att: &SessionAttachment, app: &App, host_id: u64, is_new_tab: bool) -> settle::CommitBaseline {
@@ -63,8 +126,19 @@ impl WaitLoadState {
         saw_loading: bool, commit_base: settle::CommitBaseline, prev_rejected: u64, now: Instant,
     ) -> Self {
         Self {
-            host_id, wire_tab_id, preview_path, close_on_fail, saw_loading, commit_base,
-            history_from: None, same_doc: None, prev_rejected, started_at: now, deadline: now + LOAD_TIMEOUT,
+            host_id,
+            wire_tab_id,
+            preview_path,
+            close_on_fail,
+            saw_loading,
+            commit_base,
+            history_from: None,
+            same_doc: None,
+            prev_rejected,
+            created_at: now,
+            started_at: now,
+            deadline: now + LOAD_TIMEOUT,
+            engine_wait: EngineWaitProgress::Idle,
         }
     }
 }
@@ -105,8 +179,17 @@ fn tab_or_preview_outcome(
     let Some(wire) = att.wire_tab(app, host_id) else {
         return Outcome::fail(missing_code, missing_msg);
     };
+    #[derive(serde::Serialize)]
+    struct PreviewOutcome<'a> {
+        path: &'a str,
+        #[serde(rename = "tabID")]
+        tab_id: &'a str,
+        url: &'a str,
+        tab: &'a Tab,
+    }
     if let Some(path) = preview_path {
-        Outcome::ok(json!({ "path": path, "tabID": wire_tab_id, "url": wire.url, "tab": wire }), Vec::new())
+        let payload = PreviewOutcome { path, tab_id: wire_tab_id, url: &wire.url, tab: &wire };
+        Outcome::ok(serde_json::to_value(&payload).unwrap_or(Value::Null), Vec::new())
     } else {
         Outcome::ok(serde_json::to_value(wire).unwrap_or(Value::Null), Vec::new())
     }
@@ -124,7 +207,10 @@ fn finish_mock_or_wait_load(
             att, app, host_id, &wire_tab_id, preview_path.as_deref(), missing_code, missing_msg,
         ));
     }
-    let (_, saw_loading) = tab_rejected_and_loading(app, host_id);
+    let saw_loading = matches!(
+        app.workspace_panes.browser.host.status(),
+        browser_pane::EngineStatus::Ready
+    ) && tab_rejected_and_loading(app, host_id).1;
     StepOutcome::Pending(ExecPhase::WaitLoad(WaitLoadState::new(
         host_id, wire_tab_id, preview_path, close_on_fail, saw_loading, commit_base, prev_rejected, now,
     )))
@@ -488,7 +574,10 @@ pub(super) fn step_wait_load(
         maybe_close_failed_open(att, app, st, Some("engine_failed"), tx);
         return Some(fail);
     }
-    if !matches!(app.workspace_panes.browser.host.status(), browser_pane::EngineStatus::Ready) {
+    let status = app.workspace_panes.browser.host.status();
+    if !matches!(status, browser_pane::EngineStatus::Ready) {
+        st.saw_loading = false;
+        st.engine_wait.extend(&status, now, st.created_at, LOAD_TIMEOUT, &mut st.deadline);
         if now >= st.deadline {
             return Some(Outcome::fail(
                 failure_code::NAVIGATION_FAILED,
@@ -499,6 +588,7 @@ pub(super) fn step_wait_load(
         st.started_at = now;
         return None;
     }
+    st.engine_wait.extend(&status, now, st.created_at, LOAD_TIMEOUT, &mut st.deadline);
     if let Some(site) = app.workspace_panes.browser.host.take_agent_passkey_refused(st.host_id) {
         return Some(Outcome::fail(
             failure_code::SIGN_IN_REQUIRED,
@@ -508,6 +598,9 @@ pub(super) fn step_wait_load(
     if let (Some(probe), Some(from)) = (st.same_doc.as_mut(), st.history_from.as_ref()) {
         let url = app.workspace_panes.browser.host.tab(st.host_id).map(|t| t.url.clone()).unwrap_or_default();
         probe.step(app, st.host_id, &url, &from.url);
+    }
+    if app.workspace_panes.browser.host.tab(st.host_id).is_some_and(browser_pane::BrowserTab::engine_confirmed) {
+        att.ensure_tab_cdp(app, st.host_id);
     }
     let Some(tab) = app.workspace_panes.browser.host.tab(st.host_id) else {
         return Some(Outcome::fail(failure_code::NAVIGATION_FAILED, "Browser tab closed while loading."));

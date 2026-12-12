@@ -1,14 +1,15 @@
 //! Shared `desktop-rune-mcp-router` service, session-chain routing, off-router ancestor probes,
 //! and off-UI connection/parent-map disposal.
 
-use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 
 use opencode_kit::client::Server;
 use opencode_kit::client_mcp::{ClientMcp, McpCall, McpResult};
 use rune::Waker;
+use rune::task::Queue;
+use rustc_hash::FxHashMap;
 
 use super::{
     EndpointKey, RoutedCall, RuneMcpHub, SESSION_NOT_OPEN_ERROR, WindowEntry, is_browser_tool,
@@ -17,16 +18,17 @@ use super::{
 
 /// Cached `(endpoint_key, session_id) -> parent_id` entries discovered via `/api/session/<id>`,
 /// keyed by [`Server::endpoint_key`] so distinct credentials on the same URL never share state.
-pub(super) type ParentCache = HashMap<(EndpointKey, String), Option<String>>;
+pub(super) type ParentCache = FxHashMap<(EndpointKey, String), Option<String>>;
 
-/// Explicit lifecycle state machine for the process-wide shared `desktop-rune-mcp-router` service.
-/// Transitions to `Running` only after `rune::task::serve` succeeds, and drops its sender on
-/// `stop` so the router exits once all open `ClientMcp` connections close.
+/// Explicit lifecycle state machine for the process-wide shared `desktop-rune-mcp-router` queue.
+/// Borrows a shared task-pool worker only while routing a `tools/call` (zero idle OS threads at
+/// rest), and drops its queue handle on `stop` so cached parent state frees once all open
+/// `ClientMcp` connections close.
 #[derive(Default)]
 pub(super) enum RouterState {
     #[default]
     Stopped,
-    Running(Sender<(Server, McpCall)>),
+    Running(Queue<(Server, McpCall)>),
 }
 
 impl RouterState {
@@ -34,23 +36,17 @@ impl RouterState {
         *self = Self::Stopped;
     }
 
-    pub(super) fn ensure_running(&mut self, hub: &Arc<RuneMcpHub>) -> Option<Sender<(Server, McpCall)>> {
+    pub(super) fn ensure_running(&mut self, hub: &Arc<RuneMcpHub>) -> Queue<(Server, McpCall)> {
         if let Self::Running(tx) = self {
-            return Some(tx.clone());
+            return tx.clone();
         }
-        let (tx, rx) = channel::<(Server, McpCall)>();
         let weak = Arc::downgrade(hub);
-        let parent_cache: Arc<Mutex<ParentCache>> = Arc::new(Mutex::new(HashMap::new()));
-        // One shared thread natively; drained between page events in a browser (`rune::task::serve`).
-        match rune::task::serve("desktop-rune-mcp-router", rx, move |(router_srv, call)| {
+        let parent_cache: Arc<Mutex<ParentCache>> = Arc::new(Mutex::new(FxHashMap::default()));
+        let tx = rune::task::queue("desktop-rune-mcp-router", move |(router_srv, call)| {
             route(&weak, &router_srv, &parent_cache, call)
-        }) {
-            Ok(()) => {
-                *self = Self::Running(tx.clone());
-                Some(tx)
-            }
-            Err(_) => None,
-        }
+        });
+        *self = Self::Running(tx.clone());
+        tx
     }
 }
 
@@ -143,7 +139,7 @@ fn match_window(
     };
 
     let inner = lock(&hub.inner);
-    let mut merged_parents: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut merged_parents: FxHashMap<&str, Option<&str>> = FxHashMap::default();
     for (k, v) in &cached_for_ep {
         merged_parents.insert(k.as_str(), v.as_deref());
     }
@@ -217,9 +213,9 @@ fn should_probe_ancestors(hub: &RuneMcpHub, server: &Server, sid: &str, cache: &
     has_open
 }
 
-/// Closes connections and frees retired large parent maps off the UI thread via Rune's shared
-/// task pool so WebSocket joins (330-820 ms on cross-server tab switch) and bulk string frees do
-/// not stall interactive frames or spawn dedicated OS threads on the UI thread.
+/// Closes connections and frees retired large parent maps off the UI thread via the shared
+/// `opencode_ui::drop_off_ui` background drop queue so cross-folder swaps do not block
+/// interactive frames or spawn a fresh task per switch.
 pub(super) fn close_later(
     conns: Vec<ClientMcp>,
     entries: impl IntoIterator<Item = WindowEntry>,
@@ -232,7 +228,7 @@ pub(super) fn close_later(
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    drop(rune::task::spawn("desktop-rune-mcp-close", move || drop((conns, retired))));
+    opencode_ui::drop_off_ui((conns, retired));
     #[cfg(target_arch = "wasm32")]
     drop((conns, retired));
 }

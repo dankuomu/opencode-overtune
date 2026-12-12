@@ -120,7 +120,7 @@ fn engine_msg_heap_bytes(msg: &EngineMsg) -> usize {
 
 impl BrowserHost {
     /// Approximate heap bytes retained by [`BrowserHost`]: open/hibernated tab metadata,
-    /// software-fallback CPU `ByteFrame`s, favicon caches, queued CDP/IPC payloads (`held`),
+    /// software-fallback CPU frames (`ByteFrame` or pure-CPU `Pixels`), favicon caches, queued CDP/IPC payloads (`held`),
     /// site permissions & zoom tables, remote proxy configs, and extension action snapshots.
     /// Excludes GPU-backed shared textures (`SharedTexture`, `IOSurface`, `dmabuf`) which live
     /// outside Rust `GlobalAlloc`.
@@ -253,8 +253,8 @@ impl BrowserHost {
             total = total.saturating_add(u.capacity());
         }
         if let Ok(held) = self.held.try_borrow() {
-            total = total.saturating_add(held.capacity().saturating_mul(size_of::<EngineMsg>()));
-            for msg in held.iter() {
+            total = total.saturating_add(held.capacity().saturating_mul(size_of::<(u64, EngineMsg)>()));
+            for (_, msg) in held.iter() {
                 total = total.saturating_add(engine_msg_heap_bytes(msg));
             }
         }

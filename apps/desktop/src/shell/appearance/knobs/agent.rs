@@ -5,7 +5,7 @@
 
 use rune::Tx;
 use rune_knobs::{Group, Knob};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::{
     EXPERIMENTAL_GROUP, find_mirror, groups, mirror_set, persist, pull_settings, reseed_mirrors,
@@ -22,20 +22,20 @@ enum Kind {
 }
 
 fn kind(knob: &Knob) -> Kind {
-    if knob.labels.len() == 2 && knob.labels[0] == "Off" && knob.labels[1] == "On" {
-        Kind::Bool
-    } else if knob.labels.is_empty() {
-        Kind::Number
-    } else {
-        Kind::Choice
+    match knob.labels {
+        ["Off", "On"] => Kind::Bool,
+        [] => Kind::Number,
+        _ => Kind::Choice,
     }
 }
 
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Number => "number",
-        Kind::Bool => "bool",
-        Kind::Choice => "choice",
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Number => "number",
+            Kind::Bool => "bool",
+            Kind::Choice => "choice",
+        }
     }
 }
 
@@ -49,8 +49,20 @@ fn choice_index(knob: &Knob, value: f32) -> usize {
     (value.round().max(0.0) as usize).min(knob.labels.len().saturating_sub(1))
 }
 
+/// `items` joined by ", ", each between `quote`s.
+fn join<'a>(items: impl IntoIterator<Item = &'a str>, quote: &str) -> String {
+    let mut out = String::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.extend([quote, item, quote]);
+    }
+    out
+}
+
 fn choice_labels(knob: &Knob) -> String {
-    knob.labels.iter().map(|label| format!("\"{label}\"")).collect::<Vec<_>>().join(", ")
+    join(knob.labels.iter().copied(), "\"")
 }
 
 /// A knob's value in its own kind: a switch is a bool and a choice its label.
@@ -81,38 +93,37 @@ fn current_value(app: &App, knob: &Knob) -> f32 {
 }
 
 /// One knob as `knobs_list` reports it.
-fn row(app: &App, group: &Group, knob: &Knob) -> Value {
-    let value = current_value(app, knob);
+fn row_for(group: &Group, knob: &Knob, value: f32, moved: bool) -> Value {
     let kind = kind(knob);
-    let mut out = Map::new();
-    out.insert("group".to_owned(), json!(group.name));
-    out.insert("name".to_owned(), json!(knob.name));
-    out.insert("label".to_owned(), json!(knob.title()));
-    out.insert("kind".to_owned(), json!(kind_name(kind)));
-    out.insert("value".to_owned(), value_json(knob, value));
-    out.insert("default".to_owned(), value_json(knob, knob.default));
-    out.insert("modified".to_owned(), json!((value - knob.default).abs() > 1e-4));
+    let mut out = json!({
+        "group": group.name, "name": knob.name, "label": knob.title(), "kind": kind.name(),
+        "value": value_json(knob, value), "default": value_json(knob, knob.default), "modified": moved,
+    });
     match kind {
         Kind::Number => {
-            out.insert("min".to_owned(), number(knob.min));
-            out.insert("max".to_owned(), number(knob.max));
+            out["min"] = number(knob.min);
+            out["max"] = number(knob.max);
             if knob.step > 0.0 {
-                out.insert("step".to_owned(), number(knob.step));
+                out["step"] = number(knob.step);
             }
         }
-        Kind::Choice => {
-            out.insert("choices".to_owned(), json!(knob.labels));
-        }
+        Kind::Choice => out["choices"] = json!(knob.labels),
         Kind::Bool => {}
     }
-    if !knob.describe().is_empty() {
-        out.insert("description".to_owned(), json!(knob.describe()));
+    let description = knob.describe();
+    if !description.is_empty() {
+        out["description"] = json!(description);
     }
-    Value::Object(out)
+    out
 }
 
-fn listed(groups: &[&Group]) -> String {
-    groups.iter().map(|group| group.name).collect::<Vec<_>>().join(", ")
+fn listed<'a>(groups: impl IntoIterator<Item = &'a Group>) -> String {
+    join(groups.into_iter().map(|group| group.name), "")
+}
+
+/// Every knob of `groups`, each with its group.
+fn every_knob(groups: Vec<&'static Group>) -> Vec<(&'static Group, &'static Knob)> {
+    groups.into_iter().flat_map(|group| group.knobs.iter().map(move |knob| (group, knob))).collect()
 }
 
 /// Selects all groups in `pool`, or the one named by `group` (case-insensitive).
@@ -120,9 +131,15 @@ fn selected_from(pool: &'static [Group], group: Option<&str>) -> Result<Vec<&'st
     let Some(want) = group else { return Ok(pool.iter().collect()) };
     let found: Vec<&'static Group> = pool.iter().filter(|group| group.name.eq_ignore_ascii_case(want)).collect();
     if found.is_empty() {
-        return Err(format!("No knob group {want:?}. Groups: {}.", listed(&pool.iter().collect::<Vec<_>>())));
+        return Err(no_group(want, pool));
     }
     Ok(found)
+}
+
+#[cold]
+#[inline(never)]
+fn no_group(want: &str, pool: &'static [Group]) -> String {
+    format!("No knob group {want:?}. Groups: {}.", listed(pool))
 }
 
 /// The panel's visible groups, or the one named by `group` (case-insensitive).
@@ -130,42 +147,56 @@ fn selected(app: &App, group: Option<&str>) -> Result<Vec<&'static Group>, Strin
     selected_from(visible_groups(app), group)
 }
 
-fn matches(query: &str, group: &Group, knob: &Knob) -> bool {
-    let query = query.to_lowercase();
-    [group.name, knob.name, knob.title(), knob.describe()].iter().any(|text| text.to_lowercase().contains(&query))
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        contains_ascii_icase(haystack, needle_lower)
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn knob_matches(query_lower: &str, knob: &Knob) -> bool {
+    [knob.name, knob.title(), knob.describe()].iter().any(|text| contains_icase(text, query_lower))
 }
 
 /// The live panel's groups and knobs, with each knob's kind, value and range.
 pub(crate) fn list(app: &App, group: Option<&str>, query: Option<&str>, modified_only: bool) -> Result<Value, String> {
     let groups = selected(app, group)?;
-    let mut out = Vec::new();
+    let query_lower = query.map(str::to_lowercase);
+    let mut out = Vec::with_capacity(groups.len());
     let (mut total, mut modified) = (0usize, 0usize);
     for group in groups {
+        let group_matches = query_lower.as_deref().is_none_or(|q| contains_icase(group.name, q));
         let mut rows = Vec::new();
         for knob in group.knobs {
-            if query.is_some_and(|query| !matches(query, group, knob)) {
+            if !group_matches && query_lower.as_deref().is_some_and(|q| !knob_matches(q, knob)) {
                 continue;
             }
-            let row = row(app, group, knob);
+            let value = current_value(app, knob);
+            let moved = (value - knob.default).abs() > 1e-4;
             total += 1;
-            let moved = row.get("modified").and_then(Value::as_bool).unwrap_or(false);
-            if moved {
-                modified += 1;
-            }
+            modified += usize::from(moved);
             if !modified_only || moved {
-                rows.push(row);
+                rows.push(row_for(group, knob, value, moved));
             }
         }
         if rows.is_empty() {
             continue;
         }
-        let mut entry = Map::new();
-        entry.insert("name".to_owned(), json!(group.name));
+        let mut entry = json!({ "name": group.name });
         if !group.under.is_empty() {
-            entry.insert("parent".to_owned(), json!(group.under));
+            entry["parent"] = json!(group.under);
         }
-        entry.insert("knobs".to_owned(), Value::Array(rows));
-        out.push(Value::Object(entry));
+        entry["knobs"] = Value::Array(rows);
+        out.push(entry);
     }
     Ok(json!({ "groups": out, "totalCount": total, "modifiedCount": modified }))
 }
@@ -183,95 +214,83 @@ fn candidates(groups: &[&'static Group], name: &str, exact: bool) -> Vec<(&'stat
     groups
         .iter()
         .flat_map(|group| group.knobs.iter().map(move |knob| (*group, knob)))
-        .filter(|(_, knob)| {
-            if exact {
-                knob.name == name
-            } else {
-                knob.name.eq_ignore_ascii_case(name) || knob.title().eq_ignore_ascii_case(name)
-            }
-        })
+        .filter(|(_, knob)| if exact { knob.name == name } else { knob.name.eq_ignore_ascii_case(name) || knob.title().eq_ignore_ascii_case(name) })
         .collect()
 }
 
 /// Knobs whose names nearly match, for a not-found error an agent can act on.
 fn near(groups: &[&'static Group], name: &str) -> Vec<String> {
     let needle = name.to_lowercase();
-    let mut found = Vec::new();
-    for group in groups {
-        for knob in group.knobs {
-            let key = knob.name.to_lowercase();
-            if key.contains(&needle) || needle.contains(&key) {
-                found.push(format!("{}/{}", group.name, knob.name));
-                if found.len() == 5 {
-                    return found;
-                }
-            }
+    let needle_ascii = needle.is_ascii();
+    let matched = |key: &str| {
+        if needle_ascii && key.is_ascii() {
+            return contains_ascii_icase(key, &needle) || contains_ascii_icase(&needle, key);
         }
-    }
-    found
+        let key = key.to_lowercase();
+        key.contains(&needle) || needle.contains(&key)
+    };
+    let pairs = groups.iter().flat_map(|group| group.knobs.iter().map(move |knob| (group, knob)));
+    pairs.filter(|(_, knob)| matched(knob.name)).take(5).map(|(group, knob)| [group.name, "/", knob.name].concat()).collect()
 }
 
 /// The one knob `name` names, in `group` when given; an error lists the groups when it can't
 /// say which.
 fn resolve(app: &App, group: Option<&str>, name: &str) -> Result<(&'static Group, &'static Knob), String> {
     let groups = selected(app, group)?;
-    let found = {
-        let exact = candidates(&groups, name, true);
-        if exact.is_empty() { candidates(&groups, name, false) } else { exact }
-    };
+    let exact = candidates(&groups, name, true);
+    let found = if exact.is_empty() { candidates(&groups, name, false) } else { exact };
     match found.as_slice() {
         [pair] => Ok(*pair),
-        [] => {
-            let scope = group.map_or_else(|| "any group".to_owned(), |group| format!("group {group:?}"));
-            let mut message = format!("No knob named {name:?} in {scope}.");
-            let close = near(&groups, name);
-            if !close.is_empty() {
-                message.push_str(&format!(" Close: {}.", close.join(", ")));
-            }
-            message.push_str(&format!(" Groups: {}.", listed(&groups)));
-            Err(message)
-        }
-        many => Err(format!(
-            "Which {name:?}? {}; pass one as group.",
-            many.iter().map(|(group, knob)| format!("{}/{}", group.name, knob.name)).collect::<Vec<_>>().join(", ")
-        )),
+        [] => Err(not_found(&groups, group, name)),
+        many => Err(ambiguous(name, many)),
     }
 }
 
+/// The error for a name no knob has: where it looked, near names and the groups. Outlined, as
+/// only a miss builds it.
+#[cold]
+#[inline(never)]
+fn not_found(groups: &[&'static Group], group: Option<&str>, name: &str) -> String {
+    let place = group.map_or_else(|| "in any group".to_owned(), |group| format!("in group {group:?}"));
+    let close = near(groups, name);
+    let close = if close.is_empty() { String::new() } else { format!(" Close: {}.", join(close.iter().map(String::as_str), "")) };
+    format!("No knob named {name:?} {place}.{close} Groups: {}.", listed(groups.iter().copied()))
+}
+
+/// The error for a name more than one knob has, listing each as `group/name`.
+#[cold]
+#[inline(never)]
+fn ambiguous(name: &str, many: &[(&'static Group, &'static Knob)]) -> String {
+    let pairs: Vec<String> = many.iter().map(|(group, knob)| [group.name, "/", knob.name].concat()).collect();
+    format!("Which {name:?}? {}; pass one as group.", join(pairs.iter().map(String::as_str), ""))
+}
+
 fn parse_bool(knob: &Knob, value: &Value) -> Result<f32, String> {
+    let any = |text: &str, words: [&str; 3]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
     match value {
         Value::Bool(on) => Ok(if *on { 1.0 } else { 0.0 }),
         Value::Number(n) if n.as_f64() == Some(1.0) => Ok(1.0),
         Value::Number(n) if n.as_f64() == Some(0.0) => Ok(0.0),
-        Value::String(text) if matches!(text.to_ascii_lowercase().as_str(), "on" | "true" | "yes") => Ok(1.0),
-        Value::String(text) if matches!(text.to_ascii_lowercase().as_str(), "off" | "false" | "no") => Ok(0.0),
+        Value::String(text) if any(text, ["on", "true", "yes"]) => Ok(1.0),
+        Value::String(text) if any(text, ["off", "false", "no"]) => Ok(0.0),
         _ => Err(format!("{} is a switch: pass true or false.", knob.name)),
     }
 }
 
 fn parse_choice(knob: &Knob, value: &Value) -> Result<f32, String> {
+    let wrong = || format!("{} is a choice of {}: pass a label or an index.", knob.name, choice_labels(knob));
     match value {
         Value::Number(n) => {
-            let index = n.as_f64().filter(|n| n.is_finite() && n.fract() == 0.0).ok_or_else(|| {
-                format!("{} is a choice of {}: pass a label or an index.", knob.name, choice_labels(knob))
-            })?;
+            let index = n.as_f64().filter(|n| n.is_finite() && n.fract() == 0.0).ok_or_else(wrong)?;
             if index < 0.0 || index >= knob.labels.len() as f64 {
-                return Err(format!(
-                    "{} has no option {index} (0-{}): {}.",
-                    knob.name,
-                    knob.labels.len().saturating_sub(1),
-                    choice_labels(knob)
-                ));
+                let last = knob.labels.len().saturating_sub(1);
+                return Err(format!("{} has no option {index} (0-{last}): {}.", knob.name, choice_labels(knob)));
             }
             Ok(index as f32)
         }
-        Value::String(text) => knob
-            .labels
-            .iter()
-            .position(|label| label.eq_ignore_ascii_case(text.trim()))
-            .map(|index| index as f32)
+        Value::String(text) => knob.labels.iter().position(|label| label.eq_ignore_ascii_case(text.trim())).map(|index| index as f32)
             .ok_or_else(|| format!("{} has no option {text:?}: {}.", knob.name, choice_labels(knob))),
-        _ => Err(format!("{} is a choice of {}: pass a label or an index.", knob.name, choice_labels(knob))),
+        _ => Err(wrong()),
     }
 }
 
@@ -279,12 +298,9 @@ fn parse(knob: &Knob, value: &Value) -> Result<f32, String> {
     match kind(knob) {
         Kind::Bool => parse_bool(knob, value),
         Kind::Choice => parse_choice(knob, value),
-        Kind::Number => match value {
-            Value::Number(n) => n.as_f64().map(|n| n as f32).filter(|n| n.is_finite()).ok_or_else(|| {
-                format!("{} takes a number between {} and {}.", knob.name, knob.min, knob.max)
-            }),
-            _ => Err(format!("{} takes a number between {} and {}.", knob.name, knob.min, knob.max)),
-        },
+        // `Value::as_f64` is `None` for anything but a number.
+        Kind::Number => value.as_f64().map(|n| n as f32).filter(|n| n.is_finite())
+            .ok_or_else(|| format!("{} takes a number between {} and {}.", knob.name, knob.min, knob.max)),
     }
 }
 
@@ -327,19 +343,14 @@ fn finish(app: &mut App) {
 }
 
 fn changed_row(group: &Group, knob: &Knob, before: f32, after: f32) -> Value {
-    json!({
-        "group": group.name,
-        "name": knob.name,
-        "value": value_json(knob, after),
-        "previous": value_json(knob, before),
-    })
+    json!({ "group": group.name, "name": knob.name, "value": value_json(knob, after), "previous": value_json(knob, before) })
 }
 
 /// Applies each change, answering the ones that don't resolve and leaving the rest untouched.
 pub(crate) fn set(app: &mut App, changes: &[Change<'_>], tx: &mut Tx) -> Value {
     pull_settings(app);
     let mut checkpointed = false;
-    let mut applied = Vec::new();
+    let mut applied = Vec::with_capacity(changes.len());
     let mut errors = Vec::new();
     for change in changes {
         let result = resolve(app, change.group, change.name).and_then(|(group, knob)| {
@@ -354,6 +365,7 @@ pub(crate) fn set(app: &mut App, changes: &[Change<'_>], tx: &mut Tx) -> Value {
         }
     }
     if checkpointed {
+        crate::appearance::fonts::ensure_for_knobs(rune::Tracked::untracked(&app.diag.knobs).as_ref(), Some(tx));
         finish(app);
     }
     json!({ "applied": applied, "errors": errors })
@@ -365,19 +377,13 @@ pub(crate) fn reset(app: &mut App, group: Option<&str>, name: Option<&str>, all:
         return Err("Pass all: true on its own, or a name.".to_owned());
     }
     pull_settings(app);
-    let targets: Vec<(&'static Group, &'static Knob)> = if all {
-        selected_from(groups(), group)?
-            .into_iter()
-            .flat_map(|group| group.knobs.iter().map(move |knob| (group, knob)))
-            .collect()
+    let targets = if all {
+        every_knob(selected_from(groups(), group)?)
     } else if let Some(name) = name {
         vec![resolve(app, group, name)?]
     } else if let Some(want) = group {
         let pool = if want.eq_ignore_ascii_case(EXPERIMENTAL_GROUP) { groups() } else { visible_groups(app) };
-        selected_from(pool, Some(want))?
-            .into_iter()
-            .flat_map(|group| group.knobs.iter().map(move |knob| (group, knob)))
-            .collect()
+        every_knob(selected_from(pool, Some(want))?)
     } else {
         return Err("Nothing to reset: pass name, group, or all: true.".to_owned());
     };

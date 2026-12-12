@@ -12,11 +12,12 @@ use crate::handlers::{
     TabRequestHandler, ViewRectState,
 };
 use crate::preview::PreviewGrant;
-use crate::tab_client::SidecarTabClient;
+use crate::tab_client::{SidecarTabClient, TabNativeBridge};
 use crate::wire::{CursorKind, EngineMsg, PreviewSpec, TabSnapshot};
 
 impl EngineManager {
     fn refuse_fatal_open(&mut self, tab_id: u64, fatal: crate::context::ProxyFatal) {
+        crate::input_fps::remove_pane(tab_id);
         for tid in fatal.close_tabs {
             self.close_and_refuse_tab(tid, fatal.reason);
         }
@@ -24,6 +25,7 @@ impl EngineManager {
     }
 
     fn abort_open_tab(&mut self, tab_id: u64, preview_grant: Option<&Arc<PreviewGrant>>, cancel_ext_target: bool) {
+        crate::input_fps::remove_pane(tab_id);
         self.release_preview(tab_id, preview_grant);
         self.release_tab_context(tab_id);
         if cancel_ext_target && let Some(ext) = &mut self.extensions {
@@ -51,9 +53,9 @@ impl EngineManager {
         ext_open_request_id: Option<u64>,
     ) {
         // Cleanly release any prior browser/grant/context on duplicate `tab_id` before opening.
-        if let Some(prev) = self.tabs.remove(&tab_id) {
+        if let Some(mut prev) = self.tabs.remove(&tab_id) {
             self.permissions.on_tab_closed(tab_id);
-            self.teardown_tab_handles(tab_id, &prev);
+            self.teardown_tab_handles(tab_id, &mut prev, true);
             self.downloads.close_tab(tab_id, prev.download_gen);
             for old_gen in prev.prior_download_gens {
                 self.downloads.close_tab(tab_id, old_gen);
@@ -84,6 +86,7 @@ impl EngineManager {
                 Ok(v) => v,
                 Err(code) => {
                     // Fail closed immediately — never fall through to `Default` context!
+                    crate::input_fps::remove_pane(tab_id);
                     self.send_refused(tab_id, code);
                     return;
                 }
@@ -119,6 +122,7 @@ impl EngineManager {
                 .filter(|id| loaded_ext_list.iter().any(|allowed| allowed == id))
                 .map(str::to_owned);
             if is_popup && (!is_popup_valid || matched_ext.is_none()) {
+                crate::input_fps::remove_pane(tab_id);
                 self.send_refused(tab_id, browser_policy::Refusal::Blocked.code());
                 return;
             }
@@ -192,7 +196,9 @@ impl EngineManager {
             document: 0,
             audible: false,
         }));
-        let (frames, shared_texture, cpu_popup) = self.new_tab_frame_state(tab_id);
+        #[cfg(target_os = "macos")]
+        crate::handlers::clear_macos_tab_accepted_frame(tab_id);
+        let (frames, shared_texture, cpu_popup, cpu_shm) = self.new_tab_frame_state(tab_id);
         let awake = Arc::new(AtomicBool::new(true));
         let render = TabRenderHandler::new(
             tab_id,
@@ -221,13 +227,16 @@ impl EngineManager {
             crate::permissions::block_device_permission_guards_for_origin(ctx, &initial_url);
         }
         let media_gate = Arc::new(crate::media_gate::TabMediaGate::new());
+        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let display = TabDisplayHandler::new(
             tab_id, preview_grant.clone(), snap.clone(), prompts.clone(), media_gate.clone(),
-            self.permissions.clone(), scope_id.clone(), favicon, self.out_tx.clone(), self.events.clone(),
+            self.permissions.clone(), scope_id.clone(), favicon, Some(notification_gate.clone()),
+            self.out_tx.clone(), self.events.clone(),
         );
         let load = TabLoadHandler::new(
             tab_id, file_roots.clone(), preview_grant.clone(), snap.clone(), prompts.clone(),
-            media_gate.clone(), diagnostics.clone(), deferred_initial.clone(), self.out_tx.clone(), self.events.clone(),
+            media_gate.clone(), diagnostics.clone(), deferred_initial.clone(),
+            Some(notification_gate.clone()), self.out_tx.clone(), self.events.clone(),
         );
         let input_guard = Arc::new(Mutex::new(crate::input_guard::InputGuard::default()));
         let emulation_scale = Arc::new(AtomicU32::new(1.0f32.to_bits()));
@@ -249,8 +258,9 @@ impl EngineManager {
             emulation_scale.clone(),
             self.next_cdp_id.clone(),
             self.permissions.clone(),
-            scope_id,
+            scope_id.clone(),
             diagnostics,
+            Some(notification_gate.clone()),
             self.out_tx.clone(),
             self.events.clone(),
         );
@@ -287,16 +297,44 @@ impl EngineManager {
             tab_id, self.prompt_shared.clone(), prompts.clone(), file_roots.clone(),
             preview_grant.clone(), ext_menus, menu_state.clone(), self.out_tx.clone(),
         );
+        let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(tab_id, agent_driven));
         let mut client = SidecarTabClient::new(
-            render, display, load, request, download, life_span, jsdialog, permission, dialog, find,
-            context_menu, crate::tab_client::TabFrameHandler::new(tab_id, prompts.clone(), self.events.clone()), prompts.clone(),
+            render,
+            display,
+            load,
+            request,
+            download,
+            life_span,
+            jsdialog,
+            permission,
+            dialog,
+            find,
+            context_menu,
+            crate::tab_client::TabFrameHandler::new(
+                tab_id,
+                prompts.clone(),
+                Some(notification_gate.clone()),
+                self.events.clone(),
+            ),
+            prompts.clone(),
+            Some(TabNativeBridge {
+                tab_id,
+                is_preview,
+                context_ready: context_ready.clone(),
+                snap: snap.clone(),
+                passkeys: passkeys.clone(),
+                notification_gate: notification_gate.clone(),
+                permissions: self.permissions.clone(),
+                scope_id,
+                out_tx: self.out_tx.clone(),
+            }),
         );
 
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
         win_info.shared_texture_enabled = i32::from(shared_texture);
         win_info.external_begin_frame_enabled = 0;
 
-        let browser_settings = crate::clipboard_gate::browser_settings(BASE_COLOR, is_preview || agent_driven);
+        let browser_settings = crate::clipboard_gate::browser_settings(tab_id, BASE_COLOR, is_preview || agent_driven);
 
         // Hard fail-closed invariant: an isolated or preview tab must NEVER open without a
         // dedicated `CefRequestContext` (falling back to `None` would open it inside `Default`).
@@ -334,8 +372,6 @@ impl EngineManager {
 
         let cdp_id_map = Arc::new(Mutex::new(HashMap::new()));
         let cdp_ledger = Arc::new(Mutex::new(crate::cdp_ledger::EngineCdpLedger::with_registered_exts(self.registered_ext_ids.clone())));
-        let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(tab_id, agent_driven));
-        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let ext_cw = is_allowed_ext_url.as_deref().is_some_and(|id| self.ext_clipboard_write_ids.lock().unwrap().contains(id));
         #[cfg(target_os = "linux")]
         let host_clipboard = crate::linux_gpu::uses_host_clipboard();
@@ -346,37 +382,8 @@ impl EngineManager {
         ));
         let internal_picked = Arc::new(Mutex::new(Vec::new()));
         let pending_clears = Arc::new(Mutex::new(Vec::new()));
-        let mut observer = TabCdpObserver::new(
-            tab_id, is_popup, isolated, is_preview, preview_grant.clone(), snap.clone(), cdp_id_map.clone(),
-            internal_picked.clone(), pending_clears.clone(), cdp_ledger.clone(), passkeys.clone(),
-            media_gate.clone(), notification_gate.clone(), clipboard_gate.clone(), allowed_ext_ids.clone(),
-            context_ready, self.prompt_shared.clone(), input_guard.clone(), emulation_scale.clone(),
-            self.next_cdp_id.clone(), prompts.clone(), self.permissions.clone(),
-            self.extensions.is_some(), self.events.clone(), self.out_tx.clone(),
-        );
-        let cdp_reg = host.add_dev_tools_message_observer(Some(&mut observer));
-        // Extension tabs/popups use `arm_extension_tab` (`ExtensionDeferred`, #695-B1) so gates keep `Page`/`Runtime` while `Target.setAutoAttach` waits for any web commit.
-        let mut arm = if is_popup || is_allowed_ext_url.is_some() {
-            cdp_ledger.lock().unwrap().arm_extension_tab()
-        } else {
-            cdp_ledger.lock().unwrap().arm()
-        };
-        arm.extend(passkeys.attach_messages(None));
-        arm.extend(media_gate.attach_messages(None));
-        arm.extend(notification_gate.attach_messages(None));
-        arm.extend(clipboard_gate.attach_messages(None));
-        if agent_driven || is_preview {
-            arm.push(passkeys.file_chooser_intercept_msg(true, None));
-        }
-        if !passkeys.native() || agent_driven {
-            arm.extend(passkeys.enforce_messages());
-        }
-        for raw in arm {
-            host.send_dev_tools_message(Some(raw.as_bytes()));
-        }
-        if let Some(dark) = self.dark {
-            self.send_color_scheme(&host, dark);
-        }
+        let ext_deferred = is_popup || is_allowed_ext_url.is_some();
+        let arm_now = agent_driven || is_preview || ext_deferred;
         // Only consume preserved hibernated download generations after browser creation succeeds.
         let prior_download_gens = self.hibernated_downloads.remove(&tab_id).unwrap_or_default();
         self.tabs.insert(
@@ -384,19 +391,31 @@ impl EngineManager {
             ManagedTab {
                 browser, host, file_roots, allowed_ext_ids, allow_extension_pages, isolated, is_popup,
                 preview: preview_grant,
-                #[cfg(target_os = "linux")]
                 preview_spec,
                 view_state, snap, cdp_id_map, cdp_ledger, passkeys, media_gate, notification_gate,
                 clipboard_gate, input_guard, emulation_scale, internal_picked, pending_clears,
                 prompts, menu: menu_state, download_gen, prior_download_gens, download_alive,
                 context: effective_context, last_loading: false, generation: tab_generation,
-                deferred_initial, _cdp_reg: cdp_reg, held_buttons: 0,
+                context_ready, deferred_initial, _cdp_reg: None, cdp_armed: false, held_buttons: 0,
                 render_mode: lifecycle::TabRenderMode::AwakeBackground, awake,
-                #[cfg(target_os = "linux")]
                 shown: focused,
-                frames, screen_info_sync: crate::frame_crop::ScreenInfoSync::Idle,
+                frames,
+                cpu_shm,
+                accel_watchdog: Default::default(),
+                screen_info_sync: crate::frame_crop::ScreenInfoSync::Idle,
             },
         );
+        // Normal human web tabs stay unarmed (zero `Runtime.enable`, `Target.setAutoAttach`, or
+        // main-world JS shims) until DevTools/agent/inspector tools actually attach (#2430);
+        // agent-driven, preview, and extension tabs arm immediately before first document load.
+        if arm_now {
+            self.ensure_tab_cdp_armed(tab_id, ext_deferred);
+        }
+        if let Some(dark) = self.dark
+            && let Some(t) = self.tabs.get(&tab_id)
+        {
+            self.send_color_scheme(&t.host, dark);
+        }
         self.on_tab_opened(tab_id, focused, is_popup);
         if !isolated && !is_preview && !is_popup {
             self.notify_ext_tab_opened(tab_id, &initial_url, width_pt, height_pt, focused, ext_open_request_id, agent_driven);
@@ -406,6 +425,117 @@ impl EngineManager {
         }
         if let Some(refused_url) = refused_inherited_url {
             let _ = self.out_tx.send(EngineMsg::ControlledPermissionRefused { tab_id, url: Some(refused_url) });
+        }
+    }
+
+    pub(super) fn is_tab_cdp_armed(&self, tab_id: u64) -> bool {
+        self.tabs.get(&tab_id).is_some_and(|t| t.cdp_armed)
+    }
+
+    /// Attaches `TabCdpObserver` without enabling `Runtime`, `Target.setAutoAttach`, or injecting
+    /// main-world JS shims (used for lightweight operations such as `SiteCookies`, `ClearSite`,
+    /// and isolated-world Copy Image / Copy Selection).
+    pub(super) fn ensure_tab_cdp_observer(&mut self, tab_id: u64) {
+        let Some(t) = self.tabs.get_mut(&tab_id) else { return };
+        if t._cdp_reg.is_some() {
+            return;
+        }
+        let mut observer = TabCdpObserver::new(
+            tab_id,
+            t.is_popup,
+            t.isolated,
+            t.preview.is_some(),
+            t.preview.clone(),
+            t.snap.clone(),
+            t.cdp_id_map.clone(),
+            t.internal_picked.clone(),
+            t.pending_clears.clone(),
+            t.cdp_ledger.clone(),
+            t.passkeys.clone(),
+            t.media_gate.clone(),
+            t.clipboard_gate.clone(),
+            t.allowed_ext_ids.clone(),
+            t.context_ready.clone(),
+            self.prompt_shared.clone(),
+            t.input_guard.clone(),
+            t.emulation_scale.clone(),
+            self.next_cdp_id.clone(),
+            t.prompts.clone(),
+            self.permissions.clone(),
+            self.extensions.is_some(),
+            self.events.clone(),
+            self.out_tx.clone(),
+        );
+        t._cdp_reg = t.host.add_dev_tools_message_observer(Some(&mut observer));
+    }
+
+    /// Arms a tab's full CDP ledger and per-tab security gates on demand (idempotent).
+    pub(super) fn ensure_tab_cdp_armed(&mut self, tab_id: u64, ext_deferred: bool) {
+        if self.tabs.get(&tab_id).is_none_or(|t| t.cdp_armed) {
+            return;
+        }
+        self.ensure_tab_cdp_observer(tab_id);
+        let Some(t) = self.tabs.get_mut(&tab_id) else { return };
+        // Extension tabs/popups use `arm_extension_tab` (`ExtensionDeferred`, #695-B1) so gates
+        // keep `Page`/`Runtime` while `Target.setAutoAttach` waits for any web commit.
+        let mut arm = if ext_deferred {
+            t.cdp_ledger.lock().unwrap().arm_extension_tab()
+        } else {
+            t.cdp_ledger.lock().unwrap().arm()
+        };
+        arm.extend(t.passkeys.attach_messages(None));
+        arm.extend(t.media_gate.attach_messages(None));
+        arm.extend(t.clipboard_gate.attach_messages(None));
+        let agent_driven = t.prompts.agent_driven.load(Ordering::Acquire);
+        if agent_driven || t.preview.is_some() {
+            arm.push(t.passkeys.file_chooser_intercept_msg(true, None));
+        }
+        if !t.passkeys.native() || agent_driven {
+            arm.extend(t.passkeys.enforce_messages());
+        }
+        for raw in arm {
+            t.host.send_dev_tools_message(Some(raw.as_bytes()));
+        }
+        t.cdp_armed = true;
+    }
+
+    /// Attaches the observer or arms full CDP strictly on demand before dispatching `msg`,
+    /// keeping normal human browsing free of always-on `Runtime.enable`, `Target.setAutoAttach`,
+    /// and main-world JS shims (#2430).
+    pub(super) fn prepare_cdp_for_msg(&mut self, msg: &crate::wire::HostMsg) {
+        use crate::wire::{ContextMenuCommand, HostMsg as M};
+        match msg {
+            M::TypedCdpCall { tab_id, .. }
+            | M::CdpCall { tab_id, .. }
+            | M::UploadFiles { tab_id, .. }
+            | M::DropFiles { tab_id, .. }
+            | M::SetInspect { tab_id, enabled: true }
+            | M::HighlightNode { tab_id, backend_node_id: Some(_) } => {
+                self.ensure_tab_cdp_armed(*tab_id, false);
+            }
+            M::SetAgentDriven { tab_id, agent_driven: true } => {
+                if let Some(t) = self.tabs.get(tab_id)
+                    && !t.cdp_armed
+                {
+                    let _ = t.clipboard_gate.set_blocked_messages(true);
+                }
+                self.ensure_tab_cdp_armed(*tab_id, false);
+            }
+            M::SiteCookies { tab_id, .. }
+            | M::ClearSite { tab_id, .. }
+            | M::CopySelection { tab_id, .. }
+            | M::ContextMenuAction {
+                tab_id,
+                action: Some(
+                    ContextMenuCommand::CopyImage
+                    | ContextMenuCommand::CopyToHost
+                    | ContextMenuCommand::CutToHost,
+                ),
+                ..
+            } => {
+                self.ensure_tab_cdp_observer(*tab_id);
+            }
+            _ => {}
         }
     }
 }

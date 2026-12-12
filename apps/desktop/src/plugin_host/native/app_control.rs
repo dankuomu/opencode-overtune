@@ -15,6 +15,13 @@ use crate::settings::{Settings, TerminalMarkShell};
 
 const PERMISSIONS_REFUSAL: &str = "permissions: permission approval policy (permissions.autoApprove, permissions.projects) is strictly user-controlled and cannot be modified by agents.";
 
+/// A settings-patch refusal, outlined so the validation and merge paths keep only a call on each error edge.
+#[cold]
+#[inline(never)]
+fn refused(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// The host's MCP tools, listed with the plugins' own (`tools.rune.*` in Code Mode).
 pub fn tools() -> Vec<McpTool> {
     let mut list = Vec::with_capacity(5);
@@ -212,6 +219,7 @@ fn public_settings_json(st: &Settings) -> Value {
         m.insert("newCodeModeTimeline".into(), json!(st.new_code_mode_timeline()));
         m.insert("transcriptMedia".into(), json!(st.transcript_media()));
         m.insert("modelPresets".into(), json!(st.model_presets()));
+        m.insert("modelPresetsList".into(), json!(st.model_presets_list()));
         m.insert("modelRoles".into(), json!(st.model_roles()));
         m.insert("timelineTiles".into(), json!(st.timeline_tiles()));
         if let Some(projects) = m.get_mut("permissions").and_then(|p| p.get_mut("projects")).and_then(Value::as_object_mut) {
@@ -264,13 +272,13 @@ fn validate_patch_sections(patch: &Map<String, Value>) -> Result<(), String> {
             let valid = TerminalMarkShell::ALL.map(TerminalMarkShell::id);
             for (i, item) in items.iter().enumerate() {
                 let Some(id) = item.as_str() else {
-                    return Err(format!("terminal.marks: {item} isn't a shell id (valid: {}).", valid.join(", ")));
+                    return Err(refused(format_args!("terminal.marks: {item} isn't a shell id (valid: {}).", valid.join(", "))));
                 };
                 if !valid.contains(&id) {
-                    return Err(format!("terminal.marks: {id:?} isn't a supported shell (valid: {}).", valid.join(", ")));
+                    return Err(refused(format_args!("terminal.marks: {id:?} isn't a supported shell (valid: {}).", valid.join(", "))));
                 }
                 if items[..i].iter().any(|prev| prev.as_str() == Some(id)) {
-                    return Err(format!("terminal.marks: duplicate shell {id:?}."));
+                    return Err(refused(format_args!("terminal.marks: duplicate shell {id:?}.")));
                 }
             }
         }
@@ -289,10 +297,10 @@ fn validate_patch_sections(patch: &Map<String, Value>) -> Result<(), String> {
                     if spec == "none"
                         || rune::KeyBindings::parse_alternatives(spec).is_ok_and(|kb| !kb.sequences().is_empty()) => {}
                 Value::String(spec) => {
-                    return Err(format!("keybinds.{id}: {spec:?} isn't a valid keybind (use a chord like \"mod+k\", \"none\" to unbind, or null to reset)."));
+                    return Err(refused(format_args!("keybinds.{id}: {spec:?} isn't a valid keybind (use a chord like \"mod+k\", \"none\" to unbind, or null to reset).")));
                 }
                 _ => {
-                    return Err(format!("keybinds.{id}: expected a keybind string, \"none\", or null."));
+                    return Err(refused(format_args!("keybinds.{id}: expected a keybind string, \"none\", or null.")));
                 }
             }
         }
@@ -325,7 +333,7 @@ fn patch_settings(app: &mut App, patch: &Map<String, Value>, tx: &mut Tx) -> Res
     if !unknown.is_empty() {
         let mut valid: Vec<&str> = allowlist.keys().map(String::as_str).filter(|&k| k != "permissions").collect();
         valid.sort_unstable();
-        return Err(format!("Unknown settings key(s): {}. Writable keys: {}.", unknown.join(", "), valid.join(", ")));
+        return Err(refused(format_args!("Unknown settings key(s): {}. Writable keys: {}.", unknown.join(", "), valid.join(", "))));
     }
 
     // Merge into raw `app.settings.to_json()` so untouched `Option<bool>` (`None`) fields are never
@@ -361,10 +369,10 @@ fn patch_settings(app: &mut App, patch: &Map<String, Value>, tx: &mut Tx) -> Res
         match want {
             Some(want) if after.pointer(path) != Some(want) => {
                 let kept = after.pointer(path).map_or_else(|| "nothing".to_owned(), Value::to_string);
-                return Err(format!("{}: {} isn't a value the app keeps (it keeps {}).", label(path), want, kept));
+                return Err(refused(format_args!("{}: {} isn't a value the app keeps (it keeps {}).", label(path), want, kept)));
             }
             None if after.pointer(path).is_some() => {
-                return Err(format!("{}: could not remove entry.", label(path)));
+                return Err(refused(format_args!("{}: could not remove entry.", label(path))));
             }
             _ => {}
         }
@@ -389,7 +397,10 @@ fn merge(
     leaves: &mut Vec<(String, Option<Value>)>,
 ) -> Result<(), String> {
     for (key, value) in patch {
-        let path = format!("{pointer}/{}", escape(key));
+        let mut path = String::with_capacity(pointer.len() + 1 + key.len());
+        path.push_str(pointer);
+        path.push('/');
+        push_escaped(&mut path, key);
         if path == "/permissions" || path.starts_with("/permissions/") {
             return Err(PERMISSIONS_REFUSAL.to_owned());
         }
@@ -403,7 +414,7 @@ fn merge(
                 leaves.push((path, None));
             }
             Value::Null => {
-                return Err(format!("{}: null isn't a settings value; set the default instead.", label(&path)));
+                return Err(refused(format_args!("{}: null isn't a settings value; set the default instead.", label(&path))));
             }
             Value::Object(nested) if !nested.is_empty() => {
                 let slot = target.entry(key.clone()).or_insert_with(|| Value::Object(Map::new()));
@@ -423,17 +434,65 @@ fn merge(
     Ok(())
 }
 
-/// One key of a JSON pointer, escaped as RFC 6901 asks.
-fn escape(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
+/// Appends one key of a JSON pointer, escaped as RFC 6901 asks.
+fn push_escaped(out: &mut String, key: &str) {
+    let mut last = 0;
+    for (i, b) in key.bytes().enumerate() {
+        let repl = match b {
+            b'~' => "~0",
+            b'/' => "~1",
+            _ => continue,
+        };
+        out.push_str(&key[last..i]);
+        out.push_str(repl);
+        last = i + 1;
+    }
+    out.push_str(&key[last..]);
 }
 
 /// A dotted settings path as the JSON pointer `Value::pointer` takes.
 fn pointer(path: &str) -> String {
-    path.split('.').filter(|part| !part.is_empty()).map(|part| format!("/{}", escape(part))).collect()
+    let mut out = String::with_capacity(path.len() + 1);
+    for part in path.split('.').filter(|part| !part.is_empty()) {
+        out.push('/');
+        push_escaped(&mut out, part);
+    }
+    out
 }
 
 /// A JSON pointer as a settings path, for messages and results.
 fn label(pointer: &str) -> String {
-    pointer.trim_start_matches('/').replace('/', ".").replace("~1", "/").replace("~0", "~")
+    let trimmed = pointer.trim_start_matches('/');
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' => {
+                out.push_str(&trimmed[last..i]);
+                out.push('.');
+                i += 1;
+                last = i;
+            }
+            b'~' => match bytes.get(i + 1).copied() {
+                Some(b'1') => {
+                    out.push_str(&trimmed[last..i]);
+                    out.push('/');
+                    i += 2;
+                    last = i;
+                }
+                Some(b'0') => {
+                    out.push_str(&trimmed[last..i]);
+                    out.push('~');
+                    i += 2;
+                    last = i;
+                }
+                _ => i += 1,
+            },
+            _ => i += 1,
+        }
+    }
+    out.push_str(&trimmed[last..]);
+    out
 }

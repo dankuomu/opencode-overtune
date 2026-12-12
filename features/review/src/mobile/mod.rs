@@ -5,7 +5,9 @@
 
 mod flat;
 
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use opencode_code_view::notes::LineNotes;
 use opencode_code_view::prepared::drop_off_ui;
@@ -22,9 +24,12 @@ use rune_theme_opencode::icons as ic;
 use crate::data::ReviewFileMeta;
 use crate::{ReviewHost, SessionReview};
 
-/// Total retained diff bytes across a session's open narrow accordions (`8 MiB`). At least one
-/// (the most recently opened) file always stays open even when it exceeds this budget alone.
+/// Total retained diff bytes across a session's open narrow accordions (`8 MiB` native / `2 MiB` wasm32).
+/// At least one (the most recently opened) file always stays open even when it exceeds this budget alone.
+#[cfg(not(target_arch = "wasm32"))]
 const NARROW_OPEN_MAX_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+const NARROW_OPEN_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Baseline structural allocation estimate per open inline `DiffDocState` (rows, keys, maps).
 const NARROW_DOC_BASE_BYTES: usize = 2048;
 
@@ -38,7 +43,7 @@ fn doc_bytes(d: &DiffDocState) -> usize {
 /// unified diff (`Accordion multiple`).
 #[derive(Default)]
 pub struct NarrowReview {
-    open: Vec<(String, DiffDocState)>,
+    open: VecDeque<(String, DiffDocState)>,
 }
 
 impl NarrowReview {
@@ -47,7 +52,7 @@ impl NarrowReview {
         self.open.iter().map(|(p, _)| p.clone()).collect()
     }
 
-    pub fn open_diffs(&self) -> &[(String, DiffDocState)] {
+    pub fn open_diffs(&self) -> &VecDeque<(String, DiffDocState)> {
         &self.open
     }
 
@@ -57,6 +62,13 @@ impl NarrowReview {
 
     pub(crate) fn retained_bytes(&self) -> usize {
         self.open.iter().fold(0usize, |acc, (p, d)| acc.saturating_add(p.len()).saturating_add(doc_bytes(d)))
+    }
+
+    pub(crate) fn estimated_bytes_dedup(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        self.open.iter().fold(
+            self.open.capacity().saturating_mul(std::mem::size_of::<(String, DiffDocState)>()),
+            |acc, (p, d)| acc.saturating_add(p.capacity()).saturating_add(d.estimated_bytes_dedup(seen)),
+        )
     }
 
     pub(crate) fn has_full_texts(&self) -> bool {
@@ -106,8 +118,10 @@ impl NarrowReview {
     fn evict_over_budget(&mut self) {
         let mut total = self.retained_bytes();
         let mut evicted = Vec::new();
-        while self.open.len() > 1 && total > NARROW_OPEN_MAX_BYTES {
-            let (p, d) = self.open.remove(0);
+        while self.open.len() > 1
+            && total > NARROW_OPEN_MAX_BYTES
+            && let Some((p, d)) = self.open.pop_front()
+        {
             total = total.saturating_sub(p.len().saturating_add(doc_bytes(&d)));
             evicted.push(d.into_send_drop());
         }
@@ -119,21 +133,22 @@ impl NarrowReview {
 
     /// Opens `path` shut, or shuts it open.
     pub fn toggle(&mut self, files: &[FileDiff], path: &str) {
-        if let Some(pos) = self.open.iter().position(|(p, _)| p == path) {
-            let (_, doc) = self.open.remove(pos);
+        if let Some(pos) = self.open.iter().position(|(p, _)| p == path)
+            && let Some((_, doc)) = self.open.remove(pos)
+        {
             drop_off_ui(doc.into_send_drop());
             self.shrink_slack();
             return;
         }
         if let Some(f) = files.iter().find(|f| f.path() == path) {
-            self.open.push((path.to_owned(), DiffDocState::inline(f.clone())));
+            self.open.push_back((path.to_owned(), DiffDocState::inline(f.clone())));
             self.evict_over_budget();
         }
     }
 
     /// Expand all opens changed files (in display order, within `NARROW_OPEN_MAX_BYTES`);
     /// Collapse all, shown while any is open, shuts them all (`handleExpandOrCollapseAll`).
-    pub fn toggle_all(&mut self, files: &[FileDiff], meta: &[ReviewFileMeta]) {
+    pub fn toggle_all(&mut self, files: &[FileDiff], meta: &[Arc<ReviewFileMeta>]) {
         if !self.open.is_empty() {
             let prev = std::mem::take(&mut self.open);
             drop_off_ui(prev.into_iter().map(|(_, d)| d.into_send_drop()).collect::<Vec<_>>());
@@ -157,7 +172,7 @@ impl NarrowReview {
                 continue;
             }
             used = used.saturating_add(actual);
-            self.open.push((m.path.clone(), doc));
+            self.open.push_back((m.path.clone(), doc));
         }
     }
 
@@ -243,6 +258,26 @@ pub fn open_file(host: &mut dyn ReviewHost, path: &str, tx: &mut Tx) {
     host.open_file_in_files_panel(&sid, path, tx);
 }
 
+/// Accordion file trigger height on desktop pointers (`h(32.0)`).
+const TRIGGER_H_DESKTOP: f32 = 32.0;
+/// Apple HIG minimum touch target height (`44.0 pt`) under `touch_controls()`.
+const TOUCH_TARGET_H: f32 = 44.0;
+/// Conservative lower-bound height of an open file's summary banner on desktop
+/// (`py(8) + h(24) + 0.5 border`).
+const SUMMARY_H_DESKTOP: f32 = 40.5;
+/// Conservative lower-bound height of an open file's summary banner under `touch_controls()`
+/// (`py(4) + h(44) + 0.5 border` snaps down to `52.3333 pt` at `@3x`, so `52.0` stays a strict
+/// lower bound across `@1x..@4x` DPRs).
+const SUMMARY_H_TOUCH: f32 = 52.0;
+
+pub(super) fn trigger_height(touch: bool) -> f32 {
+    if touch { TOUCH_TARGET_H } else { TRIGGER_H_DESKTOP }
+}
+
+pub(super) fn summary_height(touch: bool) -> f32 {
+    if touch { SUMMARY_H_TOUCH } else { SUMMARY_H_DESKTOP }
+}
+
 /// `DiffChanges` standard: the mono face at 14 / 21, regular.
 const COUNT: TextStyle = TextStyle::new(14.0, 440.0).mono().lh(21.0);
 /// `button-v2` small: 13 / 20 at 530.
@@ -270,12 +305,13 @@ pub fn view<H: ReviewHost + 'static>(
     let sr = s.review().sessions.get(id).unwrap_or(&empty);
     let (adds, dels) = sr.totals();
     let has = !sr.meta.is_empty();
+    let touch = opencode_ui::style::touch_controls();
     let toggle = has.then(|| {
         let sid = id.to_owned();
-        toggle_all_button_shell(p, sr.narrow.open.is_empty())
+        toggle_all_button_shell(p, sr.narrow.open.is_empty(), touch)
             .on_press(move |s: &mut H, tx: &mut Tx| toggle_all(s, &sid, tx))
     });
-    let head = header_shell(p, has, adds, dels, title, toggle);
+    let head = header_shell(p, has, adds, dels, title, toggle, touch);
     let body = if has { flat::list(s, p, id, sr, notes) } else { empty_state(p, sr) };
     view_frame(p, head, body)
 }
@@ -291,14 +327,14 @@ fn view_frame(p: &Pal, head: El, body: El) -> El {
         .child(body)
 }
 
-fn toggle_all_button_shell(p: &Pal, empty_open: bool) -> El {
+fn toggle_all_button_shell(p: &Pal, empty_open: bool, touch: bool) -> El {
     let label = if empty_open { t!("ui.sessionReview.expandAll") } else { t!("ui.sessionReview.collapseAll") };
     row()
         .key("narrow-review-expand")
         .role("button")
         .label(label)
-        .h(24.0)
-        .px(9.0)
+        .h(if touch { TOUCH_TARGET_H } else { 24.0 })
+        .px(if touch { 12.0 } else { 9.0 })
         .gap(6.0)
         .center_y()
         .shrink()
@@ -314,15 +350,18 @@ fn toggle_all_button_shell(p: &Pal, empty_open: bool) -> El {
         .child(text(label).font(BUTTON).color(p.text).truncate().shrink().min_w(0.0))
 }
 
-/// `session-review-header` (`!px-2 !h-10 !pb-0`, a 1 px `border-base` rule along its foot):
-/// three columns, the middle one the totals.
-fn header_shell(p: &Pal, has: bool, adds: u32, dels: u32, scope: El, toggle: Option<El>) -> El {
+/// `session-review-header` (`!px-2 !h-10 !pb-0`, a 1 px `border-base` rule along its foot;
+/// 52 tall with 44 pt touch targets under `touch_controls()`): three columns, the middle one the
+/// totals.
+fn header_shell(p: &Pal, has: bool, adds: u32, dels: u32, scope: El, toggle: Option<El>, touch: bool) -> El {
+    let h = if touch { 52.0 } else { 40.0 };
+    let scope = if touch { scope.h(TOUCH_TARGET_H) } else { scope };
     let side = |e: El| row().grow(1.0).w(0.0).min_w(0.0).center_y().child(e);
     row()
         .key("narrow-review-header")
         .w_full()
-        .h(40.0)
-        .min_h(40.0)
+        .h(h)
+        .min_h(h)
         .px(8.0)
         .center_y()
         .child(el().key("rule").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0).fill(p.border))
@@ -371,16 +410,18 @@ pub(super) fn list_container(p: &Pal, scroll_key: String, items: El) -> El {
         .scroll_bar_styled(bar)
 }
 
-fn trigger_shell(p: &Pal, m: &ReviewFileMeta, open: bool, last: bool, prev_open: bool) -> El {
+fn trigger_shell(p: &Pal, m: &ReviewFileMeta, open: bool, last: bool, prev_open: bool, touch: bool) -> El {
     let trimmed = opencode_kit::path::trim(&m.path);
     let (dir, name) = opencode_kit::path::split(&m.path);
+    let shown = opencode_ui::one_line::one_line(trimmed).into_owned();
     let path_label = if !dir.is_empty() && !name.is_empty() {
-        rich(trimmed.to_owned(), vec![Span::new(dir.len(), trimmed.len()).color(p.standard.text)])
+        let dir_len = opencode_ui::one_line::one_line(dir).len();
+        rich(shown.clone(), vec![Span::new(dir_len, shown.len()).color(p.standard.text)])
             .font(ROW)
             .color(p.v1_text_base)
             .truncate_head()
     } else {
-        text(trimmed.to_owned())
+        text(shown)
             .font(ROW)
             .color(if dir.is_empty() { p.standard.text } else { p.v1_text_base })
             .truncate()
@@ -397,7 +438,7 @@ fn trigger_shell(p: &Pal, m: &ReviewFileMeta, open: bool, last: bool, prev_open:
         .label(m.path.clone())
         .expanded(open)
         .w_full()
-        .h(32.0)
+        .h(trigger_height(touch))
         .px(12.0)
         .gap(20.0)
         .center_y()
@@ -435,8 +476,9 @@ fn trigger_shell(p: &Pal, m: &ReviewFileMeta, open: bool, last: bool, prev_open:
         )
 }
 
-/// An accordion trigger: 32 tall, `8 12` in, the file's icon, its folder in `text-base` (v1)
-/// and its name in `text-strong`, 12 apart; the chevron at its end turns down while open.
+/// An accordion trigger: 32 tall on desktop pointers (44 tall under `touch_controls()`),
+/// `8 12` in, the file's icon, its folder in `text-base` (v1) and its name in `text-strong`,
+/// 12 apart; the chevron at its end turns down while open.
 pub(super) fn trigger<H: ReviewHost + 'static>(
     p: &Pal,
     id: &str,
@@ -444,8 +486,9 @@ pub(super) fn trigger<H: ReviewHost + 'static>(
     open: bool,
     last: bool,
     prev_open: bool,
+    touch: bool,
 ) -> El {
-    let r = trigger_shell(p, m, open, last, prev_open);
+    let r = trigger_shell(p, m, open, last, prev_open, touch);
     if m.additions + m.deletions == 0 {
         return r;
     }
@@ -453,13 +496,13 @@ pub(super) fn trigger<H: ReviewHost + 'static>(
     r.on_press(move |s: &mut H, tx: &mut Tx| toggle_file(s, &sid, &path, tx))
 }
 
-fn open_file_button_shell(p: &Pal) -> El {
-    row()
+fn open_file_button_shell(p: &Pal, touch: bool) -> El {
+    let button = row()
         .key("open-file")
         .role("button")
         .label_static(t!("ui.sessionReview.openFile"))
-        .h(24.0)
-        .px(9.0)
+        .h(if touch { TOUCH_TARGET_H } else { 24.0 })
+        .px(if touch { 12.0 } else { 9.0 })
         .gap(6.0)
         .center_y()
         .radius(4.0)
@@ -468,10 +511,11 @@ fn open_file_button_shell(p: &Pal) -> El {
         .press(p.pressed)
         .hover_motion(INSTANT, INSTANT)
         .child(icon(&ic::OPEN_FILE, 16.0).color(p.icon))
-        .child(text(t!("ui.sessionReview.openFile")).font(BUTTON).color(p.text))
+        .child(text(t!("ui.sessionReview.openFile")).font(BUTTON).color(p.text));
+    if touch { button.min_w(TOUCH_TARGET_H) } else { button }
 }
 
-fn summary_shell(p: &Pal, m: &ReviewFileMeta, open: El) -> El {
+fn summary_shell(p: &Pal, m: &ReviewFileMeta, open: El, touch: bool) -> El {
     const CHANGE: TextStyle = UI_SMALL;
     let lead = match m.status {
         FileStatus::Added => row().gap(12.0).center_y().child(text(t!("ui.sessionReview.change.added")).font(CHANGE).color(p.success)).child(counts(p, m.additions, m.deletions)),
@@ -481,8 +525,8 @@ fn summary_shell(p: &Pal, m: &ReviewFileMeta, open: El) -> El {
     row()
         .key("summary")
         .w_full()
-        .min_h(32.0)
-        .py(8.0)
+        .min_h(if touch { TOUCH_TARGET_H } else { 32.0 })
+        .py(if touch { 4.0 } else { 8.0 })
         .px(12.0)
         .gap(12.0)
         .center_y()
@@ -494,19 +538,19 @@ fn summary_shell(p: &Pal, m: &ReviewFileMeta, open: El) -> El {
         .child(open)
 }
 
-/// `session-review-change-summary`: `8 12` in, the file's `+N -M` (Added or Removed for a new or
-/// deleted file), and Open file at its end; a 0.5 pt `border-base` rule under it.
-pub(super) fn summary<H: ReviewHost + 'static>(p: &Pal, m: &ReviewFileMeta) -> El {
+/// `session-review-change-summary`: `8 12` in (`4 12` with a 44 pt Open file button under
+/// `touch_controls()`), the file's `+N -M` (Added or Removed for a new or deleted file), and Open
+/// file at its end; a 0.5 pt `border-base` rule under it.
+pub(super) fn summary<H: ReviewHost + 'static>(p: &Pal, m: &ReviewFileMeta, touch: bool) -> El {
     let path = m.path.clone();
-    let open = open_file_button_shell(p).on_press(move |s: &mut H, tx: &mut Tx| open_file(s, &path, tx));
-    summary_shell(p, m, open)
+    let open = open_file_button_shell(p, touch).on_press(move |s: &mut H, tx: &mut Tx| open_file(s, &path, tx));
+    summary_shell(p, m, open, touch)
 }
 
 /// Refreshes any `Pending` incremental syntax highlight chunks across open review diffs.
 pub(crate) fn poll_syntax(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    if opencode_code_view::step_wasm_slice() {
-        tx.wake_after(std::time::Duration::from_millis(4));
+    if !host.review_surface_visible() {
+        return false;
     }
     let any = host
         .review()
@@ -515,6 +559,10 @@ pub(crate) fn poll_syntax(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
         .any(|sr| sr.diffs.has_pending_highlights() || sr.narrow.has_pending_highlights());
     if !any {
         return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if opencode_code_view::step_wasm_slice() {
+        tx.wake_after(std::time::Duration::from_millis(4));
     }
     let mut changed_sids = Vec::new();
     for (sid, sr) in &mut host.review_mut().sessions {

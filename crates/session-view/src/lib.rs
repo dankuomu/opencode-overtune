@@ -22,6 +22,7 @@ pub mod diagram;
 pub mod disclosure;
 pub mod experiments;
 pub mod dock;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fixture;
 pub mod fold;
 pub mod follow;
@@ -40,6 +41,7 @@ pub mod returning;
 pub mod run_state;
 pub mod session_chips;
 pub mod sources_chip;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod story;
 pub mod style;
 pub mod subagent_card;
@@ -52,6 +54,7 @@ pub mod turn_errors;
 pub mod turns;
 pub mod usage;
 pub use timeline::user_markdown;
+pub use tools::fallback::ScriptFileFallback;
 
 /// Trims UI-thread timeline and tool TLS caches to active session(s) (`keep_sessions`), shrinking
 /// map/buffer capacities while keeping active sessions warm for 0 ms resume.
@@ -59,6 +62,26 @@ pub use timeline::user_markdown;
 pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
     timeline::rest_trim(keep_sessions, full_rest);
     tools::rest_trim(keep_sessions, full_rest);
+}
+
+/// Active 30-second UI-thread TLS trim: retains per-session timeline caches and execute-code
+/// `VIEWABLE` sets against all open/kept sessions (preserving 0 ms tab switches and keeping
+/// visible active tool diffs warm; tool byte LRUs trim on 5-minute maintenance and full rest).
+pub fn trim_caches_active(keep_sessions: &[&str]) {
+    timeline::retain_sessions(keep_sessions);
+    tools::plain::retain_viewable_sessions(keep_sessions);
+}
+
+/// Trims inline tool diff TLS caches (`OPEN_DIFFS`, `CHAINED_DIFFS`, `DIFF_PREP_CACHE`) on tab switch.
+pub fn trim_diff_caches() { tools::trim_diff_caches(); }
+
+/// Immediately drops closed/hibernated `session_ids` from timeline and tool TLS caches.
+pub fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    timeline::forget_sessions(session_ids);
+    tools::forget_sessions(session_ids);
 }
 pub mod user_parts;
 pub mod user_quotes;
@@ -68,7 +91,7 @@ use std::ops::Range;
 
 use opencode_kit::client::Request;
 use opencode_kit::model::{Inbox, InboxItem, ModelRef, ToolStatus, Transcript};
-use rune::{Cx, El, ScrollPos, SelectionChange, TextHighlight, Tx, Waker};
+use rune::{Cx, El, SelectionChange, TextHighlight, Tx, Waker, col};
 use rune_knobs::Knobs;
 
 /// Bundled per-window state for a host that embeds a session timeline.
@@ -126,6 +149,25 @@ pub trait TimelineHost: Sized + 'static {
     fn display_hz(&self) -> Option<f64> {
         None
     }
+    /// Window-scoped settled rendering tier (`Cx::render_tier`), or `None` while probing /
+    /// awaiting CPU-first handover or in an unclassified runtime.
+    fn render_tier(&self) -> Option<rune::RenderTier> {
+        None
+    }
+    /// Whether this host is settled on a software rendering tier (`SoftwareCpu`, `SoftwareGpu`,
+    /// or permanent web `CpuCanvas`). Returns `false` on hardware GPUs and while the tier is
+    /// still `None` (probing / pending handover).
+    fn is_settled_software(&self) -> bool {
+        crate::style::permanent_cpu_canvas()
+            || self.render_tier().is_some_and(rune::RenderTier::is_software)
+    }
+    /// Whether decorative streaming reveals and incidental shimmer/fade/spring loops should adapt
+    /// for a settled software renderer: `true` only when settled on software and the user has NOT
+    /// explicitly enabled `smoothTimelineV2`. Always `false` on hardware GPUs and pending handover
+    /// frames. Callers must still check [`Self::reduced_motion`] first so reduced motion wins.
+    fn software_decorative_reduced(&self) -> bool {
+        self.is_settled_software() && !self.smooth_timeline()
+    }
     /// Raw wall-clock snapshot, without a reactive subscription. Labels use the coarse clocks.
     fn now_ms(&self) -> i64 {
         0
@@ -146,6 +188,11 @@ pub trait TimelineHost: Sized + 'static {
     /// Animate a live delivery's Pending label in addition to its row geometry.
     fn smooth_timeline(&self) -> bool {
         false
+    }
+    /// Whether scroll-to-bottom glides should animate: preserves scroll physics on default settled
+    /// software renderers while honoring `reduced_motion` and explicit `smoothTimelineV2 = false`.
+    fn smooth_scroll(&self) -> bool {
+        !self.reduced_motion() && (self.smooth_timeline() || self.software_decorative_reduced())
     }
     /// Settings › Experimental › Timeline icon tiles: draw standalone subagents, background
     /// scripts, shells, and notices on unified 22 pt outline icon tiles.
@@ -326,11 +373,16 @@ pub trait TimelineHost: Sized + 'static {
     /// Settings › Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
     fn transcript_media(&self) -> bool { false }
     fn reply_video_source(&self, _session: &str, _url: &str) -> Option<String> { None }
-    fn load_reply_video(&mut self, _session: &str, _url: &str, _tx: &mut Tx) -> Option<String> { None }
-    /// Lexical pre-check for a video or audio file named in reply inline code (zero disk/network I/O).
-    fn reply_media_source(&self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool) -> Option<String> { None }
+    fn load_reply_video(&mut self, _key: &media::ClipKey, _token: u64, _url: &str, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
+    /// The display path of each video or audio file a gallery names in reply inline code (its
+    /// path and folder hint), in order, once the host knows the file is there; `None` while it
+    /// checks or when the path names nothing. The call itself does no disk or network I/O.
+    fn reply_media_sources(&self, _session: &str, _files: &[(&str, Option<&str>)], _lookup: bool) -> Vec<Option<String>> { Vec::new() }
+    /// Changes whenever a [`TimelineHost::reply_media_sources`] answer may have, so rows with media
+    /// galleries build again.
+    fn reply_media_version(&self, _session: &str) -> u64 { 0 }
     /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
-    fn load_reply_media(&mut self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
+    fn load_reply_media(&mut self, _kind: media::ClipKind, _key: &media::ClipKey, _token: u64, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
 
     fn open_link(&mut self, _url: &str, _tx: &mut Tx) {}
     /// Opens a validated external URL in the user's browser (`platform.openExternal`, `<a target="_blank">`).
@@ -434,8 +486,8 @@ pub trait TimelineHost: Sized + 'static {
         None
     }
     fn set_subagent_hover(&mut self, _call: Option<String>) {}
-    fn resolve_subagent<'a>(&'a self, _parent: &str, session: Option<&'a str>, _title: &str) -> Option<&'a str> {
-        session
+    fn resolve_subagent<'a>(&'a self, _parent: &str, target: activity::events::SubagentTarget<'a>) -> Option<&'a str> {
+        target.confirmed()
     }
     fn subagent_run(&self, _parent: &str, _call: &str, _child: Option<&str>, status: &ToolStatus) -> subagent_card::Run {
         subagent_card::Run::from_status(status)
@@ -484,9 +536,9 @@ pub trait TimelineHost: Sized + 'static {
     fn assistive(&self) -> bool {
         true
     }
-    #[allow(clippy::type_complexity)]
-    fn watch_scroll_top(&self, _session: &str) -> Option<Box<dyn Fn(ScrollPos)>> {
-        None
+    fn on_timeline_near_top(&mut self, _session: &str, _near_top: bool) -> bool { false }
+    fn timeline_pose_layer_id(&self, p: &palette::Pal, session: &str) -> Option<rune::present::RetainedLayerId> {
+        (!self.assistive()).then(|| timeline::pose_layer_id(1, session, p, scroller::device_scale()))
     }
     fn on_timeline_selection_change(_s: &mut Self, _change: &SelectionChange, _tx: &mut Tx) {}
     /// Key handler checked on the timeline viewport ahead of Rune's `caret_browsing` keys when
@@ -575,12 +627,6 @@ pub trait TimelineHost: Sized + 'static {
     fn full_codemode(&self, _session: &str) -> bool {
         false
     }
-    /// The server's `go_notices` flag (`GET /api/experimental/flag`, `opencode#68526`):
-    /// turns OpenCode Go refusals with a Console step into status lines and names the Go limit
-    /// window and Go Plus upgrade link.
-    fn go_notices(&self, _session: &str) -> bool {
-        false
-    }
     /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
     /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
     fn flatten_code_mode(&self) -> bool {
@@ -603,6 +649,33 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// Loads that diff again after a failure.
     fn retry_turn_diff(&mut self, _session: &str, _from: &str) {}
+    /// Fallback content for a script file change that arrived without an inline `patch`.
+    /// When `request_load` is true (the row is expanded) and the file is not yet loaded, the host
+    /// may queue an async read and return [`ScriptFileFallback::Loading`].
+    fn script_file_fallback(
+        &self,
+        _session: &str,
+        _msg: &str,
+        _path: &str,
+        _request_load: bool,
+    ) -> ScriptFileFallback<'_> {
+        ScriptFileFallback::Unloaded
+    }
+    /// Monotonic version bumped whenever a script fallback file starts, finishes loading, or
+    /// changes state in `session`, invalidating open fallback rows without idle repaint churn.
+    fn script_file_version(&self, _session: &str) -> u64 {
+        0
+    }
+    /// Starts (or retries) an asynchronous read of `path` for `session`.
+    fn load_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Releases any script-fallback cache pin held for `path` when its row collapses.
+    fn unpin_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Whether [`Self::open_script_file`] can open a script-changed file in the host's file viewer.
+    fn can_open_script_file(&self) -> bool {
+        false
+    }
+    /// Opens `path` (workspace-relative or absolute) in the host's file viewer.
+    fn open_script_file(&mut self, _session: &str, _path: &str, _tx: &mut Tx) {}
     /// The key of the pane the timeline scrolls in, header and composer included: Desktop's
     /// timeline viewport runs under both, and Jump to latest shows past its height from the end.
     /// Rune measures it as the timeline scrolls, so no view reads it. None: the timeline's own.
@@ -643,16 +716,24 @@ pub trait TimelineHost: Sized + 'static {
     fn secret_save(&mut self, _req: dock::secret::SaveRequest, _tx: &mut Tx) {}
     /// Dismisses/cancels a pending `env-secret` form.
     fn secret_dismiss(&mut self, _form_id: &str, _tx: &mut Tx) {}
+    /// Records one per-window timeline cache (`projection`, `stamp_cache`, `group_hash`) lookup.
+    fn record_cache_lookup(&self, _hit: bool) {}
+    /// Marks `session`'s current poll frame as a non-live prefix prepend (`SettleTail`).
+    fn note_tail_settled(&mut self, _session: &str) {}
 }
 
-/// Full timeline region: virtualized message stack, linear bottom fade, live overlay scroll bar,
-/// and floating `pills` + "Jump to latest" button. A session `header` sticks over the
-/// timeline's top as rows scroll under it (`timeline::timeline`).
+/// Full timeline region: virtualized message stack, stationary top/bottom edge overlays, live
+/// overlay scroll bar, and floating `pills` + "Jump to latest" button. A session `header` is
+/// hoisted as a stationary top-pinned overlay above `jump::over` so `scroll-{id}` stays sticky-free.
 pub fn timeline_area<S: TimelineHost>(s: &S, p: &palette::Pal, id: &str, t: Option<&Transcript>, pills: Vec<El>, header: Option<El>) -> El {
     style::set_content_w(s.content_width());
     let lane = jump::lane(!pills.is_empty());
     let top = if header.is_some() { style::HEADER_H } else { 0.0 };
-    jump::over(s, p, id, timeline::timeline(s, p, id, t, lane, header), pills, top)
+    let body = jump::over(s, p, id, timeline::timeline_with_top(s, p, id, t, lane, top), pills, top);
+    let Some(hdr) = header else { return body };
+    col().key("timeline-stack").grow(1.0).shrink().min_h(0.0).w_full()
+        .child(col().key("session-header-overlay").pin(Some(0.0), Some(0.0), Some(0.0), None).paint_order(1).corners([10.0, 10.0, 0.0, 0.0]).fill(p.bg_base).child(hdr))
+        .child(body)
 }
 
 /// Read-only session timeline region (`timeline_area` with no composer activity pills).
@@ -684,10 +765,10 @@ pub(crate) fn plain_click(tx: &Tx) -> bool {
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     changed |= turn_errors::poll(s, tx);
-    changed |= working::sync(s, tx);
     changed |= disclosure::poll(s, now, tx);
     changed |= timeline::projection_poll(s, tx);
     changed |= line_reveal::poll(s, now, tx);
+    changed |= working::sync(s, tx);
     changed |= copied::poll(s, now, tx);
     changed |= diagram::poll(s, now, tx);
     changed |= images::poll(s, now, tx);
@@ -714,6 +795,4 @@ pub const KNOB_GROUPS: &[rune_knobs::Group] = &[
     knobs::TABLES,
     disclosure::GROUP,
     knobs::WORKING,
-    compaction::GROUP,
-    copied::GROUP,
 ];

@@ -36,6 +36,8 @@ struct Open {
     /// The code of the last link this form redeemed and what it got: the code is spent, so a retry
     /// after a failed check reuses its token (`useRedeemPairing`).
     redeemed: Option<(String, pairing::Pairing)>,
+    /// Last `(servers::version, health::version, runtime::version)` synced into `state.target`.
+    synced_stamp: (u64, u64, u64),
 }
 
 enum SessionEvent {
@@ -81,7 +83,7 @@ impl Session {
     fn step(&mut self, event: SessionEvent) -> Option<Vec<Effect>> {
         match (self, event) {
             (session, SessionEvent::Open(state)) => {
-                *session = Self::Open(Box::new(Open { state, redeemed: None }));
+                *session = Self::Open(Box::new(Open { state, redeemed: None, synced_stamp: sync_stamp() }));
                 None
             }
             (Self::Open(open), SessionEvent::Step(ev)) => Some(open.state.step(ev)),
@@ -153,10 +155,14 @@ pub fn is_open(s: &App) -> bool {
     s.kernel.slots.get(&DIALOG).session.is_open()
 }
 
+fn sync_stamp() -> (u64, u64, u64) {
+    (super::version(), super::health::version(), super::runtime::version())
+}
+
 /// Opens Add server, or Edit server for saved server `url`.
 pub fn open(s: &mut App, edit: Option<&str>, tx: &mut Tx) {
     tx.instant();
-    let target = match edit.and_then(|url| super::find_with_health(url, original)) {
+    let target = match edit.and_then(|url| super::find(url, original)) {
         Some(orig) => Target::Edit(orig),
         None => Target::Add,
     };
@@ -176,12 +182,14 @@ pub fn open(s: &mut App, edit: Option<&str>, tx: &mut Tx) {
     opencode_kernel::AppOverlays::on_overlay_opened(s, OVERLAY_ID, None);
 }
 
-fn original(server: &super::Server, health: Option<super::Health>) -> Original {
+fn original(server: &super::Server) -> Original {
+    let key = super::key_for_url(&server.url);
     Original {
         url: server.url.clone(),
         name: server.name.clone(),
+        username: server.username.clone(),
         password: server.password.as_deref().map(SecretString::new),
-        unauthorized: health == Some(super::Health::Unauthorized),
+        unauthorized: super::health::is_unauthorized(&key) || super::runtime::signed_out(&key),
     }
 }
 
@@ -192,7 +200,24 @@ fn focus_primary(d: &mut Dialog, method: Method) {
     d.password.set_focused(false);
 }
 
-/// The list changed elsewhere: an edit follows its server, and closes once it's gone.
+/// Syncs an open Edit dialog when the server list, live health, or signed-out state changes.
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    let stamp = sync_stamp();
+    let needs_sync = s.kernel.slots.try_untracked(&DIALOG).is_some_and(|d| match &d.session {
+        Session::Open(open) => matches!(open.state.target, Target::Edit(_)) && open.synced_stamp != stamp,
+        Session::Closed => false,
+    });
+    if !needs_sync {
+        return false;
+    }
+    if let Session::Open(open) = &mut s.kernel.slots.get_mut(&DIALOG).session {
+        open.synced_stamp = stamp;
+    }
+    sync(s, tx);
+    true
+}
+
+/// The list or live health changed elsewhere: an edit follows its server, and closes once it's gone.
 pub fn sync(s: &mut App, tx: &mut Tx) {
     let Some(url) = s.kernel.slots.untracked(&DIALOG).session.state().and_then(|st| match &st.target {
         Target::Edit(current) => Some(current.url.clone()),
@@ -200,7 +225,10 @@ pub fn sync(s: &mut App, tx: &mut Tx) {
     }) else {
         return;
     };
-    let now = super::find_with_health(&url, original);
+    if let Session::Open(open) = &mut s.kernel.slots.get_mut(&DIALOG).session {
+        open.synced_stamp = sync_stamp();
+    }
+    let now = super::find(&url, original);
     dispatch(s, Event::OriginalSynced(now), tx);
 }
 
@@ -229,7 +257,7 @@ fn step_dialog(s: &mut App, tx: &mut Tx, step: impl FnOnce(&mut Dialog) -> Optio
         // The machine moved an address from the link field to the address field.
         if let Some(state) = d.session.state() {
             let (method, url, link) = (state.method, state.draft.url.clone(), state.draft.link.clone());
-            if before != (method, url.clone(), link.clone()) {
+            if before.0 != method || before.1 != url || before.2 != link {
                 if d.url.text != url {
                     d.url = TextEdit::new(&url);
                 }
@@ -245,24 +273,29 @@ fn step_dialog(s: &mut App, tx: &mut Tx, step: impl FnOnce(&mut Dialog) -> Optio
     };
     tx.instant();
     for effect in effects {
-        run(s, effect);
+        run(s, effect, tx);
     }
 }
 
-fn run(s: &mut App, effect: Effect) {
+fn run(s: &mut App, effect: Effect, tx: &mut Tx) {
     match effect {
         Effect::ConnectHttp { attempt, http } => {
             let deliver = s.deliverer();
-            crate::plugin_host::tasks::run(move || {
-                let healthy = match http.password.as_ref() {
-                    Some(pw) => pw.expose_secret(|p| super::check(&http.url, Some(p), Duration::from_secs(30))),
-                    None => super::check(&http.url, None, Duration::from_secs(30)),
-                } == super::Health::Healthy;
-                let event = if healthy {
-                    Event::SubmitSucceeded { attempt, http }
-                } else {
-                    drop(http);
-                    Event::SubmitFailed { attempt, error: Error::ConnectionFailed }
+            crate::plugin_host::tasks::run_foreground(move || {
+                let health = match http.password.as_ref() {
+                    Some(pw) => pw.expose_secret(|p| super::check(&http.url, http.username.as_deref(), Some(p), Duration::from_secs(30))),
+                    None => super::check(&http.url, http.username.as_deref(), None, Duration::from_secs(30)),
+                };
+                let event = match health {
+                    super::Health::Healthy => Event::SubmitSucceeded { attempt, http },
+                    super::Health::Unauthorized => {
+                        drop(http);
+                        Event::SubmitFailed { attempt, error: Error::Unauthorized }
+                    }
+                    super::Health::Unreachable => {
+                        drop(http);
+                        Event::SubmitFailed { attempt, error: Error::ConnectionFailed }
+                    }
                 };
                 deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                     dispatch_attempt(s, attempt, event, tx);
@@ -275,7 +308,7 @@ fn run(s: &mut App, effect: Effect) {
                 .as_deref()
                 .and_then(|c| s.kernel.slots.untracked(&DIALOG).session.redeemed_for(c));
             let deliver = s.deliverer();
-            crate::plugin_host::tasks::run(move || {
+            crate::plugin_host::tasks::run_foreground(move || {
                 let (event, redeemed) = pair(attempt, &link, preferred, last);
                 deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                     let (submitting, owns) = {
@@ -322,15 +355,21 @@ fn run(s: &mut App, effect: Effect) {
         Effect::Save(Save::Add(mut server)) => {
             // Re-pairing an address already in the registry keeps its display name (#64139).
             if let Some(state) = s.kernel.slots.untracked(&DIALOG).session.state()
-                && state.target == Target::Add && state.draft.name.trim().is_empty()
-                && let Some(existing) = super::find_with_health(&server.http.url, |e, _| e.name.clone()).flatten() {
+                && state.target == Target::Add
+                && state.draft.name.trim().is_empty()
+                && let Some(existing) = super::find(&server.http.url, |e| e.name.clone()).flatten()
+            {
                 server.name = Some(existing);
             }
+            let key = super::key_for_url(&server.http.url);
             follow(s, &server.http.url);
             super::add(s, server);
+            super::health::nudge(s, &key, tx);
         }
         // The edit moved the server: the registry keeps it at its new address only.
         Effect::Save(Save::Replace { original, server }) => {
+            let old_key = super::key_for_url(&original);
+            let new_key = super::key_for_url(&server.http.url);
             follow(s, &server.http.url);
             if let Some((mut old, _)) = super::remove(&original)
                 && let Some(pw) = old.password.as_mut()
@@ -338,6 +377,10 @@ fn run(s: &mut App, effect: Effect) {
                 machine::wipe_string(pw);
             }
             super::add(s, server);
+            super::health::nudge(s, &new_key, tx);
+            if old_key != new_key {
+                s.remove_server_tabs_everywhere(&old_key, tx);
+            }
         }
         Effect::Close { .. } => {
             s.kernel.slots.get_mut(&DIALOG).close_session();
@@ -369,31 +412,35 @@ fn pair(attempt: u64, value: &str, preferred: Option<String>, last: Option<(Stri
         None => match pairing::redeem(&link) {
             pairing::Redeemed::Paired(p) => p,
             pairing::Redeemed::Expired => return failed(Error::Redeem(t!("server.connect.link.expired").to_owned())),
-            pairing::Redeemed::Unreachable => return failed(Error::Redeem(opencode_i18n::t!("server.connect.link.unreachable", url = link.urls.join(", ")).to_owned())),
+            pairing::Redeemed::Unreachable => return failed(Error::Redeem(opencode_i18n::t!("server.connect.link.unreachable", url = link.urls.join(", ")))),
         },
     };
     if let Some(url) = preferred.filter(|u| *u != paired.url)
-        && check_paired(&url, &paired.password)
+        && check_paired(&url, &paired.password) == super::Health::Healthy
     {
         return (
-            Event::SubmitSucceeded { attempt, http: machine::Http { url, password: Some(paired.password) } },
+            Event::SubmitSucceeded { attempt, http: machine::Http { url, username: None, password: Some(paired.password) } },
             None,
         );
     }
-    if check_paired(&paired.url, &paired.password) {
-        return (
-            Event::SubmitSucceeded {
-                attempt,
-                http: machine::Http { url: paired.url, password: Some(paired.password) },
-            },
-            None,
-        );
-    }
-    (Event::SubmitFailed { attempt, error: Error::ConnectionFailed }, Some((link.code, paired)))
+    let error = match check_paired(&paired.url, &paired.password) {
+        super::Health::Healthy => {
+            return (
+                Event::SubmitSucceeded {
+                    attempt,
+                    http: machine::Http { url: paired.url, username: None, password: Some(paired.password) },
+                },
+                None,
+            );
+        }
+        super::Health::Unauthorized => Error::Unauthorized,
+        super::Health::Unreachable => Error::ConnectionFailed,
+    };
+    (Event::SubmitFailed { attempt, error }, Some((link.code, paired)))
 }
 
-fn check_paired(url: &str, password: &SecretString) -> bool {
-    password.expose_secret(|pw| super::check(url, Some(pw), Duration::from_secs(30))) == super::Health::Healthy
+fn check_paired(url: &str, password: &SecretString) -> super::Health {
+    password.expose_secret(|pw| super::check(url, None, Some(pw), Duration::from_secs(30)))
 }
 
 pub(crate) fn close(s: &mut App, tx: &mut Tx) {
@@ -408,6 +455,7 @@ fn error_words(e: &Error) -> String {
         Error::LinkLegacy => t!("server.connect.link.legacy").to_owned(),
         Error::AddressInvalid => t!("server.connect.address.invalid").to_owned(),
         Error::Redeem(words) => words.clone(),
+        Error::Unauthorized => t!("rune.dialog.server.unauthorized").to_owned(),
         Error::ConnectionFailed => t!("dialog.server.add.error").to_owned(),
     }
 }
@@ -493,7 +541,7 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     // `<Dialog fit class="settings-server-dialog">` (`servers/connect/dialog.tsx`): the normal size.
     // A normal-size dialog sits on `bg-layer-01` (`overlays/dialog/dialog.css:27`).
     let card = col().radius(12.0).fill(p.layer1).elevate(p.overlay).child(card);
-    let card = crate::widgets::sized(card, crate::widgets::DialogSize::Normal, crate::widgets::Fit::Content, crate::widgets::dialog_window(cx, *s.zoom));
+    let card = crate::widgets::sized(card, crate::widgets::DialogSize::Normal, crate::widgets::Fit::Content, crate::widgets::dialog_window(cx, s.effective_zoom()));
     let card = col().key("dialog-server").role("dialog").label(title).modal_tx(true, |s: &mut App, tx: &mut Tx| {
         close(s, tx);
     }).child(card);

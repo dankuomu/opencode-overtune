@@ -6,22 +6,18 @@
 //! key, up to four: a chord such as Ctrl+K Ctrl+C (opencode#64395). Unbind clears it while
 //! recording; Reset to defaults clears every change.
 
-use opencode_i18n::t;
-use opencode_ui::focus::FocusExt;
-use opencode_ui::keymap::{Section, all, overrides, sequence};
-use rune::{Chord, ChordKey, ChordMod, El, Key, KeyBindings, KeyEvent, KeyPlatform, KeySequence, Keybind, Keymap, TextEdit, TextStyle, Tx, col, icon, row, text};
-use opencode_ui::palette::Pal;
-use rune_theme_opencode::icons as ic;
+mod cache;
+mod render;
 
-use super::{filter_field, ghost_button, header_beside, tab_no_results};
+pub use render::view;
+
+use opencode_i18n::t;
+use opencode_ui::keymap::{overrides, sequence};
+use rune::{Chord, ChordKey, ChordMod, Key, KeyBindings, KeyEvent, KeyPlatform, KeySequence, Keymap, TextEdit, Tx};
+
+use self::cache::entries;
 use crate::change_settings;
 use crate::host::SettingsHost;
-
-const TITLE: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
-const DESC: TextStyle = TextStyle::new(13.0, 440.0).lh(18.0).tracking(-0.04);
-const KEYS: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
-const KEYS_BUTTON: TextStyle = KEYS.features("\"tnum\"");
-const UNASSIGNED: TextStyle = TITLE.features("\"tnum\"");
 
 /// Reserved capture id for the single-chord terminal leader key (`Settings::terminal_leader_key`).
 pub const LEADER_KEY_ID: &str = "terminal.leaderKey";
@@ -157,80 +153,6 @@ impl Capture {
     }
 }
 
-struct Entry {
-    id: String,
-    title: String,
-    section: Section,
-    /// Ordered alternative bindings (`KeyBindings`); the first sequence is what the row displays.
-    bindings: KeyBindings,
-}
-
-impl Entry {
-    fn first(&self) -> &[Chord] {
-        self.bindings.first().map_or(&[], KeySequence::chords)
-    }
-}
-
-fn keybind_bindings(kb: &Keybind) -> KeyBindings {
-    KeyBindings::from_sequences(
-        kb.chords().iter().copied().map(KeySequence::single).collect::<Vec<_>>(),
-    )
-}
-
-/// `groupFor`: a command without a section of its own goes by its id's prefix.
-fn group_for(id: &str) -> Section {
-    let starts = |p: &[&str]| p.iter().any(|x| id.starts_with(x));
-    if starts(&["model.", "agent.", "mcp."]) {
-        Section::Models
-    } else if starts(&["file.", "fileTree."]) {
-        Section::Navigation
-    } else if starts(&["prompt."]) {
-        Section::Prompt
-    } else if starts(&["terminal."]) {
-        Section::Terminal
-    } else if starts(&["session.", "message.", "permissions.", "steps.", "review."]) {
-        Section::Session
-    } else {
-        Section::General
-    }
-}
-
-fn entries(s: &dyn SettingsHost) -> Vec<Entry> {
-    let mut out: Vec<Entry> = all()
-        .iter()
-        .filter(|b| b.listed)
-        .map(|b| {
-            let bindings = overrides::bindings(b.id)
-                .unwrap_or_else(|| keybind_bindings(b.bind.default_keybind()));
-            Entry { id: b.id.to_owned(), title: b.title(), section: b.section, bindings }
-        })
-        .collect();
-    for c in s.commands_catalog() {
-        if c.has_keys || out.iter().any(|e| e.id == c.id) {
-            continue;
-        }
-        let stored = overrides::bindings(c.id);
-        // What official lists, not what its code means to (`keybinds.tsx:171-185` with
-        // `command.tsx:367-376`): the list is read from the persisted command catalog, which keeps
-        // `follows` but not `hidden`, so a hidden command is listed (the updater's Check for
-        // Updates) and one that follows another's keybind isn't (the browser's Close browser tab),
-        // unless the user has bound it itself. Upstream's `if (opt.hidden) continue` over the
-        // catalog never fires: if upstream starts persisting `hidden`, skip hidden ones here too.
-        if c.follows.is_some() && stored.is_none() {
-            continue;
-        }
-        let bindings = stored.or_else(|| c.chord.map(KeyBindings::from)).unwrap_or_default();
-        let section = c.section.unwrap_or_else(|| group_for(c.id));
-        out.push(Entry { id: c.id.to_owned(), title: c.title, section, bindings });
-    }
-    out
-}
-
-/// A shortcut as its row writes it (`formatKeybind`): "Ctrl+Shift+T", "Ctrl+K Ctrl+C", "".
-fn label(strokes: &[Chord]) -> String {
-    sequence::label(strokes)
-}
-
 /// Steps the recording and carries out what it asks.
 fn dispatch(s: &mut dyn SettingsHost, event: Event) {
     let effects = s.settings_pages_mut().shortcuts.capture.step(event);
@@ -261,235 +183,6 @@ fn unbind_shortcut(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
 
 fn reset_button_pressed(s: &mut dyn SettingsHost, _tx: &mut Tx) {
     dispatch(s, Event::Reset);
-}
-
-pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
-    let st = &s.settings_pages().shortcuts;
-    let query = st.filter.text.trim().to_owned();
-    let list = entries(s);
-    let changed = !s.settings().keybinds.is_empty() || s.settings().terminal_leader_key.is_some();
-    let reset = ghost_button::<H>(p, "settings-shortcuts-reset", t!("settings.shortcuts.reset.button"), None, false, changed, reset_button_pressed);
-    let head = col()
-        .w_full()
-        .gap(24.0)
-        .child(header_beside(p, t!("settings.shortcuts.title"), t!("settings.shortcuts.description"), reset))
-        .child(filter_field::<H>(p, "settings-shortcuts-search", t!("settings.shortcuts.search.placeholder"), &st.filter, |st| &mut st.shortcuts.filter));
-    let mut body = col().key("settings-shortcuts").w_full().gap(32.0);
-    let mut any = false;
-    if let Some(leader_card) = leader_section::<H>(s, p, &query) {
-        any = true;
-        body = body.child(leader_card);
-    }
-    for section in Section::ALL {
-        let mut rows: Vec<&Entry> = list
-            .iter()
-            .filter(|e| e.section == section)
-            .filter(|e| {
-                query.is_empty()
-                    || opencode_search::model_search::score(&query, &[&e.title]).is_some()
-                    || e.bindings.sequences().iter().any(|seq| opencode_search::model_search::score(&query, &[&label(seq.chords())]).is_some())
-            })
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
-        any = true;
-        rows.sort_by(|a, b| rune::text::compare_names(&a.title, &b.title).then_with(|| a.id.cmp(&b.id)));
-        let n = rows.len();
-        let mut card = col()
-            .key(format!("settings-shortcuts-{}", section.title()))
-            .w_full()
-            .padding(20.0)
-            .radius(6.0)
-            .fill(p.layer1)
-            .box_shadow(Pal::ring_in(p.border_muted));
-        for (i, e) in rows.into_iter().enumerate() {
-            let target = format!("shortcut-{}", e.id);
-            let ruled = i + 1 < n;
-            let r = row()
-                .key(format!("setting-{target}"))
-                .w_full()
-                .gap(16.0)
-                .center_y()
-                .pb(if ruled { 16.0 } else { 0.0 })
-                .mb(if ruled { 16.0 } else { 0.0 })
-                .border_sides([0.0, 0.0, if ruled { 0.5 } else { 0.0 }, 0.0], p.border)
-                .border_layout()
-                .child(text(e.title.clone()).font(TITLE).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().help_when_truncated(e.title.clone()).help_above())
-                .child(controls(s, p, e));
-            card = card.child(super::revealable(s, p, &target, 20.0, r));
-        }
-        body = body.child(super::section(p, &format!("settings-shortcuts-section-{}", section.title()), Some(section.title()), card));
-    }
-    if !any && !query.is_empty() {
-        body = body.child(tab_no_results(p, "settings-shortcuts-empty", &query));
-    }
-    super::page(p, "settings-shortcuts-page", head, body)
-}
-
-fn controls<H: SettingsHost + 'static>(s: &H, p: &Pal, e: &Entry) -> El {
-    use opencode_ui::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
-    let capture = &s.settings_pages().shortcuts.capture;
-    let recording = capture.recording() == Some(e.id.as_str());
-    let prefix = if recording { label(capture.prefix()) } else { String::new() };
-    let first = e.first();
-    let keys = label(first);
-    let (a11y_words, content, compact_pad) = if recording && !prefix.is_empty() {
-        let caps = sequence::caps(capture.prefix());
-        let el = row()
-            .gap(5.0)
-            .center_y()
-            .child(keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Selected))
-            .child(text("…").font(KEYS_BUTTON).color(p.muted));
-        (format!("{prefix} …"), el, true)
-    } else if recording {
-        let w = t!("settings.shortcuts.pressKeys").to_owned();
-        (w.clone(), text(w).font(KEYS_BUTTON).color(p.text), false)
-    } else if keys.is_empty() {
-        let w = t!("settings.shortcuts.unassigned").to_owned();
-        (w.clone(), text(w).font(UNASSIGNED).color(p.muted), false)
-    } else {
-        let caps = sequence::caps(first);
-        (keys.clone(), keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Row), true)
-    };
-    let id = e.id.clone();
-    let button = row()
-        .key(format!("shortcut-button-{}", e.id))
-        .role("button")
-        .label(format!("{}: {a11y_words}", e.title))
-        .expanded(recording)
-        .h(26.0)
-        .px(if compact_pad { 4.0 } else { 9.0 })
-        .center_y()
-        .radius(6.0)
-        .focus_default(p)
-        .fill(if recording { p.pressed } else { rune::Color::TRANSPARENT })
-        .hover(if recording { p.pressed } else { p.hover })
-        .press(p.pressed)
-        .on_press(move |s: &mut H, tx: &mut Tx| start_capture(s, Event::Toggled(id.clone()), tx))
-        .child(content);
-    let id = e.id.clone();
-    let unbind = (recording && !keys.is_empty() && prefix.is_empty()).then(|| {
-        row()
-            .key("shortcut-unbind")
-            .role("button")
-            .label_static(t!("settings.shortcuts.unbind"))
-            .h(24.0)
-            .px(9.0)
-            .center_y()
-            .radius(4.0)
-            .focus_default(p)
-            .hover(p.danger_bg)
-            .press(p.pressed)
-            .on_press(move |s: &mut H, tx: &mut Tx| unbind_shortcut(s, &id, tx))
-            .child(text(t!("settings.shortcuts.unbind")).font(KEYS).color(p.danger))
-    });
-    // The row just saved offers + while its shortcut has room for another key (`extendable`).
-    let extendable = *capture == Capture::Saved(e.id.clone()) && !first.is_empty() && first.len() < sequence::MAX_STROKES;
-    let (id, chord) = (e.id.clone(), first.to_vec());
-    let add = extendable.then(|| {
-        row()
-            .key(format!("shortcut-add-key-{}", e.id))
-            .role("button")
-            .label_static(t!("settings.shortcuts.addKey"))
-            .w(24.0)
-            .h(24.0)
-            .center()
-            .radius(4.0)
-            .focus_default(p)
-            .hover(p.hover)
-            .press(p.pressed)
-            .on_press(move |s: &mut H, tx: &mut Tx| start_capture(s, Event::Extended { id: id.clone(), chord: chord.clone() }, tx))
-            .child(icon(&ic::PLUS, 16.0).color(p.muted))
-    });
-    row().gap(4.0).center_y().child(row().gap(4.0).center_y().children(unbind).child(button)).children(add)
-}
-
-fn leader_section<H: SettingsHost + 'static>(s: &H, p: &Pal, query: &str) -> Option<El> {
-    let title = t!("rune.settings.shortcuts.leader.title");
-    let description = t!("rune.settings.shortcuts.leader.description");
-    let off = t!("rune.settings.shortcuts.leader.off");
-    let chord = s.settings().terminal_leader_key();
-    let keys = chord.map(|c| label(&[c])).unwrap_or_default();
-    if !query.is_empty() {
-        let matched = opencode_search::model_search::score(query, &[title]).is_some()
-            || opencode_search::model_search::score(query, &[description]).is_some()
-            || opencode_search::model_search::score(query, &["leader terminal prefix"]).is_some()
-            || (!keys.is_empty() && opencode_search::model_search::score(query, &[&keys]).is_some())
-            || (keys.is_empty() && opencode_search::model_search::score(query, &[off]).is_some());
-        if !matched {
-            return None;
-        }
-    }
-    let info = col()
-        .gap(4.0)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .child(text(title.to_owned()).font(KEYS).color(p.text).wrap())
-        .child(text(description.to_owned()).font(DESC).color(p.muted).wrap());
-    let r = row()
-        .key("setting-terminal-leader-key")
-        .w_full()
-        .gap(16.0)
-        .center_y()
-        .child(info)
-        .child(leader_controls(s, p, title, chord, &keys));
-    let card = col()
-        .key("settings-shortcuts-terminal-leader")
-        .w_full()
-        .padding(20.0)
-        .radius(6.0)
-        .fill(p.layer1)
-        .box_shadow(Pal::ring_in(p.border_muted))
-        .child(super::revealable(s, p, "terminal-leader-key", 20.0, r));
-    Some(super::section(p, "settings-shortcuts-section-leader", None, card))
-}
-
-fn leader_controls<H: SettingsHost + 'static>(s: &H, p: &Pal, title: &str, chord: Option<Chord>, keys: &str) -> El {
-    use opencode_ui::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
-    let recording = s.settings_pages().shortcuts.capture.recording() == Some(LEADER_KEY_ID);
-    let (a11y_words, content, compact_pad) = if recording {
-        let w = t!("settings.shortcuts.pressKeys").to_owned();
-        (w.clone(), text(w).font(KEYS_BUTTON).color(p.text), false)
-    } else if let Some(c) = chord {
-        let caps = sequence::caps(&[c]);
-        (keys.to_owned(), keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Row), true)
-    } else {
-        let w = t!("rune.settings.shortcuts.leader.off").to_owned();
-        (w.clone(), text(w).font(UNASSIGNED).color(p.muted), false)
-    };
-    let button = row()
-        .key("shortcut-button-terminal-leader-key")
-        .role("button")
-        .label(format!("{title}: {a11y_words}"))
-        .expanded(recording)
-        .h(26.0)
-        .px(if compact_pad { 4.0 } else { 9.0 })
-        .center_y()
-        .radius(6.0)
-        .focus_default(p)
-        .fill(if recording { p.pressed } else { rune::Color::TRANSPARENT })
-        .hover(if recording { p.pressed } else { p.hover })
-        .press(p.pressed)
-        .on_press(|s: &mut H, tx: &mut Tx| start_capture(s, Event::Toggled(LEADER_KEY_ID.into()), tx))
-        .child(content);
-    let clear = (recording && chord.is_some()).then(|| {
-        row()
-            .key("shortcut-clear-terminal-leader-key")
-            .role("button")
-            .label_static(t!("rune.settings.shortcuts.leader.clear"))
-            .h(24.0)
-            .px(9.0)
-            .center_y()
-            .radius(4.0)
-            .focus_default(p)
-            .hover(p.danger_bg)
-            .press(p.pressed)
-            .on_press(|s: &mut H, tx: &mut Tx| unbind_shortcut(s, LEADER_KEY_ID, tx))
-            .child(text(t!("rune.settings.shortcuts.leader.clear")).font(KEYS).color(p.danger))
-    });
-    row().gap(4.0).center_y().children(clear).child(button)
 }
 
 /// Saves `spec` as command `id`'s keys and puts it to work.
@@ -627,7 +320,7 @@ pub fn key(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let Ok(candidate) = KeySequence::from_chords(strokes) else { return true };
             let list = entries(s);
             let mut km = Keymap::new();
-            for e in &list {
+            for e in list.iter() {
                 km.push_alternatives(e.bindings.clone(), e.id.as_str());
             }
             km.replace_action_bindings(&id, KeyBindings::from(candidate));

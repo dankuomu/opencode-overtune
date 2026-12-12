@@ -103,15 +103,19 @@ fn flush_switch_run(t: &Transcript, run: &[RowSpec], out: &mut Vec<RowSpec>) {
         }
     };
     let moved = location.map(|(_, _, last)| make_row(last, None, None));
-    let mut kinds: Vec<(usize, usize, usize)> = [agent, model].into_iter().flatten().collect();
-    kinds.sort_by_key(|&(pos, _, _)| pos);
-    let chose = kinds.first().map(|&(_, _, last)| {
-        let alongside = kinds.get(1).map(|&(_, _, l)| l);
+    // The earlier of the agent and model changes leads (the agent on a tie), on the stack.
+    let (lead, other) = match (agent, model) {
+        (Some(a), Some(m)) if m.0 < a.0 => (Some(m), Some(a)),
+        (Some(a), m) => (Some(a), m),
+        (None, m) => (m, None),
+    };
+    let chose = lead.map(|(_, _, last)| {
+        let alongside = other.map(|(_, _, l)| l);
         let from = model.and_then(|(_, first, last_m)| (first != last_m).then_some(first));
         make_row(last, alongside, from)
     });
     let loc_pos = location.map_or(run.len(), |(p, _, _)| p);
-    let chose_pos = kinds.first().map_or(run.len(), |&(p, _, _)| p);
+    let chose_pos = lead.map_or(run.len(), |(p, _, _)| p);
     if loc_pos < chose_pos {
         if let Some(r) = moved { out.push(r); }
         if let Some(r) = chose { out.push(r); }
@@ -178,10 +182,12 @@ pub(super) fn stack_at(t: &Transcript, out: &mut [RowSpec], at: std::ops::Range<
 
 /// `row` is the first row with messages still to load above it: a divider takes no room over
 /// its words, since the row that lands above it brings that room (`Over::Waiting`).
-pub(super) fn wait(row: &mut RowContent) {
+pub(super) fn wait(row: &mut RowContent) -> bool {
     if let RowContent::Notice { run: r, .. } | RowContent::Compaction { run: r, .. } | RowContent::CompactionQueued(r) | RowContent::TurnDivider(r) = row {
         r.over = Over::Waiting;
+        return true;
     }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq)]

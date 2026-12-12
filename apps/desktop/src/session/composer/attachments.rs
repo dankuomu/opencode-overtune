@@ -39,8 +39,16 @@ impl AttachmentsHost for App {
         App::composer_directory(self)
     }
 
+    fn home_directory(&self) -> Option<&str> {
+        (!self.home.is_empty()).then_some(self.home.as_str())
+    }
+
     fn draft_key(&self) -> Option<String> {
         crate::restore::draft_key(&self.route)
+    }
+
+    fn active_server(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
     }
 
     fn live_server(&self) -> Option<Server> {
@@ -58,12 +66,31 @@ impl AttachmentsHost for App {
         self.suggest_edited();
     }
 
+    fn on_attachment_replaced(&mut self, file: &opencode_kit::model::Attachment, path: &str) {
+        let old = format!("attachment:{}", opencode_kit::prompt::inline_attachment_key(file));
+        if self.composer.pills().any(|(_, id)| id == old) {
+            let mut marks = self.composer.marks().to_vec();
+            for mark in &mut marks {
+                if let rune::Mark::Pill(id) = &mut mark.mark && *id == old {
+                    *id = format!("attachment:{}", opencode_kit::prompt::path_attachment_key(path));
+                }
+            }
+            self.composer.set_marks(marks);
+        }
+        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
+        self.suggest_edited();
+    }
+
     fn on_uploads_shown(&mut self) {
         crate::status_toast::uploads_shown(self);
     }
 
-    fn land_upload(&mut self, draft: Option<&str>, attachment: PathAttachment) {
-        App::land_upload(self, draft, attachment);
+    fn on_upload_auth_failed(&mut self, server: &opencode_kit::servers::ServerKey, status: u16, redirected: bool) {
+        crate::reconnect::upload_auth_failed(self, server, status, redirected);
+    }
+
+    fn land_upload(&mut self, server: &opencode_kit::servers::ServerKey, draft: Option<&str>, attachment: PathAttachment) {
+        App::land_upload(self, server, draft, attachment);
     }
 
     fn auto_focus_composer(&self, tx: &Tx) -> bool {
@@ -71,7 +98,9 @@ impl AttachmentsHost for App {
     }
 
     fn focus_composer(&mut self) {
-        self.composer.focused = true;
+        if self.has_composer() {
+            self.composer.focused = true;
+        }
     }
 }
 
@@ -97,6 +126,7 @@ pub(crate) fn remove_button(p: &Pal, name: &str, w: f32, on: impl Fn(&mut App) +
     session_view::composer::attachments::remove_button(p, name, w, on)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("reply-image", |s| {
         crate::open_scene(s);
@@ -360,7 +390,11 @@ impl Feature<App> for ComposerInputFeature {
             .schedule(
                 crate::tick::stage::DERIVE_COMPOSER,
                 "composer_input.commands",
-                |s, _, tx| s.poll_commands(tx),
+                |s, _, tx| {
+                    let changed = s.poll_commands(tx);
+                    crate::tick::record_slash_poll_stamp(s);
+                    changed
+                },
             )
             .after("mentions.poll");
         // Known: shares `suggestions::SUGGEST` with `composer_input.commands` (and reads

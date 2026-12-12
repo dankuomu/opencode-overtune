@@ -134,7 +134,8 @@ pub fn format_clock(at_ms: i64, now_ms: i64) -> String {
     opencode_i18n::date::format(style, moment(LocalTime::at(at_ms)))
 }
 
-fn window_label(kind: GoWindowKind) -> &'static str {
+/// Localized label for a Go allowance window (`5-hour`, `Weekly`, `Monthly`).
+pub fn window_label(kind: GoWindowKind) -> &'static str {
     match kind {
         GoWindowKind::Rolling => opencode_i18n::t!("usage.go.window.rolling"),
         GoWindowKind::Weekly => opencode_i18n::t!("usage.go.window.weekly"),
@@ -143,6 +144,7 @@ fn window_label(kind: GoWindowKind) -> &'static str {
 }
 
 /// The 26x8 Go meter trigger button (`GoMeter`, `go-meter.tsx:25-50`).
+#[inline]
 pub fn trigger<S: 'static>(
     p: &Pal,
     key: &'static str,
@@ -151,6 +153,10 @@ pub fn trigger<S: 'static>(
     open: bool,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    trigger_shell(p, key, go, now_ms, open).on_press(on_press)
+}
+
+fn trigger_shell(p: &Pal, key: &'static str, go: &GoUsage, now_ms: i64, open: bool) -> El {
     let rows = go_rows(go);
     let status = go_meter(go);
     let (limited, status_text) = match status {
@@ -180,7 +186,6 @@ pub fn trigger<S: 'static>(
         .hover(p.hover)
         .press(p.pressed)
         .transition(Transition::none())
-        .on_press(on_press)
         .child(bars(p, rows[0].meter, rows[1].meter))
         .child(text(status_text).font(TRIGGER_TEXT).color(ink).shrink().truncate())
 }
@@ -205,6 +210,21 @@ fn bars(p: &Pal, rolling: GoWindow, weekly: GoWindow) -> El {
     col().key("go-meter-bars").size(BAR_W, BAR_H).gap(2.0).child(dashes).child(week)
 }
 
+/// Responsive 8 pt progress track shared with the Go onboarding dialog (`Track`, `usage/dialog.tsx:545-555`).
+pub fn progress_track(p: &Pal, percent: f64, limited: bool) -> El {
+    let frac = (percent / 100.0).clamp(0.0, 1.0) as f32;
+    let fill = if limited { p.v2.danger.fg } else { p.v2.bg_inverse };
+    row()
+        .key("track")
+        .w_full()
+        .h(8.0)
+        .radius(2.0)
+        .fill(p.layer3)
+        .clip_soft(0.0)
+        .child(el().key("fill").h(8.0).grow(frac).fill(fill))
+        .child(el().key("rest").h(8.0).grow((1.0 - frac).max(0.0)))
+}
+
 /// Progress track shared with Usage dialog (`Track`, `usage/dialog.tsx:545-555`, `go-meter.tsx:70`).
 fn track(p: &Pal, percent: f64, limited: bool) -> El {
     let frac = (percent / 100.0).clamp(0.0, 1.0) as f32;
@@ -216,6 +236,7 @@ fn track(p: &Pal, percent: f64, limited: bool) -> El {
 }
 
 /// The Go usage popover menu (`go-meter.tsx:54-81`, `go-meter.css:51-60`).
+#[inline]
 pub fn popover<S: 'static>(
     p: &Pal,
     key: &'static str,
@@ -225,6 +246,20 @@ pub fn popover<S: 'static>(
     on_hover_view_all: impl Fn(&mut S) + 'static,
     on_view_all: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    let body = popover_rows_body(p, go, now_ms).child(pop::option::<S>(
+        p,
+        MENU,
+        pop::Opt::new("go-view-all", opencode_i18n::t!("usage.go.viewAll")).active(view_all_active),
+        on_hover_view_all,
+        on_view_all,
+    ));
+    pop::surface::<S>(p, MENU, key, opencode_i18n::t!("usage.section.go"))
+        .min_w(POPOVER_MIN_W)
+        .px(MENU.inset)
+        .child(body)
+}
+
+fn popover_rows_body(p: &Pal, go: &GoUsage, now_ms: i64) -> El {
     let rows = go_rows(go);
     let mut body = col().key("go-meter-body").w_full().py(MENU.inset);
     body = body.child(
@@ -254,17 +289,5 @@ pub fn popover<S: 'static>(
                 ),
         );
     }
-    body = body
-        .child(el().key("go-sep").w_full().py(4.0).px(4.0).child(pop::divider(p, "rule")))
-        .child(pop::option::<S>(
-            p,
-            MENU,
-            pop::Opt::new("go-view-all", opencode_i18n::t!("usage.go.viewAll")).active(view_all_active),
-            on_hover_view_all,
-            on_view_all,
-        ));
-    pop::surface::<S>(p, MENU, key, opencode_i18n::t!("usage.section.go"))
-        .min_w(POPOVER_MIN_W)
-        .px(MENU.inset)
-        .child(body)
+    body.child(el().key("go-sep").w_full().py(4.0).px(4.0).child(pop::divider(p, "rule")))
 }

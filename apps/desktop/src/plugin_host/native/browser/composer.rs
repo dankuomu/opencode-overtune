@@ -49,7 +49,7 @@ fn edit_composer_later(what: &str, focus: bool, f: impl FnOnce(&mut App) + Send 
         if focus {
             focus_composer(s, tx);
         } else {
-            crate::plugin_host::bump();
+            crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Composer);
         }
     })
 }
@@ -59,7 +59,7 @@ fn commit_picker(s: &mut App, scope: String, sel: crate::pickers::Selection) {
     let draft = s.picker_draft();
     s.composer_ext.pickers.pick(scope.clone(), sel, draft);
     crate::pickers::saved::save(s, &scope);
-    crate::plugin_host::bump();
+    crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Composer);
 }
 
 struct ComposerServiceHost {
@@ -139,14 +139,14 @@ impl binding::Service for ComposerServiceHost {
                 .catalog
                 .models
                 .iter()
-                .find(|m| m.provider == sel.model.provider && m.id == sel.model.id);
+                .find(|m| m.provider() == sel.model.provider && m.id() == sel.model.id);
             let out = found.map(|m| {
                 let variant = (!sel.model.variant.is_empty() && sel.model.variant != "default")
                     .then(|| sel.model.variant.clone());
                 spec::ComposerModel {
-                    provider_id: m.provider.clone(),
-                    model_id: m.id.clone(),
-                    name: m.name.clone(),
+                    provider_id: m.provider().to_owned(),
+                    model_id: m.id().to_owned(),
+                    name: m.name.to_string(),
                     variant,
                 }
             });
@@ -198,7 +198,7 @@ impl binding::Service for ComposerServiceHost {
     ) -> JsResult<()> {
         composer_later("Composer.SetModel", move |s, tx| {
             use crate::pickers::{Effort, PickerHost as _};
-            if !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider == provider_id && m.id == model_id) {
+            if !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider() == provider_id && m.id() == model_id) {
                 return;
             }
             tx.instant();
@@ -257,7 +257,7 @@ impl binding::Service for ComposerServiceHost {
             if q.focus.unwrap_or(true) {
                 focus_composer(s, tx);
             }
-            crate::plugin_host::bump();
+            crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Composer);
         })
     }
 
@@ -304,7 +304,7 @@ impl binding::Service for ComposerServiceHost {
                 .catalog
                 .models
                 .iter()
-                .find(|m| m.provider == selection.model.provider && m.id == selection.model.id)
+                .find(|m| m.provider() == selection.model.provider && m.id() == selection.model.id)
             else {
                 return Ok(false);
             };
@@ -325,9 +325,9 @@ impl binding::Service for ComposerServiceHost {
                 }
                 tx.instant();
                 let key = sel.model.key();
-                sel.model.variant = normalized.clone();
-                sel.effort = Effort::Chosen;
                 s.composer_ext.pickers.prefs.set_variant(&key, &normalized);
+                sel.model.variant = normalized;
+                sel.effort = Effort::Chosen;
                 commit_picker(s, scope, sel);
             }));
             Ok(true)

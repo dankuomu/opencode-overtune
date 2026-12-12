@@ -232,10 +232,13 @@ pub fn restore(s: &mut App) {
 /// A press on a group's header: it collapses, or opens again.
 pub fn toggle(s: &mut App, key: &str) {
     let collapsed = &mut s.kernel.slots.get_mut(&AUTO_GROUPS).collapsed;
-    let next = !collapsed.get(key).copied().unwrap_or(false);
-    collapsed.insert(key.to_owned(), next);
+    if let Some(v) = collapsed.get_mut(key) {
+        *v = !*v;
+    } else {
+        collapsed.insert(key.to_owned(), true);
+    }
     if s.persists() {
-        crate::windows::store::save(&s.window, ROW, &json!({ "collapsed": s.kernel.slots.get(&AUTO_GROUPS).collapsed }));
+        crate::windows::store::save_owned(&s.window, ROW, json!({ "collapsed": s.kernel.slots.get(&AUTO_GROUPS).collapsed }));
     }
 }
 
@@ -244,7 +247,7 @@ fn inputs(s: &App) -> u64 {
     let mut h = DefaultHasher::new();
     (
         Tracked::version(&s.tabs),
-        Tracked::version(&s.sessions),
+        crate::session_cost::sessions_structural_version(s),
         Tracked::version(&s.projects),
         Tracked::version(&s.settings),
         s.checkout.version(),
@@ -261,7 +264,7 @@ fn inputs(s: &App) -> u64 {
 /// (`auto-tab-sections.tsx:70-79`). Nothing to do while tabs are not grouped, or while nothing
 /// the order is read from changed.
 pub fn poll(s: &mut App) -> bool {
-    if s.settings.tab_grouping() == TabGrouping::None {
+    if Tracked::untracked(&s.settings).tab_grouping() == TabGrouping::None {
         return false;
     }
     let seen = inputs(s);

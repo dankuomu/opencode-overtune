@@ -22,7 +22,7 @@ use crate::App;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::files::FilesHost;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::surfaces::browser::links::LinkSource;
+use crate::surfaces::browser::links::{LinkOpen, LinkSource};
 #[cfg(not(target_arch = "wasm32"))]
 use server::PdfHttpServer;
 
@@ -119,6 +119,55 @@ pub struct PdfPreviews {
 #[derive(Default)]
 pub struct PdfPreviews;
 
+impl PdfPreviews {
+    /// Approximate heap bytes retained by active PDF preview registrations and the loopback PDF
+    /// server (excluding PDF payloads already accounted under `app.files.docs`).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::mem::size_of;
+            let mut total = self
+                .entries
+                .capacity()
+                .saturating_mul(size_of::<((String, String), PdfPreviewEntry)>() + 1)
+                .saturating_add(
+                    self.tab_to_file
+                        .capacity()
+                        .saturating_mul(size_of::<(u64, (String, String))>() + 1),
+                )
+                .saturating_add(PdfHttpServer::estimated_bytes_if_started());
+            for ((sid, path), entry) in &self.entries {
+                total = total
+                    .saturating_add(sid.capacity())
+                    .saturating_add(path.capacity())
+                    .saturating_add(entry.token.capacity())
+                    .saturating_add(entry.url.capacity());
+                match &entry.phase {
+                    PdfPreviewPhase::Spawning => {}
+                    PdfPreviewPhase::Attached { last_load_error, .. } => {
+                        total = total.saturating_add(
+                            last_load_error.as_ref().map_or(0, String::capacity),
+                        );
+                    }
+                    PdfPreviewPhase::Failed(err) => {
+                        total = total.saturating_add(err.capacity());
+                    }
+                }
+            }
+            for (sid, path) in self.tab_to_file.values() {
+                total = total
+                    .saturating_add(sid.capacity())
+                    .saturating_add(path.capacity());
+            }
+            total
+        }
+    }
+}
+
 /// Returns `true` when no inline PDF preview entries are active (fast-path guard).
 pub fn is_empty(app: &App) -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -132,6 +181,49 @@ pub fn is_empty(app: &App) -> bool {
             .slots
             .try_untracked(&PDF_PREVIEWS)
             .is_none_or(|p| p.entries.is_empty())
+    }
+}
+
+/// Returns `true` when `poll` has pending work (engine status transition, spawning/reopening a
+/// tab, active load/error transition, or a drifted URL), and `false` once attached PDF tabs are
+/// idle so `PollMode::Quiet` ticks can defer `files.poll`.
+pub(crate) fn has_pending_work(app: &App) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(pdfs) = app.kernel.slots.try_untracked(&PDF_PREVIEWS) else {
+            return false;
+        };
+        if pdfs.entries.is_empty() {
+            return false;
+        }
+        let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
+        if pdfs.last_status_seq != host.status_seq() {
+            return true;
+        }
+        let can_open = can_open_pdf_tab(app);
+        pdfs.entries.values().any(|entry| {
+            if entry.url.is_empty() {
+                return false;
+            }
+            match &entry.phase {
+                PdfPreviewPhase::Failed(_) => false,
+                PdfPreviewPhase::Spawning => can_open,
+                PdfPreviewPhase::Attached { tab_id, last_loading, last_load_error } => match host.tab(*tab_id) {
+                    Some(tab) => {
+                        tab.loading
+                            || *last_loading
+                            || tab.load_error != *last_load_error
+                            || is_drifted_url(&tab.url, &entry.url)
+                    }
+                    None => can_open,
+                },
+            }
+        })
     }
 }
 
@@ -208,7 +300,7 @@ pub fn on_engine_tab_closed(app: &mut App, tab_id: u64) -> bool {
             entry.step(PdfPhaseEvent::TabDetached(tab_id));
         }
         pdfs.rev = pdfs.rev.wrapping_add(1);
-        crate::plugin_host::bump();
+        crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
         true
     }
 }
@@ -296,7 +388,7 @@ pub fn sync_preview(app: &mut App, sid: &str, path: &str, bytes: Arc<[u8]>) {
                     if let Some(entry) = pdfs.entries.get_mut(&key) {
                         srv.revoke(&entry.token);
                         entry.token = token;
-                        entry.url = url.clone();
+                        entry.url.clone_from(&url);
                         entry.bytes_rev = entry.bytes_rev.wrapping_add(1);
                         entry.step(PdfPhaseEvent::BytesRefreshed);
                         entry.tab_id()
@@ -327,7 +419,7 @@ pub fn sync_preview(app: &mut App, sid: &str, path: &str, bytes: Arc<[u8]>) {
                 pdfs.last_status_seq = status_seq;
                 pdfs.rev = pdfs.rev.wrapping_add(1);
                 app.sync_visible_browser_tabs();
-                crate::plugin_host::bump();
+                crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
             }
             Err(err) => {
                 let old = app.kernel.slots.get_mut(&PDF_PREVIEWS).entries.remove(&key);
@@ -340,7 +432,7 @@ pub fn sync_preview(app: &mut App, sid: &str, path: &str, bytes: Arc<[u8]>) {
                     PdfPreviewEntry { token: String::new(), url: String::new(), bytes_rev: 0, phase: PdfPreviewPhase::Failed(err) },
                 );
                 pdfs.rev = pdfs.rev.wrapping_add(1);
-                crate::plugin_host::bump();
+                crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
             }
         }
     }
@@ -365,7 +457,7 @@ pub fn close_preview(app: &mut App, sid: &str, path: &str) {
         let pdfs = app.kernel.slots.get_mut(&PDF_PREVIEWS);
         pdfs.rev = pdfs.rev.wrapping_add(1);
         app.sync_visible_browser_tabs();
-        crate::plugin_host::bump();
+        crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
     }
 }
 
@@ -406,7 +498,7 @@ pub fn forget_session(app: &mut App, sid: &str) {
             cleanup_removed_entry(app, entry);
         }
         app.sync_visible_browser_tabs();
-        crate::plugin_host::bump();
+        crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
     }
 }
 
@@ -477,7 +569,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         for (sid, tid, own_url, clicked_url) in drifted {
             navigate_pdf_tab(app, tid, &own_url, "");
             if app.external_url_allowed_for_session(Some(&sid), &clicked_url) {
-                app.route_web_or_app_link(Some(&sid), &clicked_url, LinkSource::FileViewer, None, tx);
+                app.route_web_or_app_link(Some(&sid), &clicked_url, LinkSource::FileViewer, LinkOpen::Click, tx);
             }
         }
         let snaps: Vec<((String, String), bool, Option<String>)> = {
@@ -502,7 +594,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             pdfs.rev = pdfs.rev.wrapping_add(1);
         }
         app.sync_visible_browser_tabs();
-        crate::plugin_host::bump();
+        crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
         tx.instant();
         true
     }

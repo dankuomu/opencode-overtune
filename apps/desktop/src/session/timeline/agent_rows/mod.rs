@@ -37,6 +37,14 @@ impl AgentRowsHost for App {
     fn session_view_visible(&self) -> bool {
         !self.settings_open()
     }
+
+    fn poll_stamp(&self) -> Option<[(u64, u64); 3]> {
+        Some([
+            (rune::Tracked::id(&self.running), rune::Tracked::version(&self.running)),
+            (rune::Tracked::id(&self.route), rune::Tracked::version(&self.route)),
+            crate::session_cost::sessions_structural_version(self),
+        ])
+    }
 }
 
 impl App {
@@ -65,5 +73,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     opencode_feature_timeline_extras::agent_rows::poll(s, tx)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod steered_stories;
+#[cfg(not(target_arch = "wasm32"))]
 mod event_marks_stories;

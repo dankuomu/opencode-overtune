@@ -112,9 +112,31 @@ pub fn grouped_view<S: TimelineHost>(
         return col();
     }
     let animate = s.smooth_timeline() && !s.reduced_motion();
+    let (trigger, items, label) = build_grouped_words(p, session, key, events, &buckets, failed, animate);
+    let trigger = if items.is_empty() {
+        trigger.role("group").label(label)
+    } else {
+        let a = el().key("arrow").w(16.0).h(24.0).ml(2.0).center().transition(Transition::none()).child(arrow(p, open));
+        hoverable(p, trigger).role("button").label(label).expanded(open).on_press(press)
+            .child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) })
+    };
+    // The trigger is the row's own `trigger`, which a fold holds in place (`disclosure::toggle_group`).
+    let c = col().w_full().min_w(0.0).child(row().w_full().min_w(0.0).child(trigger));
+    append_event_items(s, p, key, open, c, items, collapse, |k, e| item(p, k, e))
+}
+
+fn build_grouped_words<'a>(
+    p: &Pal,
+    session: &str,
+    key: &str,
+    events: &'a [Event],
+    buckets: &[events::Bucket],
+    failed: usize,
+    animate: bool,
+) -> (El, Vec<&'a Event>, String) {
     let id_key = key.strip_prefix("c-").unwrap_or(key);
     let items: Vec<&Event> = events.iter().filter(|e| e.title.is_some()).collect();
-    let (phrases, fail, label) = bucket_phrases(&buckets, failed, events.len());
+    let (phrases, fail, label) = bucket_phrases(buckets, failed, events.len());
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).transition(Transition::none());
     for (k, (b, (verb, detail))) in buckets.iter().zip(phrases).enumerate() {
         // A bucket whose every shell failed takes the cross, so "Ran 2 shells" never ticks.
@@ -148,19 +170,12 @@ pub fn grouped_view<S: TimelineHost>(
     // mount suppression down the trigger subtree without replay on mount or virtual recycling.
     let mut trigger = row().key("trigger").h(28.0).gap(4.0).center_y().shrink().min_w(0.0).transition(Transition::none()).child(words);
     if animate { trigger = trigger.animate_layout().animated_changes().motion(SLIDE); }
-    trigger = if items.is_empty() {
-        trigger.role("group").label(label)
-    } else {
-        let a = el().key("arrow").w(16.0).h(24.0).ml(2.0).center().transition(Transition::none()).child(arrow(p, open));
-        hoverable(p, trigger).role("button").label(label).expanded(open).on_press(press)
-            .child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) })
-    };
-    // The trigger is the row's own `trigger`, which a fold holds in place (`disclosure::toggle_group`).
-    let c = col().w_full().min_w(0.0).child(row().w_full().min_w(0.0).child(trigger));
-    append_event_items(s, p, key, open, c, items, collapse, |k, e| item(p, k, e))
+    (trigger, items, label)
 }
 
-fn bucket_phrases(buckets: &[events::Bucket], failed: usize, total: usize) -> (Vec<(&'static str, String)>, Option<(String, bool)>, String) {
+type BucketPhrases = (Vec<(&'static str, String)>, Option<(String, bool)>, String);
+
+fn bucket_phrases(buckets: &[events::Bucket], failed: usize, total: usize) -> BucketPhrases {
     let mut parts = Vec::with_capacity(buckets.len());
     let mut label = Vec::with_capacity(buckets.len() + usize::from(failed > 0));
     for b in buckets {
@@ -221,8 +236,6 @@ pub enum Mark {
     Completed,
     Failed,
     Stopped,
-    /// A session notice that only tells: a server restart, a job's report.
-    Info,
 }
 
 impl Mark {
@@ -246,14 +259,13 @@ impl Mark {
             Mark::Completed => "word-completed",
             Mark::Failed => "word-failed",
             Mark::Stopped => "word-stopped",
-            Mark::Info => "word-info",
         }
     }
 }
 
 /// A bare status mark: a 14 pt glyph with no box, its `word` the tooltip and the name a screen
 /// reader hears. Started a faint ring, Updated a quiet blue ↻, Completed a green ✓, Failed a red
-/// ✕, Stopped a muted ■, Info a faint ⓘ.
+/// ✕, Stopped a muted ■.
 pub fn mark(p: &Pal, m: Mark, word: &str) -> El {
     mark_with(p, m, word, false)
 }
@@ -265,7 +277,6 @@ fn mark_with(p: &Pal, m: Mark, word: &str, animate: bool) -> El {
         Mark::Completed => &CHECK,
         Mark::Failed => &CROSS,
         Mark::Stopped => &SQUARE,
-        Mark::Info => &INFO,
     };
     let ink = state_ink(p, m);
     let glyph_el = icon(glyph, GLYPH).key(glyph.name).absolute(0.0, 0.0).color(ink);
@@ -274,6 +285,18 @@ fn mark_with(p: &Pal, m: Mark, word: &str, animate: bool) -> El {
     } else {
         glyph_el.transition(Transition::none())
     };
+    mark_frame(word).child(glyph_el)
+}
+
+/// A notice's bare mark: the very glyph its `22 pt` tile leads with, in `p.danger` when it failed
+/// and `p.faint` otherwise, so a notice never changes icon or loses its failure state in a group.
+pub fn notice_mark(p: &Pal, glyph: &'static Icon, failed: bool, word: &str) -> El {
+    let ink = if failed { p.danger } else { p.faint };
+    mark_frame(word).child(icon(glyph, GLYPH).key(glyph.name).absolute(0.0, 0.0).color(ink).transition(Transition::none()))
+}
+
+/// A bare mark's `14 pt` slot: no box, its `word` the tooltip and the name a screen reader hears.
+fn mark_frame(word: &str) -> El {
     el()
         .key("mark")
         .size(GLYPH, GLYPH)
@@ -281,7 +304,6 @@ fn mark_with(p: &Pal, m: Mark, word: &str, animate: bool) -> El {
         .role("img")
         .label(word.to_owned())
         .help(word.to_owned())
-        .child(glyph_el)
 }
 
 /// An interactive event row's hover: a quiet fill that comes and goes at once, 6 past its words
@@ -326,11 +348,6 @@ static SQUARE: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="4.75" y="4.75" width="6.5" height="6.5" rx="1.2" fill="currentColor"/>"#,
 };
-static INFO: Icon = Icon {
-    name: "event-info",
-    view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.4v3.4M8 5.3v.1" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
-};
 
 /// State colour for a subagent status pill or mark (`timeline-next.css:309-328`).
 fn state_ink(p: &Pal, m: Mark) -> Color {
@@ -340,7 +357,6 @@ fn state_ink(p: &Pal, m: Mark) -> Color {
         Mark::Completed => p.success,
         Mark::Failed => p.danger,
         Mark::Stopped => p.muted,
-        Mark::Info => p.faint,
     }
 }
 
@@ -379,7 +395,7 @@ fn view_tiles<S: TimelineHost>(
         return col();
     }
     let _ = session;
-    let opts = TileOpts::from_knobs(s.knobs(), 0, s.reduced_motion());
+    let opts = TileOpts::from_knobs(s.knobs(), 0, s.reduced_motion() || s.software_decorative_reduced());
     if let [e] = events && e.kind == events::Kind::Shell && let Some(command) = &e.title {
         let (st, word) = shell_tile_state(s, p, e);
         let (shell, verb) = (opencode_i18n::t!("ui.tool.shell"), events::verb_word(e.verb));
@@ -466,7 +482,7 @@ pub fn subagent_with<S: TimelineHost>(
     if s.timeline_tiles() {
         return subagent_tile(s, p, session, e, call, stagger);
     }
-    subagent_classic(s, p, session, e)
+    subagent_classic(s, p, session, e, call)
 }
 
 fn subagent_call_flags(
@@ -504,8 +520,8 @@ fn subagent_tile<S: TimelineHost>(
 ) -> El {
     let name = events::agent_name(e.agent.as_deref()).unwrap_or_default();
     let title = e.title.clone().unwrap_or_default();
-    let resolved = s.resolve_subagent(session, e.session.as_deref(), &title).map(str::to_owned);
-    let (stage, raw_time) = if let Some((call_id, tool_status)) = call {
+    let resolved = s.resolve_subagent(session, e.subagent_target()).map(str::to_owned);
+    let (stage, raw_time, run_err) = if let Some((call_id, tool_status)) = call {
         let run = s.subagent_run(session, call_id, resolved.as_deref(), tool_status);
         let child_waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));
         let (waiting, failed, running) = subagent_call_flags(e, run.state, child_waiting);
@@ -524,7 +540,8 @@ fn subagent_tile<S: TimelineHost>(
             (_, _, _, _, true) => SubagentStage::Done,
             _ => SubagentStage::Started,
         };
-        (stage, run.ms.filter(|&ms| ms >= 0).map(|ms| (ms, running || waiting)))
+        let err = run.error.filter(|_| failed).and_then(|err| events::clean_error(Some(&err)));
+        (stage, run.ms.filter(|&ms| ms >= 0).map(|ms| (ms, running || waiting)), err)
     } else {
         let stage = if e.failed { SubagentStage::Failed }
             else if e.verb == Verb::Stopped { SubagentStage::Stopped }
@@ -536,9 +553,9 @@ fn subagent_tile<S: TimelineHost>(
             .and_then(|run| run.ms)
             .filter(|&ms| ms > 0)
             .map(|ms| (ms, false));
-        (stage, time)
+        (stage, time, None)
     };
-    let opts = TileOpts::from_knobs(s.knobs(), stagger, s.reduced_motion());
+    let opts = TileOpts::from_knobs(s.knobs(), stagger, s.reduced_motion() || s.software_decorative_reduced());
     let pres = tiles::present_subagent(p, stage, opts.status, events::subagent_status(e));
     let shown_title = crate::tools::plain::one_line(&title);
     let (title_el, rhs_agent) = if !shown_title.is_empty() {
@@ -560,18 +577,27 @@ fn subagent_tile<S: TimelineHost>(
     let time = raw_time.map(|(ms, running)| TimeSpec { key: odo_key.as_deref(), ms, running, mode: opts.timer, reduced_motion: opts.reduced_motion });
     let right = tiles::right_meta(p, pres.right_word, rhs_agent, time);
     let slot_el = tiles::slot(p, opts, TileKind::Subagent, pres.tile_state);
-    let said = subagent_said(pres.a11y_word, &name, &title);
-    let line = match resolved.filter(|_| s.can_open_subagent()) {
+    let err = e.error.clone().or(run_err);
+    let said = subagent_said(pres.a11y_word, &name, &title, err.as_deref());
+    let mut line = match resolved.filter(|_| s.can_open_subagent()) {
         Some(child) => tiles::hoverable_row_line(p, "subagent-tile", slot_el, left, right)
             .label(said).role("link").on_press(open_subagent_press::<S>(session, child, title, e.agent.as_deref())),
         None => tiles::row_line("subagent-tile", slot_el, left, right)
             .label(said).role("group").hover_group().hover_motion(INSTANT, INSTANT),
     };
+    if let Some(err) = err {
+        line = line.help(err);
+    }
     col().w_full().child(line)
 }
 
-fn subagent_said(status: &str, name: &str, title: &str) -> String {
-    [status, name, title].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+fn subagent_said(status: &str, name: &str, title: &str, error: Option<&str>) -> String {
+    let base = [status, name, title].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    match error.filter(|e| !e.is_empty()) {
+        Some(err) if base.is_empty() => err.to_owned(),
+        Some(err) => format!("{base}, {err}"),
+        None => base,
+    }
 }
 
 fn subagent_title_el(shown: String, color: Color) -> El {
@@ -589,21 +615,42 @@ fn open_subagent_press<S: TimelineHost>(parent: &str, child: String, title: Stri
     }
 }
 
-fn subagent_classic<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event) -> El {
+fn subagent_classic<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    session: &str,
+    e: &Event,
+    call: Option<(&str, &opencode_kit::model::ToolStatus)>,
+) -> El {
     let animate = s.smooth_timeline() && !s.reduced_motion();
     let m = Mark::of(e);
     let name = events::agent_name(e.agent.as_deref()).unwrap_or_default();
     let status = events::subagent_status(e);
     let ink = state_ink(p, m);
     let title = e.title.clone().unwrap_or_default();
-    let child = s.resolve_subagent(session, e.session.as_deref(), &title).map(str::to_owned).filter(|_| s.can_open_subagent());
-    let said = subagent_said(status, &name, &title);
+    let resolved = s.resolve_subagent(session, e.subagent_target()).map(str::to_owned);
+    let err = e.error.clone().or_else(|| {
+        let (call_id, tool_status) = call?;
+        if e.verb == Verb::Stopped {
+            return None;
+        }
+        let run = s.subagent_run(session, call_id, resolved.as_deref(), tool_status);
+        (e.failed || run.state == crate::subagent_card::State::Failed)
+            .then_some(run.error)
+            .flatten()
+            .and_then(|err| events::clean_error(Some(&err)))
+    });
+    let child = resolved.filter(|_| s.can_open_subagent());
+    let said = subagent_said(status, &name, &title, err.as_deref());
     let word = text(status).key(m.word_key()).font(UI_MED).color(ink);
     let word = if animate { word.transition_motion(Spring::new(WORD_IN, 0.0), Spring::new(GLYPH_OUT, 0.0)) } else { word.transition(Transition::none()) };
     let badge = row().key("status").gap(6.0).center_y().child(el().key("bar").size(3.0, 10.0).radius(1.5).fill(ink)).child(word);
     let shown_title = crate::tools::plain::one_line(&title);
     let mut line = row().key("subagent").h(28.0).gap(8.0).center_y().shrink().min_w(0.0).transition(Transition::none()).label(said);
     if animate { line = line.animate_layout().animated_changes().motion(SLIDE); }
+    if let Some(err) = err {
+        line = line.help(err);
+    }
     let line = line
         .child(badge)
         .children((!name.is_empty()).then(|| text(name.clone()).key("subagent-agent").font(UI).color(p.muted)))

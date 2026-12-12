@@ -7,8 +7,8 @@ use session_view::palette::Elevate as _;
 use super::surfaces::render;
 use crate::App;
 use crate::palette::Pal;
-use crate::plugin_host::services::{self, map};
-use crate::plugin_host::{Flyout, FlyoutEvent, OpenDialog, Overlay, requests};
+use crate::plugin_host::services::map;
+use crate::plugin_host::{Flyout, FlyoutEvent, Overlay, requests};
 
 /// The open plugin popover and the scrim under it that closes it.
 pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
@@ -44,12 +44,12 @@ pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
         let dir = app.session(sid).map_or(fallback_dir, |s| s.directory.as_str());
         let view = pl.adopted_script().and_then(|s| super::slots::cached_composer_pill(app, pl, s, key, sid, dir, || show)).map(|(_, v)| v);
         let Some(view) = view else { return Vec::new() };
-        let content = render(app, p, i, &format!("pill:{id}"), &menu, data.clone());
+        let content = render(app, p, i, &["pill:", id.as_str()].concat(), &menu, data.clone());
         // The host keeps only the frame: everything inside, any heading included, is the
         // plugin's, and the view's title (else its label) names it (`plugin-pills.tsx`).
         let name = view.title.unwrap_or(view.label);
         let card = col()
-            .key(if sid.is_empty() { format!("plugin-pill-popover-{key}") } else { format!("plugin-pill-popover-{sid}-{key}") })
+            .key(if sid.is_empty() { ["plugin-pill-popover-", key].concat() } else { ["plugin-pill-popover-", sid, "-", key].concat() })
             .role("dialog")
             .label(name)
             .w(320.0)
@@ -65,8 +65,8 @@ pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
     let Overlay::Popover { anchor, side, align, gap, flyout, .. } = &app.plugins.overlay else { return Vec::new() };
     let found = half.contribs.borrow().popovers.iter().find(|c| c.spec.id == *id).map(|c| (c.key, c.f("render").cloned()));
     let Some((key, Some(f))) = found else { return Vec::new() };
-    let content = render(app, p, i, &format!("popover:{id}"), &f, map([("data", data.clone())]));
-    let mut content = col().key(format!("plugin-popover-{key}")).on_press(|_: &mut App| {}).child(content);
+    let content = render(app, p, i, &["popover:", id.as_str()].concat(), &f, map([("data", data.clone())]));
+    let mut content = col().key(["plugin-popover-", key].concat()).on_press(|_: &mut App| {}).child(content);
     if key == "browser.site" {
         content = content.motion(rune::Spring::NONE).instant_changes();
     }
@@ -98,7 +98,7 @@ fn flyout_view(app: &App, p: &Pal, i: usize, flyout: &Flyout) -> Option<El> {
     let list = flyout.list()?;
     let half = &app.plugins.list[i].half;
     let (key, f) = half.contribs.borrow().popovers.iter().find(|c| c.spec.id == list.id).map(|c| (c.key, c.f("render").cloned()))?;
-    let content = render(app, p, i, &format!("flyout:{}", list.id), &f?, map([("data", list.data.clone())]));
+    let content = render(app, p, i, &["flyout:", &*list.id].concat(), &f?, map([("data", list.data.clone())]));
     // An anchored element keeps its anchor's top whatever its margin, so the list moves up inside it.
     let body = col()
         .mt(-2.0)
@@ -116,7 +116,7 @@ fn flyout_view(app: &App, p: &Pal, i: usize, flyout: &Flyout) -> Option<El> {
             requests::step_flyout(s, None, FlyoutEvent::Settled, tx);
         })
         .child(content);
-    Some(col().key(format!("plugin-flyout-{key}")).anchored(list.row.clone(), list.side, rune::Align::Start, 6.0).on_press(|_: &mut App| {}).child(body))
+    Some(col().key(["plugin-flyout-", key].concat()).anchored(list.row.clone(), list.side, rune::Align::Start, 6.0).on_press(|_: &mut App| {}).child(body))
 }
 
 /// The open plugin dialog's card sized for `win`, without its modal scrim or focus trap (for
@@ -148,7 +148,7 @@ fn dialog_card_at(app: &App, p: &Pal, win: [f32; 2]) -> Option<(&'static str, El
         DialogSize::Large | DialogSize::XLarge | DialogSize::Fullscreen => (Fit::Fixed, 12.0, p.bg_base),
     };
     let radius = spec.radius.map_or(default_radius, |r| r as f32);
-    let content = render(app, p, i, &format!("dialog:{}", open.id), &f, map([("data", open.data.clone())]));
+    let content = render(app, p, i, &["dialog:", open.id.as_str()].concat(), &f, map([("data", open.data.clone())]));
     // The clip goes on a child: on the card it would clip the card's own shadow too.
     // A normal one's content scrolls past its height, as `DialogBody`'s `overflow-y-auto` box does
     // in `runtime/plugin/ui.tsx`; a large one's fills it.
@@ -160,12 +160,12 @@ fn dialog_card_at(app: &App, p: &Pal, win: [f32; 2]) -> Option<(&'static str, El
         // list) gives way and scrolls by itself (`site-chooser.tsx:375-378`, `min-h-0`).
         inner.shrink().min_h(0.0).child(content)
     } else if spec.hide_scrollbar == Some(true) {
-        inner.shrink().min_h(0.0).child(session_view::scroller::scroller(format!("plugin-dialog-scroll-{key}")).hidden(col().w_full().shrink().min_h(0.0), content))
+        inner.shrink().min_h(0.0).child(session_view::scroller::scroller(["plugin-dialog-scroll-", key].concat()).hidden(col().w_full().shrink().min_h(0.0), content))
     } else {
-        inner.shrink().min_h(0.0).child(session_view::scroller::scroller(format!("plugin-dialog-scroll-{key}")).build::<App>(p, col().w_full().shrink().min_h(0.0), content))
+        inner.shrink().min_h(0.0).child(session_view::scroller::scroller(["plugin-dialog-scroll-", key].concat()).build::<App>(p, col().w_full().shrink().min_h(0.0), content))
     };
     let card = col()
-        .key(format!("plugin-dialog-{key}"))
+        .key(["plugin-dialog-", key].concat())
         .role("dialog")
         .label(spec.title.clone().unwrap_or_default())
         .radius(radius)
@@ -201,9 +201,9 @@ fn dialog_layer(app: &App) -> Option<opencode_plugin_spec::DialogLayer> {
 /// edge kept, a large or x-large one its size's height, each of those on bg-base with 12 pt corners.
 /// Esc or a press outside closes it and runs its `onDismiss`.
 fn dialog_view(app: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
-    let Some((key, card, top)) = dialog_card_at(app, p, crate::widgets::dialog_window(cx, *app.zoom)) else { return Vec::new() };
+    let Some((key, card, top)) = dialog_card_at(app, p, crate::widgets::dialog_window(cx, app.effective_zoom())) else { return Vec::new() };
     let card = card.modal_tx(true, requests::dismiss_dialog);
-    crate::widgets::modal(&format!("plugin-dialog-modal-{key}"), p, card, top)
+    crate::widgets::modal(&["plugin-dialog-modal-", key].concat(), p, card, top)
 }
 
 /// Renders the open plugin dialog only when its declared [`opencode_plugin_spec::DialogLayer`]
@@ -217,10 +217,11 @@ pub fn dialog_view_in(app: &App, p: &Pal, cx: &rune::Cx<App>, target: opencode_p
 
 // `--scene plugin-dialog`: the updater's beta notes dialog with 30 notes, as its `Dialog:Open`
 // leaves it; past the normal height its content scrolls.
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("plugin-dialog", |s| {
         let note = |i: usize| serde_json::json!({ "sha": format!("{i:07}"), "type": "feat", "summary": format!("Change number {i} to the app, described in a sentence long enough to wrap") });
         let notes = serde_json::json!({ "notes": { "added": (1..=20).map(note).collect::<Vec<_>>(), "fixed": (21..=30).map(note).collect::<Vec<_>>(), "total": 30, "more": false }, "previous": "1.0.0" });
-        s.plugins.dialog = Some(OpenDialog { plugin: "updater".into(), id: "beta".into(), data: services::json_to_data(&notes) });
+        s.plugins.dialog = Some(crate::plugin_host::OpenDialog { plugin: "updater".into(), id: "beta".into(), data: crate::plugin_host::services::json_to_data(&notes) });
     }),
 ]);

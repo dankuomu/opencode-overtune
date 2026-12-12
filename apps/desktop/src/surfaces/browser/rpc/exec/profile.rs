@@ -304,7 +304,10 @@ pub(super) fn try_start(
         "heap.compare" => Some(exec_heap_compare(att, app, cmd)),
         "lighthouse" => Some(StepOutcome::Done(Outcome::fail(
             failure_code::UNSUPPORTED,
-            "browser.lighthouse is unavailable in OpenCode (Rune): Node.js Lighthouse is not bundled in the native Rust desktop app. Use browser.trace.*, browser.cpu.*, browser.heap.*, and browser.snapshot instead.",
+            format!(
+                "browser.lighthouse is unavailable in {}: Node.js Lighthouse is not bundled in the native Rust desktop app. Use browser.trace.*, browser.cpu.*, browser.heap.*, and browser.snapshot instead.",
+                crate::launch::window_title(),
+            ),
         ))),
         _ => None,
     }
@@ -372,7 +375,7 @@ fn start_trace(
     now: Instant,
 ) -> Result<StepOutcome, Outcome> {
     let host_id = resolve_profile_tab(att, app, cmd, "trace.start", true)?;
-    if let Some(owner) = app.kernel.slots.get(&super::super::BROWSER_RPC).active_trace_host {
+    if let Some(owner) = app.kernel.slots.untracked(&super::super::BROWSER_RPC).active_trace_host {
         let msg = if owner == host_id {
             "A performance trace is already active in this tab. Use browser.trace.stop({tabID}) to finish it before starting another."
         } else {

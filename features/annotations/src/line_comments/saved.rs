@@ -16,7 +16,7 @@ pub const NAMESPACE: &str = "opencode.comments";
 pub const KEY_PREFIX: &str = "comments:";
 
 pub fn key(session: &str) -> String {
-    format!("{KEY_PREFIX}{session}")
+    [KEY_PREFIX, session].concat()
 }
 
 /// What's kept of the sessions' comments.
@@ -42,6 +42,28 @@ enum Phase {
 }
 
 impl Saved {
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let dirty_b = self
+            .dirty
+            .capacity()
+            .saturating_mul(std::mem::size_of::<String>() + 1)
+            .saturating_add(self.dirty.iter().fold(0usize, |a, s| a.saturating_add(s.capacity())));
+        let phase_b = match &self.phase {
+            Phase::Reading(slot) => slot.try_lock().ok().and_then(|g| {
+                g.as_ref().map(|rows| {
+                    rows.capacity()
+                        .saturating_mul(std::mem::size_of::<(String, Vec<LineComment>)>())
+                        .saturating_add(rows.iter().fold(0usize, |a, (sid, list)| {
+                            a.saturating_add(sid.capacity())
+                                .saturating_add(list.capacity().saturating_mul(std::mem::size_of::<LineComment>()))
+                        }))
+                })
+            }).unwrap_or(0),
+            Phase::Unread | Phase::Read => 0,
+        };
+        dirty_b.saturating_add(phase_b)
+    }
+
     /// Session `sid`'s list changed.
     pub fn touch(&mut self, sid: &str) {
         self.dirty.insert(sid.to_owned());
@@ -122,10 +144,13 @@ pub fn poll(host: &mut dyn LineCommentsHost) -> bool {
     }
     let action = match &host.line_comments().saved.phase {
         Phase::Unread if host.storage_ready() => Action::StartRead,
-        Phase::Reading(slot) => match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            Some(lists) => Action::Land(lists),
-            None => Action::None,
-        },
+        Phase::Reading(slot) => {
+            let landed = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match landed {
+                Some(lists) => Action::Land(lists),
+                None => Action::None,
+            }
+        }
         _ => Action::None,
     };
     match action {
@@ -152,8 +177,8 @@ pub fn poll(host: &mut dyn LineCommentsHost) -> bool {
             for (sid, list) in lists {
                 let session = lc.sessions.entry(sid).or_default();
                 // Comments written meanwhile keep their place after the stored ones.
-                let mine = std::mem::replace(&mut session.list, list);
-                let fresh: Vec<LineComment> = mine.into_iter().filter(|c| !session.list.iter().any(|x| x.id == c.id)).collect();
+                let mut fresh = std::mem::replace(&mut session.list, list);
+                fresh.retain(|c| !session.list.iter().any(|x| x.id == c.id));
                 session.list.extend(fresh);
             }
             lc.saved.phase = Phase::Read;

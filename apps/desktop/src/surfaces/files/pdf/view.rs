@@ -43,7 +43,7 @@ pub fn view(
     let inner = view_inner(app, p, sid, path, bytes, size);
     let sizer = app.files().stage_size.clone();
     col()
-        .key(format!("files-pdf-wrap-{sid}-{path}"))
+        .key(["files-pdf-wrap-", sid, "-", path].concat())
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
@@ -145,15 +145,16 @@ fn view_inner(
             {
                 let panel_sc = app.plugins.panel_scale.get();
                 let scale = if panel_sc > 1.001 { panel_sc } else { crate::windows::view_scale(app) };
+                let zoom = app.effective_zoom();
                 return app
                     .workspace_panes
                     .browser
                     .host
                     .surface_el(
-                        format!("files-pdf-{sid}-{path}"),
+                        ["files-pdf-", sid, "-", path].concat(),
                         tid,
-                        scale / *app.zoom,
-                        *app.zoom,
+                        scale / zoom,
+                        zoom,
                         |s: &mut App| &mut s.workspace_panes.browser.host,
                         focus_pdf_tab,
                     )

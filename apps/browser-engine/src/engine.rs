@@ -10,24 +10,23 @@ use serde_json::{Value, json};
 pub use crate::cef_runtime::CefRuntime;
 use crate::handlers::{CdpPending, FrameRing, PendingClear, ViewRectState};
 use crate::preview::{PreviewGrant, PreviewRegistry};
-#[cfg(target_os = "linux")]
-use crate::wire::PreviewSpec;
-use crate::wire::{EngineMsg, HostMsg, RemoteProxyConfig, TabSnapshot};
+use crate::wire::{EngineMsg, HostMsg, PreviewSpec, RemoteProxyConfig, TabSnapshot};
 
-/// Opaque page background (ARGB) for pages that specify none. macOS uses Rune's dark base.
-const BASE_COLOR: u32 = if cfg!(target_os = "macos") { 0xFF11_1318 } else { 0xFFFF_FFFF };
+/// Opaque page canvas background (ARGB) for pages that specify no CSS background color.
+/// Matches Chromium's standard opaque white canvas on all platforms so default dark page text
+/// remains readable when a page does not declare `background-color` or `color-scheme: dark`
+/// (before first paint, the Rune viewport paints `p.bg_base`).
+const BASE_COLOR: u32 = 0xFFFF_FFFF;
 
 pub(crate) struct ManagedTab {
     pub(crate) browser: Browser,
     pub(crate) host: BrowserHost,
     file_roots: Arc<Mutex<Vec<String>>>,
     allowed_ext_ids: Arc<Mutex<Vec<String>>>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     allow_extension_pages: bool,
     pub(crate) isolated: bool,
     pub(crate) is_popup: bool,
     pub(crate) preview: Option<Arc<PreviewGrant>>,
-    #[cfg(target_os = "linux")]
     preview_spec: Option<PreviewSpec>,
     pub(super) view_state: Arc<Mutex<ViewRectState>>,
     pub(crate) snap: Arc<Mutex<TabSnapshot>>,
@@ -51,22 +50,69 @@ pub(crate) struct ManagedTab {
     /// Last seen `loading`, so a finished load marks its side of the cookie mirror dirty.
     last_loading: bool,
     generation: u64,
+    context_ready: Arc<AtomicBool>,
     deferred_initial: Arc<AtomicBool>,
     _cdp_reg: Option<Registration>,
+    cdp_armed: bool,
     held_buttons: u32,
     pub(crate) render_mode: lifecycle::TabRenderMode,
     pub(crate) awake: Arc<AtomicBool>,
-    /// Linux: whether it's currently visible in a desktop pane, to reopen it so on transport reset.
-    #[cfg(target_os = "linux")]
+    /// Whether it's currently visible in a desktop pane, to preserve visibility on transport reset.
     shown: bool,
     frames: FrameRing,
+    pub(crate) cpu_shm: Arc<Mutex<crate::cpu_transport::TabCpuShm>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) accel_watchdog: crate::dmabuf_frames::AccelWatchdog,
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) accel_watchdog: software_mode::FirstFrameWatchdog,
     pub(crate) screen_info_sync: crate::frame_crop::ScreenInfoSync,
 }
 
 impl ManagedTab {
     pub(super) fn set_focus(&self, focused: bool) {
         self.clipboard_gate.set_focused(focused);
+        #[cfg(windows)]
+        if crate::modal_pump::is_active() {
+            let host = self.host.clone();
+            if crate::cef_runtime::post_ui_task(move || {
+                host.set_focus(i32::from(focused));
+            }) {
+                return;
+            }
+        }
         self.host.set_focus(i32::from(focused));
+    }
+
+    /// Detaches the tab's DevTools observer registration before closing the CEF browser.
+    /// On Windows outside final engine shutdown, defers observer removal and `close_browser(1)`
+    /// onto `ThreadId::UI` via `cef::post_task` so nested modal loops / callbacks never re-enter
+    /// Chromium's non-reentrant `base::ObserverList`.
+    pub(super) fn close_cef(&mut self, defer_on_windows: bool, events: &std::sync::mpsc::Sender<crate::Event>) {
+        let reg = self._cdp_reg.take();
+        let host = self.host.clone();
+        #[cfg(windows)]
+        if defer_on_windows {
+            let pending = Arc::new(Mutex::new(Some((reg, host))));
+            let task_pending = Arc::clone(&pending);
+            if crate::cef_runtime::post_ui_task(move || {
+                if let Some((reg, host)) = task_pending.lock().unwrap().take() {
+                    drop(reg);
+                    host.close_browser(1);
+                }
+            }) {
+                let _ = events.send(crate::Event::Pump(0));
+                return;
+            }
+            if let Some((reg, host)) = pending.lock().unwrap().take() {
+                drop(reg);
+                host.close_browser(1);
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = (defer_on_windows, events);
+        drop(reg);
+        host.close_browser(1);
     }
 }
 
@@ -123,17 +169,21 @@ pub struct EngineManager {
     /// failed frame (`crate::Event::FramesFailed`).
     #[cfg(target_os = "linux")]
     transport: crate::dmabuf_frames::Transport,
-    #[cfg(target_os = "linux")]
-    accel_watchdog: crate::dmabuf_frames::AccelWatchdog,
+    /// Cross-platform software OSR mode & bounded first-displayable-frame watchdog state.
+    software_mode: software_mode::SoftwareModeState,
+    /// True once the connected host negotiated `cpu_shm_version >= 1` in `Hello`.
+    cpu_shm_enabled: bool,
 }
 
 impl EngineManager {
     /// Windows: `gpu` is the D3D11 device frames are copied on (None renders on the CPU).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         out_tx: crate::output::Output,
         downloads: crate::downloads::DownloadRoots,
         events: std::sync::mpsc::Sender<crate::Event>,
         previews: Arc<PreviewRegistry>,
+        launch_mode: crate::startup::LaunchMode,
         #[cfg(windows)] gpu: Option<Arc<crate::d3d_frames::Gpu>>,
         #[cfg(target_os = "linux")] transport: crate::dmabuf_frames::Transport,
         extensions: Option<crate::extensions::ExtensionHost>,
@@ -182,12 +232,19 @@ impl EngineManager {
             contexts: crate::context::ContextPool::new(events.clone()),
             cookies: crate::cookies::CookieController::new(events),
             profile_cache: downloads.profile.join("Default").to_string_lossy().into_owned(),
+            software_mode: software_mode::SoftwareModeState::new({
+                #[cfg(windows)]
+                { launch_mode.is_software() || gpu.is_none() }
+                #[cfg(target_os = "linux")]
+                { launch_mode.is_software() || matches!(transport, crate::dmabuf_frames::Transport::Bgra) }
+                #[cfg(target_os = "macos")]
+                { launch_mode.is_software() }
+            }),
+            cpu_shm_enabled: false,
             #[cfg(windows)]
             gpu,
             #[cfg(target_os = "linux")]
             transport,
-            #[cfg(target_os = "linux")]
-            accel_watchdog: crate::dmabuf_frames::AccelWatchdog::new(),
         }
     }
 
@@ -196,6 +253,10 @@ impl EngineManager {
     }
 
     pub fn on_host_disconnected(&mut self) {
+        self.cpu_shm_enabled = false;
+        for t in self.tabs.values() {
+            t.cpu_shm.lock().unwrap().reset_for_disconnect();
+        }
         self.previews.cancel_all_proxies();
         self.downloads.cancel_all_pending_saves();
         self.on_disconnect_lifecycle();
@@ -205,6 +266,7 @@ impl EngineManager {
         if self.refuse_if_controlled_tab_blocked(&msg) {
             return true;
         }
+        self.prepare_cdp_for_msg(&msg);
         let Some(msg) = self.wait_for_passkey_refusal(msg) else {
             return true;
         };
@@ -218,12 +280,13 @@ impl EngineManager {
         self.previews.cancel_tab_proxies(tab_id);
     }
 
-    fn teardown_tab_handles(&self, tab_id: u64, t: &ManagedTab) {
+    fn teardown_tab_handles(&self, tab_id: u64, t: &mut ManagedTab, defer_on_windows: bool) {
+        t.cpu_shm.lock().unwrap().release(&self.out_tx);
         self.release_preview(tab_id, t.preview.as_ref());
         t.menu.cancel_all();
         t.prompts.dismiss_all();
         t.download_alive.store(false, Ordering::Release);
-        t.host.close_browser(1);
+        t.close_cef(defer_on_windows, &self.events);
     }
 
     fn send_refused(&self, tab_id: u64, reason: impl Into<String>) {
@@ -286,9 +349,11 @@ mod dispatch;
 mod emulation;
 mod extensions;
 mod frames;
+mod guards;
 mod lifecycle;
 mod nav;
 mod open_tab;
 mod picks;
 mod profile_cookies;
 pub(crate) mod sign_in_gate;
+mod software_mode;

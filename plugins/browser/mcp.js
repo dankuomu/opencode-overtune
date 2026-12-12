@@ -91,29 +91,21 @@ mcp.create = function (ctx, Browser, Layout) {
         return tab;
     }
 
-    // Sessions whose agent used these tools, and which of them run a turn: such a session's next
-    // turn may well open a page again, so the engine starts as the turn does when none of its
-    // pages is open (every turn would start it for the many that never open one).
+    // Sessions whose agent used these tools: such a session's next turn may well open a page again,
+    // so the engine starts as the turn begins when none of its pages is open (every turn would
+    // start it for the many that never open one).
     const used = new Set();
-    const busy = new Set();
     let watchingSessions = false;
     function ensureSessionWatch() {
         if (watchingSessions) {
             return;
         }
-        // Host signals register lazily on first getter read (`services/mod.rs`), so defer
-        // reading `Sessions.Changed` until an agent actually invokes a browser tool.
-        ctx.GetService("Sessions").Changed.Connect((session) => {
-            if (!used.has(session.id)) {
-                return;
-            }
-            const started = session.busy && !busy.has(session.id);
-            if (session.busy) {
-                busy.add(session.id);
-            } else {
-                busy.delete(session.id);
-            }
-            if (started && Browser.Tabs(session.id).length === 0) {
+        // Listen for `session.execution.started` across all servers instead of `Sessions.Changed`
+        // so browser MCP sessions never subscribe to per-delta session sweeps. Re-firing on
+        // steer/compaction is harmless because `Browser.Prepare(30)` is idempotent.
+        ctx.GetService("Server").OnEvent("session.execution.started", { server: "*" }).Connect((event) => {
+            const sid = event && event.data && typeof event.data === "object" ? event.data.sessionID : null;
+            if (typeof sid === "string" && used.has(sid) && Browser.Tabs(sid).length === 0) {
                 Browser.Prepare(30);
             }
         });
@@ -134,15 +126,37 @@ mcp.create = function (ctx, Browser, Layout) {
     }
 
     async function waitEngine(created) {
-        for (let i = 0; i < 600; i++) {
-            if (Browser.Engine().state !== "starting") {
-                break;
+        const startedAt = Date.now();
+        let startingSince = null;
+        while (true) {
+            const st = Browser.Engine().state;
+            if (st === "downloading" || st === "verifying") {
+                startingSince = null;
+                if (Date.now() - startedAt >= 300000) {
+                    break;
+                }
+                await task.wait(0.2);
+                continue;
             }
-            await task.wait(0.05);
+            if (st === "starting") {
+                const now = Date.now();
+                if (startingSince == null) {
+                    startingSince = now;
+                }
+                if (now - startingSince >= 30000 || now - startedAt >= 300000) {
+                    break;
+                }
+                await task.wait(0.05);
+                continue;
+            }
+            break;
         }
         const eng = Browser.Engine();
         if (eng.state === "ready") {
             return;
+        }
+        if (eng.state === "downloading" || eng.state === "verifying") {
+            throw new Error("Browser engine is still downloading; try again in a moment");
         }
         if (created != null) {
             created.Close();
@@ -456,13 +470,6 @@ mcp.create = function (ctx, Browser, Layout) {
                 throw new Error(`Unknown browser tool '${name}'`);
             }
             used.add(context.sessionId);
-            const sessions = ctx.GetService("Sessions");
-            const current = typeof sessions.Get === "function" ? sessions.Get(context.sessionId) : null;
-            if (current == null || current.busy) {
-                busy.add(context.sessionId);
-            } else {
-                busy.delete(context.sessionId);
-            }
             ensureSessionWatch();
             return fn(args, context.sessionId);
         },

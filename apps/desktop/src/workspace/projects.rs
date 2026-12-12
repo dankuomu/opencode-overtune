@@ -34,6 +34,7 @@ impl ProjectsHost for App {
         fn has_worktree_at(&self, project: &Project, dir: &str) -> bool;
         fn sort_projects(&mut self);
         fn select_tab(&mut self, uid: &str, tx: &mut Tx);
+        fn draft_dir(&self) -> &str;
         fn set_draft_dir(&mut self, dir: String);
         fn close_settings(&mut self);
     }
@@ -62,8 +63,21 @@ impl ProjectsHost for App {
     }
 
     fn current_tab(&self) -> Option<TabSummary> {
-        let uid = App::current_tab(self)?;
-        self.tab(&uid).map(crate::tabs::Tab::summary)
+        let tab = match &*self.route {
+            Route::Draft(id) => self.tabs.iter().find(|t| t.id == *id),
+            Route::Session { id, server } => {
+                let root = if *server == *crate::servers::runtime::active(self) {
+                    self.panel_root(id)
+                } else {
+                    self.root_of(id)
+                };
+                self.tabs
+                    .iter()
+                    .find(|t| t.id == root && !t.is_draft() && t.server == *server)
+            }
+            Route::Home | Route::Automations => None,
+        };
+        tab.map(crate::tabs::Tab::summary)
     }
 
     fn restore_project_tab_uid(&self) -> Option<String> {
@@ -127,6 +141,7 @@ impl ProjectsHost for App {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (
             crate::servers::version(),
+            crate::servers::local_server_version(),
             crate::servers::runtime::version(),
             crate::servers::runtime::sidecar_stamp(),
             crate::plugin_host::server_sources::version(),
@@ -149,7 +164,7 @@ impl ProjectsHost for App {
         }
         (
             (Tracked::id(&self.projects), Tracked::version(&self.projects)),
-            (Tracked::id(&self.sessions), Tracked::version(&self.sessions)),
+            crate::session_cost::sessions_structural_version(self),
             (Tracked::id(&self.recent_page), Tracked::version(&self.recent_page)),
             self.project_state.home_sync_stamp(),
             (
@@ -201,7 +216,6 @@ impl ProjectsHost for App {
         self.close_picker(false);
         self.close_switcher(false);
         self.close_project_switcher(false);
-        self.set_settings_open(false);
         self.kernel.slots.get_mut(&crate::session_menu::MENUS).on = None;
         crate::subagents::shells::set_open(self, false);
         *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
@@ -231,20 +245,39 @@ impl ProjectsHost for App {
         open_project_dialog(self, tx);
     }
 
-    fn open_draft_in(&mut self, server: &ServerKey, directory: &str, _tx: &mut Tx) {
+    fn open_settings_project(&mut self, dir: &str, tx: &mut Tx) {
+        let dir = clean_dir(dir);
+        if dir.is_empty() {
+            return;
+        }
+        self.open_settings_page(
+            crate::settings::pages::Page::Project(dir, crate::settings::pages::project::Tab::General),
+            tx,
+        );
+    }
+
+    fn open_draft_in(&mut self, server: &ServerKey, directory: &str, tx: &mut Tx) {
         let dir = clean_dir(directory);
         if let Route::Draft(id) = &*self.route
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *id)
         {
+            let draft_id = tab.id.clone();
+            let changed = tab.server != *server || tab.directory != dir;
             tab.server = server.clone();
             crate::servers::runtime::switch(self, server);
             self.set_draft_dir(dir);
             self.save_tabs();
+            crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
+            if changed {
+                crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
+            }
             return;
         }
         crate::servers::runtime::switch(self, server);
         *self.default_dir = dir;
-        self.open_draft_tab();
+        let draft_id = self.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
+        crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
     }
 
     fn session_location_picked(&mut self, attempt: rune::machine::Attempt, directory: Option<String>, tx: &mut Tx) {
@@ -269,8 +302,15 @@ impl ProjectsHost for App {
             }
             ProjectsJob::Remote { server, request } => {
                 let deliver = self.deliverer();
-                crate::plugin_host::tasks::run(move || {
+                crate::plugin_host::tasks::run_foreground(move || {
                     let reply = execute_remote(&server, request);
+                    deliver(Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)));
+                });
+            }
+            ProjectsJob::Local { home, start, request } => {
+                let deliver = self.deliverer();
+                crate::plugin_host::tasks::run_foreground(move || {
+                    let reply = execute_local(home, start, request);
                     deliver(Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)));
                 });
             }
@@ -311,6 +351,7 @@ impl App {
         if let Some(dir) = removed_dir {
             crate::plugin_host::workspace_removed(&server, &dir);
         }
+        crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
     }
 
     /// Closes every open tab belonging to project `id` on `server` and hides the project from this
@@ -345,7 +386,10 @@ impl App {
         if *server != *crate::servers::runtime::active(self) {
             crate::servers::runtime::switch(self, server);
         }
-        self.open_settings_page(
+        tx.instant();
+        crate::settings::open_settings_on_server_tx(
+            self,
+            server.clone(),
             crate::settings::pages::Page::Project(dir, crate::settings::pages::project::Tab::General),
             tx,
         );
@@ -353,10 +397,12 @@ impl App {
 
     pub fn toggle_home_project(&mut self, id: &str, tx: &mut Tx) {
         toggle_home_project(self, id, tx);
+        crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
     }
 
     pub fn clear_home_project(&mut self, tx: &mut Tx) {
         clear_home_project(self, tx);
+        crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
     }
 
     pub fn project_at(&self, dir: &str) -> Option<&Project> {
@@ -376,17 +422,51 @@ impl App {
     }
 
     pub fn open_project_dir(&mut self, raw_dir: &str, start_session: bool, tx: &mut Tx) {
-        open_project_dir(self, raw_dir, start_session, tx);
+        if try_open_project_dir(self, raw_dir, start_session, tx) {
+            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
+        }
     }
 
     pub(crate) fn apply_project_opened(
         &mut self,
+        requested: &str,
         location: LocationInfo,
         projects: Vec<Project>,
         session: Option<SessionInfo>,
         tx: &mut Tx,
     ) {
-        apply_project_opened(self, location, projects, session, tx);
+        let opened_dir = clean_dir(if location.directory.is_empty() { &location.project_directory } else { &location.directory });
+        let opened_root = clean_dir(if location.canonical.is_empty() { &opened_dir } else { &location.canonical });
+        let pid = location.project_id.clone();
+        let reply_server = crate::servers::runtime::active(self).clone();
+        apply_project_opened(self, requested, location, projects, session, tx);
+        let settings_matches = self.settings_open()
+            && self.kernel.slots.get(&crate::settings::SETTINGS_PAGES).server.key == reply_server;
+        if settings_matches
+            && let crate::settings::pages::Page::Project(cur_dir, tab) =
+                self.kernel.slots.get(&crate::settings::SETTINGS_PAGES).page.clone()
+        {
+            // Non-Git folders report `project_id == "global"` (rooted at `/`): keep `opened_dir`
+            // instead of resolving `self.project("global")` to `/`.
+            let target = if !pid.is_empty() && pid != "global" {
+                self.project(&pid)
+                    .map(|p| p.directory.clone())
+                    .unwrap_or_else(|| if opened_root == "/" { opened_dir.clone() } else { opened_root.clone() })
+            } else {
+                opened_dir.clone()
+            };
+            if !target.is_empty()
+                && ((!requested.is_empty() && opencode_kit::path::same(opencode_kit::path::trim(&cur_dir), opencode_kit::path::trim(requested)))
+                    || opencode_kit::path::same(opencode_kit::path::trim(&cur_dir), opencode_kit::path::trim(&opened_dir))
+                    || opencode_kit::path::same(opencode_kit::path::trim(&cur_dir), opencode_kit::path::trim(&target))
+                    || (pid != "global" && opencode_kit::path::contains(&target, &cur_dir)))
+            {
+                let project_st = &mut self.kernel.slots.get_mut(&crate::settings::SETTINGS_PAGES).project;
+                project_st.server = None;
+                project_st.dir.clear();
+                self.open_settings_page(crate::settings::pages::Page::Project(target, tab), tx);
+            }
+        }
     }
 
     /// Consolidated navigation under side tabs: the sidebar already lists sessions, so Home drops
@@ -487,6 +567,7 @@ impl Feature<App> for ProjectsFeature {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("remote-folders", |s| remote_picker::open_preview(s)),
 ]);

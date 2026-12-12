@@ -4,19 +4,26 @@
 //! (`session.sync(id, { children: true })`), and `session.usage.updated` keeps each total current
 //! while a step or a subagent runs (`session::events`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
 
 use opencode_kit::client::Request;
 use opencode_kit::model::SessionInfo;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{App, Source};
 
-/// Per-`Tracked::id(&app.sessions)` counter of ignored mutation deltas so narrow epochs advance
-/// only on relevant writes and conservatively advance on any un-instrumented or cross-window write.
-#[derive(Default)]
-struct BumpCounter(std::cell::RefCell<Vec<(u64, u64, u64)>>);
+/// Bounded per-cell capacity for UI-thread-shared bump counters across active windows and servers.
+const MAX_TRACKED_CELLS: usize = 128;
+
+/// Per-`Tracked::id(&sessions)` counter of ignored mutation deltas so narrow epochs advance
+/// only on relevant writes and conservatively advance on any un-instrumented write.
+struct BumpCounter(std::cell::RefCell<VecDeque<(u64, u64, u64)>>);
 
 impl BumpCounter {
+    const fn new() -> Self {
+        Self(std::cell::RefCell::new(VecDeque::new()))
+    }
+
     fn record(&self, id: u64, before: u64, after: u64) {
         let delta = after.wrapping_sub(before);
         if delta == 0 {
@@ -26,54 +33,65 @@ impl BumpCounter {
         if let Some(pos) = entries.iter().position(|(cid, _, _)| *cid == id) {
             let (_, last_ver, bumps) = &mut entries[pos];
             if before < *last_ver {
-                entries.swap_remove(pos);
+                entries.swap_remove_back(pos);
             } else {
                 *last_ver = after;
                 *bumps = bumps.wrapping_add(delta);
             }
         } else {
-            if entries.len() >= 64 {
-                entries.remove(0);
+            if entries.len() >= MAX_TRACKED_CELLS {
+                entries.pop_front();
             }
-            entries.push((id, after, delta));
+            entries.push_back((id, after, delta));
         }
     }
 
     fn effective(&self, id: u64, ver: u64) -> (u64, u64) {
-        let mut entries = self.0.borrow_mut();
-        if let Some(pos) = entries.iter().position(|(cid, _, _)| *cid == id) {
-            let (_, last_ver, bumps) = entries[pos];
-            if ver < last_ver {
-                entries.swap_remove(pos);
+        let stale_pos = {
+            let entries = self.0.borrow();
+            let Some(pos) = entries.iter().position(|(cid, _, _)| *cid == id) else {
                 return (id, ver);
+            };
+            let (_, last_ver, bumps) = entries[pos];
+            if ver >= last_ver {
+                return (id, ver.wrapping_sub(bumps));
             }
-            return (id, ver.wrapping_sub(bumps));
-        }
+            pos
+        };
+        self.0.borrow_mut().swap_remove_back(stale_pos);
         (id, ver)
     }
 }
 
-/// Per-`Tracked::id(&app.sessions)` accumulators of narrow mutation kinds so consumers that ignore
-/// `.cost` (`sessions_structural_version`), ignore non-lineage metadata (`sessions_lineage_version`),
-/// or care only about lineage + `.cost` (`sessions_cost_version`) stay warm during streaming.
-#[derive(Default)]
-pub(crate) struct CostOnlyBumps {
+/// UI-thread-shared per-`Tracked::id(&sessions)` accumulators of narrow mutation kinds so consumers
+/// that ignore `.cost` (`sessions_structural_version`), ignore non-lineage metadata
+/// (`sessions_lineage_version`), or care only about lineage + `.cost` (`sessions_cost_version`)
+/// stay warm during streaming across all sibling windows and parked server halves.
+struct SharedCostBumps {
     cost_only: BumpCounter,
     non_lineage: BumpCounter,
     non_cost_lineage: BumpCounter,
 }
 
-impl CostOnlyBumps {
-    pub(crate) fn record_cost_only(&self, id: u64, before: u64, after: u64) {
+impl SharedCostBumps {
+    const fn new() -> Self {
+        Self {
+            cost_only: BumpCounter::new(),
+            non_lineage: BumpCounter::new(),
+            non_cost_lineage: BumpCounter::new(),
+        }
+    }
+
+    fn record_cost_only(&self, id: u64, before: u64, after: u64) {
         self.cost_only.record(id, before, after);
         self.non_lineage.record(id, before, after);
     }
 
-    pub(crate) fn record_non_lineage(&self, id: u64, before: u64, after: u64) {
+    fn record_non_lineage(&self, id: u64, before: u64, after: u64) {
         self.non_lineage.record(id, before, after);
     }
 
-    pub(crate) fn record_non_cost_lineage(&self, id: u64, before: u64, after: u64) {
+    fn record_non_cost_lineage(&self, id: u64, before: u64, after: u64) {
         self.non_lineage.record(id, before, after);
         self.non_cost_lineage.record(id, before, after);
     }
@@ -91,19 +109,42 @@ impl CostOnlyBumps {
     }
 }
 
+thread_local! {
+    /// Shared across every `App` window and parked server half on the UI thread, keyed by globally
+    /// monotonic `Tracked::id(&sessions)` so cross-window `.cost` and metadata-only updates never
+    /// thrash sibling windows' structural or lineage stamps.
+    static SHARED_COST_BUMPS: SharedCostBumps = const { SharedCostBumps::new() };
+}
+
+/// Zero-sized slot token retained for `PanelsFeature::register`; the live accumulators are
+/// process/UI-thread-shared in [`SHARED_COST_BUMPS`].
+#[derive(Default)]
+pub(crate) struct CostOnlyBumps;
+
 pub(crate) static COST_BUMPS: opencode_kernel::Slot<CostOnlyBumps> = opencode_kernel::Slot::new();
 
-/// Non-cost structural version of `app.sessions`: advances on every non-cost mutation (and on any
-/// server checkout swap via `Tracked::id`), while staying constant across pure `.cost` updates in
-/// [`App::usage_updated`]. Consumers that read `SessionInfo.cost` must use raw `Tracked::version`.
+/// Non-cost structural version of a `sessions` cell given its `(Tracked::id, Tracked::version)`:
+/// advances on every non-cost mutation (and on any server checkout swap via `Tracked::id`), while
+/// staying constant across pure `.cost` updates in [`App::usage_updated`] across all windows on
+/// the UI thread. Consumers that read `SessionInfo.cost` must use raw `Tracked::version`.
+#[inline]
+pub(crate) fn sessions_structural_version_cell(id: u64, ver: u64) -> (u64, u64) {
+    SHARED_COST_BUMPS.with(|bumps| bumps.structural_version(id, ver))
+}
+
+#[inline]
+pub(crate) fn sessions_structural_version_for(_app: &App, id: u64, ver: u64) -> (u64, u64) {
+    sessions_structural_version_cell(id, ver)
+}
+
 #[inline]
 pub(crate) fn sessions_structural_version(app: &App) -> (u64, u64) {
-    let id = rune::Tracked::id(&app.sessions);
-    let ver = rune::Tracked::version(&app.sessions);
-    match app.kernel.slots.try_untracked(&COST_BUMPS) {
-        Some(bumps) => bumps.structural_version(id, ver),
-        None => (id, ver),
-    }
+    sessions_structural_version_cell(rune::Tracked::id(&app.sessions), rune::Tracked::version(&app.sessions))
+}
+
+#[inline]
+pub(crate) fn sessions_lineage_version_for(_app: &App, id: u64, ver: u64) -> (u64, u64) {
+    SHARED_COST_BUMPS.with(|bumps| bumps.lineage_version(id, ver))
 }
 
 /// Parent/directory/row-layout lineage version of `app.sessions`: advances on inserts, removals,
@@ -111,12 +152,7 @@ pub(crate) fn sessions_structural_version(app: &App) -> (u64, u64) {
 /// staying constant across pure metadata and `.cost` in-place writes.
 #[inline]
 pub(crate) fn sessions_lineage_version(app: &App) -> (u64, u64) {
-    let id = rune::Tracked::id(&app.sessions);
-    let ver = rune::Tracked::version(&app.sessions);
-    match app.kernel.slots.try_untracked(&COST_BUMPS) {
-        Some(bumps) => bumps.lineage_version(id, ver),
-        None => (id, ver),
-    }
+    sessions_lineage_version_for(app, rune::Tracked::id(&app.sessions), rune::Tracked::version(&app.sessions))
 }
 
 /// Lineage + `.cost` version of `app.sessions`: advances whenever lineage or any session's `.cost`
@@ -125,10 +161,7 @@ pub(crate) fn sessions_lineage_version(app: &App) -> (u64, u64) {
 pub(crate) fn sessions_cost_version(app: &App) -> (u64, u64) {
     let id = rune::Tracked::id(&app.sessions);
     let ver = rune::Tracked::version(&app.sessions);
-    match app.kernel.slots.try_untracked(&COST_BUMPS) {
-        Some(bumps) => bumps.cost_version(id, ver),
-        None => (id, ver),
-    }
+    SHARED_COST_BUMPS.with(|bumps| bumps.cost_version(id, ver))
 }
 
 /// Combined narrow lineage and cost epochs for [`crate::session_catalog::Catalog`].
@@ -136,34 +169,24 @@ pub(crate) fn sessions_cost_version(app: &App) -> (u64, u64) {
 pub(crate) fn sessions_catalog_epochs(app: &App) -> crate::session_catalog::CatalogEpochs {
     let id = rune::Tracked::id(&app.sessions);
     let ver = rune::Tracked::version(&app.sessions);
-    match app.kernel.slots.try_untracked(&COST_BUMPS) {
-        Some(bumps) => crate::session_catalog::CatalogEpochs {
-            lineage: bumps.lineage_version(id, ver),
-            cost: bumps.cost_version(id, ver),
-        },
-        None => crate::session_catalog::CatalogEpochs {
-            lineage: (id, ver),
-            cost: (id, ver),
-        },
-    }
+    SHARED_COST_BUMPS.with(|bumps| crate::session_catalog::CatalogEpochs {
+        lineage: bumps.lineage_version(id, ver),
+        cost: bumps.cost_version(id, ver),
+    })
 }
 
 /// Records an in-place `app.sessions` write that preserved row layout, `id`, `parent`, and
 /// `directory` (while possibly modifying `.cost` and other metadata).
 #[inline]
-pub(crate) fn record_non_lineage_bump(app: &App, id: u64, before: u64, after: u64) {
-    if let Some(bumps) = app.kernel.slots.try_untracked(&COST_BUMPS) {
-        bumps.record_non_lineage(id, before, after);
-    }
+pub(crate) fn record_non_lineage_bump(_app: &App, id: u64, before: u64, after: u64) {
+    SHARED_COST_BUMPS.with(|bumps| bumps.record_non_lineage(id, before, after));
 }
 
 /// Records an in-place `app.sessions` write that modified only metadata fields (neither row layout,
 /// `id`, `parent`, `directory`, nor `.cost`).
 #[inline]
-pub(crate) fn record_non_cost_lineage_bump(app: &App, id: u64, before: u64, after: u64) {
-    if let Some(bumps) = app.kernel.slots.try_untracked(&COST_BUMPS) {
-        bumps.record_non_cost_lineage(id, before, after);
-    }
+pub(crate) fn record_non_cost_lineage_bump(_app: &App, id: u64, before: u64, after: u64) {
+    SHARED_COST_BUMPS.with(|bumps| bumps.record_non_cost_lineage(id, before, after));
 }
 
 impl App {
@@ -202,17 +225,26 @@ impl App {
             return info.cost;
         }
         let mut total = info.cost;
-        let mut level = vec![id];
+        // `level`, `next` and `wide` are reused across levels (`clear` keeps capacity) so a deep
+        // family walk allocates each buffer once instead of once per level.
+        let mut level: Vec<&str> = vec![id];
+        let mut next: Vec<&SessionInfo> = Vec::new();
+        let mut wide: FxHashSet<&str> = FxHashSet::default();
         // A parent cycle can't reach a root, which has no parent; the bound is for depth alone.
         for _ in 0..32 {
-            let wide: HashSet<&str> = if level.len() > 8 { level.iter().copied().collect() } else { HashSet::new() };
+            wide.clear();
+            if level.len() > 8 {
+                wide.extend(level.iter().copied());
+            }
             let member = |p: &str| if wide.is_empty() { level.contains(&p) } else { wide.contains(p) };
-            let next: Vec<&SessionInfo> = sessions.iter().filter(|s| s.parent.as_deref().is_some_and(member)).collect();
+            next.clear();
+            next.extend(sessions.iter().filter(|s| s.parent.as_deref().is_some_and(member)));
             if next.is_empty() {
                 break;
             }
             total += next.iter().map(|s| s.cost).sum::<f64>();
-            level = next.iter().map(|s| s.id.as_str()).collect();
+            level.clear();
+            level.extend(next.iter().map(|s| s.id.as_str()));
         }
         total
     }
@@ -283,7 +315,7 @@ impl App {
         let before = rune::Tracked::version(&self.sessions);
         let mut lineage_changed = first_idx.is_none();
         let mut cost_changed = first_idx.is_none();
-        let mut pushed: HashMap<String, usize> = HashMap::new();
+        let mut pushed: FxHashMap<String, usize> = FxHashMap::default();
         let track_pushed = !rest.is_empty();
         let rows = &mut *self.sessions;
         match first_idx {
@@ -348,9 +380,7 @@ impl App {
         let before_cost_epoch = sessions_cost_version(self);
         self.sessions[idx].cost = cost;
         let after = rune::Tracked::version(&self.sessions);
-        if let Some(bumps) = self.kernel.slots.try_untracked(&COST_BUMPS) {
-            bumps.record_cost_only(id, before, after);
-        }
+        SHARED_COST_BUMPS.with(|bumps| bumps.record_cost_only(id, before, after));
         if let Some(catalog) = self.kernel.slots.try_untracked(&crate::session_catalog::CATALOG) {
             let after_epochs = sessions_catalog_epochs(self);
             catalog.note_cost_delta(
@@ -388,8 +418,6 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         agent,
         created,
         outcome,
-        archived,
-        metadata,
         cold,
         browser,
     } = a;
@@ -409,7 +437,6 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         && *created == b.created
         && a.outcome_str() == b.outcome_str()
         && a.revert() == b.revert()
-        && *archived == b.archived
-        && *metadata == b.metadata
+        && a.archived() == b.archived()
         && *browser == b.browser
 }

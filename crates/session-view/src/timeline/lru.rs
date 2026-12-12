@@ -1,9 +1,10 @@
 //! Bounded LRU map shared by timeline thread-locals (`projection`, `turn_cache`, `group_hash`).
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
+
+use rustc_hash::FxHashMap;
 
 struct Slot<V> {
     value: V,
@@ -11,7 +12,7 @@ struct Slot<V> {
 }
 
 pub(crate) struct SessionLru<K, V, const N: usize> {
-    map: HashMap<K, Slot<V>>,
+    map: FxHashMap<K, Slot<V>>,
     tick: u64,
 }
 
@@ -22,7 +23,7 @@ impl<K, V, const N: usize> Default for SessionLru<K, V, N> {
 impl<K, V, const N: usize> SessionLru<K, V, N> {
     pub(crate) fn new() -> Self {
         const { assert!(N > 0) };
-        Self { map: HashMap::new(), tick: 0 }
+        Self { map: FxHashMap::default(), tick: 0 }
     }
 
     pub(crate) fn clear(&mut self) { self.map.clear(); }
@@ -50,6 +51,10 @@ impl<K: Eq + Hash, V, const N: usize> SessionLru<K, V, N> {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.map.iter().map(|(k, s)| (k, &s.value))
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.map.values_mut().map(|s| &mut s.value)
     }
 
     /// Approximate backing table bytes for the underlying `HashMap` (excluding heap data inside `K`/`V`).

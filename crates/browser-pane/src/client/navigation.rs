@@ -6,7 +6,7 @@ use crate::address::resolve_address;
 use crate::installer::EngineStatus;
 #[cfg(feature = "engine")]
 use crate::machine::{EngineEffect, EngineEvent};
-use crate::protocol::{ContextKind, HostMsg, PickedElement, PreviewSpec};
+use crate::protocol::{ContextKind, HostMsg, PickedElement, PreviewSpec, RemoteScope};
 
 use super::BrowserHost;
 
@@ -46,6 +46,9 @@ impl BrowserHost {
         }
         let changed = self.focused_tab != Some(id);
         if changed {
+            if let Some(prev) = self.focused_tab {
+                self.reset_zoom_wheel(prev);
+            }
             self.close_extension_popup_inner(true, false);
             self.rearm_tab_prompts(id);
             self.focused_tab = Some(id);
@@ -62,6 +65,7 @@ impl BrowserHost {
     }
 
     pub fn close_tab(&mut self, id: u64) {
+        self.reset_zoom_wheel(id);
         self.preview_chunk_budget.cancel_tab(id);
         self.detach_tab_tracking(id);
         self.close_dmabuf_pool(id);
@@ -110,11 +114,11 @@ impl BrowserHost {
 
     pub(crate) fn clear_stale_fault(&self) {
         #[cfg(feature = "engine")]
-        if let EngineEffect::EndHung { kill_pid, sock, outbox } =
+        if let EngineEffect::EndHung { kill_sidecar, sock, outbox } =
             self.lock_shared().step(EngineEvent::ClearStaleFault)
         {
-            if let Some(pid) = kill_pid {
-                crate::transport::kill_pid(pid);
+            if let Some(sidecar) = kill_sidecar {
+                crate::transport::kill_sidecar(sidecar);
             }
             if let Some(tx) = outbox {
                 tx.send(HostMsg::Shutdown).ok();
@@ -145,6 +149,12 @@ impl BrowserHost {
         let engine_remote_proxy = self.engine_remote_proxy();
         let loaded_ext = self.is_loaded_extension_url(&url) && (self.engine_extensions() || !connected);
         let had_engine_tabs = self.has_engine_tabs();
+        let is_site = crate::site_zoom::site_of(&url).is_some();
+        let want_zoom = if is_site && self.tabs.iter().any(|t| t.id == tab_id && !t.context.is_isolated()) {
+            self.site_zoom.get(&url)
+        } else {
+            1.0
+        };
         let remote_proxies = &self.remote_proxies;
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
@@ -159,7 +169,8 @@ impl BrowserHost {
         }
         // If this tab never opened in the engine (e.g. `RemoteServer` opened before proxy was live),
         // either promote it now that a valid proxy exists or keep failing closed (never infinite spin).
-        let mut promote_open: Option<((f32, f32), f32, ContextKind, bool, bool)> = None;
+        type PromoteOpen = ((f32, f32), f32, ContextKind, bool, bool);
+        let mut promote_open: Option<PromoteOpen> = None;
         if !t.has_engine_tab {
             if !t.context.resolve_cached_proxy(remote_proxies, false, false) {
                 t.fail_refusal("browser.proxy.required");
@@ -170,6 +181,9 @@ impl BrowserHost {
                 return;
             }
             t.has_engine_tab = true;
+            if is_site && !t.context.is_isolated() {
+                t.zoom = want_zoom;
+            }
             crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::BeginWake);
             promote_open = Some((
                 t.viewport_pt,
@@ -188,7 +202,13 @@ impl BrowserHost {
             t.prompts.on_user_nav();
         }
         if !connected {
-            t.url = url.clone();
+            t.url.clone_from(&url);
+            if t.url.capacity() > 4096 && t.url.len() < 512 {
+                t.url.shrink_to(512);
+            }
+            if is_site && !t.context.is_isolated() {
+                t.zoom = want_zoom;
+            }
         }
         t.loading = true;
         if let Some(((width_pt, height_pt), scale, context, agent_driven, allow_ext_pages)) = promote_open {
@@ -200,6 +220,7 @@ impl BrowserHost {
             let ready = status == EngineStatus::Ready;
             self.sync_has_tabs();
             if connected && (context.is_default() || ready) {
+                let context_isolated = context.is_isolated();
                 self.send_open_tab_with_ext(
                     tab_id,
                     url,
@@ -214,6 +235,9 @@ impl BrowserHost {
                     allow_ext_pages,
                     None,
                 );
+                if is_site && !context_isolated {
+                    self.send(HostMsg::SetZoom { tab_id, factor: want_zoom });
+                }
             } else if matches!(status, EngineStatus::Failed(_) | EngineStatus::Unsupported) {
                 if let Some(t) = self.tab_mut(tab_id) {
                     t.loading = false;
@@ -238,6 +262,9 @@ impl BrowserHost {
             if !tab_isolated && self.extensions.filter_gate.maybe_hold(tab_id, &url) {
                 if let Some(t) = self.tab_mut(tab_id) {
                     t.url = url;
+                    if is_site && !t.context.is_isolated() {
+                        t.zoom = want_zoom;
+                    }
                 }
                 return;
             }
@@ -293,14 +320,34 @@ impl BrowserHost {
         } else {
             STEPS.into_iter().rev().find(|&s| s < cur - 0.001).unwrap_or(cur)
         };
-        if (z - cur).abs() < 0.0005 {
+        if dir != 0 && (z - cur).abs() < 0.0005 {
             return;
         }
         t.zoom = z;
-        if !t.context.is_isolated() {
+        let sync_site = if !t.context.is_isolated() {
             self.site_zoom.set(&t.url, t.zoom);
+            crate::site_zoom::site_of(&t.url)
+        } else {
+            None
+        };
+        let mut synced_tabs = Vec::new();
+        if let Some(site) = sync_site {
+            for other in &mut self.tabs {
+                if other.id != tab_id
+                    && !other.context.is_isolated()
+                    && crate::site_zoom::site_of(&other.url).as_deref() == Some(site.as_str())
+                {
+                    other.zoom = z;
+                    if other.has_engine_tab {
+                        synced_tabs.push(other.id);
+                    }
+                }
+            }
         }
         self.send(HostMsg::SetZoom { tab_id, factor: z });
+        for other_id in synced_tabs {
+            self.send(HostMsg::SetZoom { tab_id: other_id, factor: z });
+        }
         if let Some(w) = &self.waker {
             w();
         }
@@ -362,9 +409,14 @@ impl BrowserHost {
     /// The engine went away with pages open: they open again in the next one, where they were.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn requeue_tabs(&mut self) {
-        for t in &self.tabs {
-            if t.has_engine_tab && !self.pending_opens.iter().any(|(id, _)| *id == t.id) {
-                self.pending_opens.push((t.id, t.url.clone()));
+        for t in &mut self.tabs {
+            if t.has_engine_tab {
+                t.refusal = None;
+                t.engine_confirmed = false;
+                t.loading = true;
+                if !self.pending_opens.iter().any(|(id, _)| *id == t.id) {
+                    self.pending_opens.push((t.id, t.url.clone()));
+                }
             }
         }
     }
@@ -375,9 +427,7 @@ impl BrowserHost {
         zoom: f64,
         emulate: Option<(crate::device::Device, f32)>,
     ) {
-        if (zoom - 1.0).abs() > 0.001 {
-            self.send(HostMsg::SetZoom { tab_id, factor: zoom });
-        }
+        self.send(HostMsg::SetZoom { tab_id, factor: zoom });
         if let Some((device, scale)) = emulate {
             self.send(HostMsg::Emulate { tab_id, device: Some(device), scale });
         }
@@ -488,8 +538,13 @@ impl BrowserHost {
                 if engine_preview {
                     ("about:blank".into(), Some(spec))
                 } else {
-                    if let PreviewSpec::Local { document, .. } = spec {
-                        self.unsupported_local_previews.push((tab_id, document));
+                    match spec {
+                        PreviewSpec::Local { document, .. } => self.unsupported_local_previews.push((tab_id, document)),
+                        PreviewSpec::Remote { root, document, scope: RemoteScope::Document, .. } => {
+                            // Files needs the absolute path, not a same-named workspace file.
+                            self.unsupported_local_previews.push((tab_id, format!("{root}/{document}")));
+                        }
+                        _ => {}
                     }
                     t.abort_pending_open("browser.preview.unsupported");
                     skip_open = true;

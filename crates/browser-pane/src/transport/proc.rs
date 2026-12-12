@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rune::time::Instant;
 
-use super::{Link, UnixStream, WireResult, lost, wire_stream};
+use super::{Link, UnixStream, WireResult, lost, os_proc, wire_stream};
 use crate::engine_log;
 use crate::installer::{self, Ended, EngineStatus, Fault, Installed};
 use crate::machine::{ConnectOrigin, EngineEvent};
@@ -24,31 +24,223 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
 static SPAWN_SOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Waits on Windows `CpuFirst` async DX12 handover before spawning the sidecar so hybrid
+/// iGPU + dGPU systems never launch with `adapter_luid == None` onto DXGI Adapter 0.
+#[cfg(windows)]
+fn wait_win_launch_target(
+    initial_software: bool,
+    is_current: impl Fn() -> bool,
+) -> Option<(bool, Option<(i32, u32)>)> {
+    use crate::client::{WinStartupTier, win_startup_tier_gate};
+    const HANDOVER_TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL_SLICE: Duration = Duration::from_millis(16);
+
+    if initial_software {
+        return Some((true, None));
+    }
+    if let Some(luid) = rune::native_surface::windows::adapter_luid() {
+        return Some((false, Some(luid)));
+    }
+    let started = Instant::now();
+    let (lock, cvar) = win_startup_tier_gate();
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if !is_current() {
+            return None;
+        }
+        if let Some(luid) = rune::native_surface::windows::adapter_luid() {
+            return Some((false, Some(luid)));
+        }
+        match *state {
+            WinStartupTier::Software => return Some((true, None)),
+            WinStartupTier::HardwareGpu => {
+                let luid = rune::native_surface::windows::adapter_luid();
+                return Some((luid.is_none(), luid));
+            }
+            WinStartupTier::Untracked | WinStartupTier::AwaitingHandover
+                if started.elapsed() >= HANDOVER_TIMEOUT =>
+            {
+                let luid = rune::native_surface::windows::adapter_luid();
+                // Never spawn accelerated D3D11 mode without a settled DX12 adapter LUID.
+                return Some((luid.is_none(), luid));
+            }
+            WinStartupTier::Untracked | WinStartupTier::AwaitingHandover => {
+                let (next, _) = cvar
+                    .wait_timeout(state, POLL_SLICE)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next;
+            }
+        }
+    }
+}
+
 /// The engine at `bin`, serving `sock` and keeping its sign-ins in `profile`, in the app's
-/// language. On Windows it renders on the GPU Rune draws this app's windows with, so its frames
-/// open there.
-fn engine_command(bin: &Path, sock: &Path, profile: &Path, extension_args: &[String]) -> Command {
+/// language. On settled software tiers (`software_frames == true`), passes `--cpu-frames` and
+/// omits GPU adapter / dmabuf render-node hints so the sidecar launches directly in supported
+/// software OSR mode. On hardware GPUs, preserves shared-texture adapter/node negotiation.
+fn engine_command(
+    bin: &Path,
+    sock: &Path,
+    profile: &Path,
+    extension_args: &[String],
+    software_frames: bool,
+    #[cfg(windows)] adapter_luid: Option<(i32, u32)>,
+) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("--socket")
         .arg(sock)
         .arg("--lang")
         .arg(chromium_locale(opencode_i18n::locale().id()))
         .env(profile::PROFILE_ENV, profile);
+    // Redirect Unix `TMPDIR` before `exec` so libSystem, Foundation, AppKit, and Chromium's
+    // `ProcessSingleton` never touch macOS `/var/folders` even before `main()` runs.
+    #[cfg(unix)]
+    if let Some(temp) = prepare_unix_tmpdir_for_spawn(profile) {
+        cmd.env("TMPDIR", &temp).env("TMP", &temp).env("TEMP", &temp);
+    }
     for spec in extension_args {
         cmd.arg("--extension").arg(spec);
+    }
+    if software_frames {
+        cmd.arg("--cpu-frames");
     }
     // Pipe stderr to a bounded host drain thread (or inherit when tracing) so panics, bind errors,
     // and Chromium fatal messages are preserved without leaking a writable file handle to children.
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(engine_log::stderr_stdio());
-    #[cfg(windows)]
-    if let Some((high, low)) = rune::native_surface::windows::adapter_luid() {
-        cmd.arg("--adapter-luid").arg(format!("{high},{low}"));
+    // Put the engine in its own process group (`pgid == pid`) so hung-engine teardown can kill
+    // the entire CEF process tree (browser + renderer + GPU + utility subprocesses) with `-pgid`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
-    #[cfg(target_os = "linux")]
-    if let Some(node) = crate::dmabuf::device() {
-        cmd.arg("--dmabuf-device").arg(node);
+    #[cfg(any(windows, target_os = "linux"))]
+    if !software_frames {
+        #[cfg(windows)]
+        if let Some((high, low)) = adapter_luid {
+            cmd.arg("--adapter-luid").arg(format!("{high},{low}"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(node) = crate::dmabuf::device() {
+            cmd.arg("--dmabuf-device").arg(node);
+        }
     }
     cmd
+}
+
+/// Maximum Unix `TMPDIR` length leaving safe headroom inside `sockaddr_un.sun_path` for
+/// Chromium's `ProcessSingleton` temp directory and `SingletonSocket` (matches
+/// `apps/browser-engine/src/startup/temp.rs`).
+#[cfg(target_os = "macos")]
+const MAX_UNIX_TMPDIR_BYTES: usize = 36;
+#[cfg(all(unix, not(target_os = "macos")))]
+const MAX_UNIX_TMPDIR_BYTES: usize = 48;
+
+#[cfg(unix)]
+const UNIX_TEMP_PREFIX: &str = "oc-";
+
+#[cfg(unix)]
+fn is_valid_unix_tmpdir(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_UNIX_TMPDIR_BYTES && !path.to_string_lossy().contains(',')
+}
+
+#[cfg(unix)]
+fn canonical_profile_path(profile: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(profile) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (profile.parent(), profile.file_name())
+        && let Ok(c_parent) = std::fs::canonicalize(parent)
+    {
+        return c_parent.join(name);
+    }
+    profile.to_path_buf()
+}
+
+/// Prepares the deterministic private `0700` Unix temp directory for `profile` before spawning
+/// the engine (creating/verifying only — never deleting children, because a still-exiting engine
+/// may hold `profile/engine.lock` until the new sidecar acquires it).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn prepare_unix_tmpdir_for_spawn(profile: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let in_profile = profile.join("Temp");
+    if is_valid_unix_tmpdir(&in_profile)
+        && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(profile).is_ok()
+        && ensure_private_unix_dir(&in_profile)
+    {
+        return Some(in_profile);
+    }
+    // SAFETY: `geteuid` takes no pointers and returns this process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    let tag = unix_profile_tag(profile);
+    let candidate = PathBuf::from(format!("/tmp/{UNIX_TEMP_PREFIX}{uid}-{tag}"));
+    (is_valid_unix_tmpdir(&candidate) && ensure_private_unix_dir(&candidate)).then_some(candidate)
+}
+
+/// Collision-resistant 64-bit (16 lowercase hex chars) hash of the canonical profile path.
+#[cfg(unix)]
+fn unix_profile_tag(profile: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::ffi::OsStrExt as _;
+    let canonical = canonical_profile_path(profile);
+    let digest = Sha256::digest(canonical.as_os_str().as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn ensure_private_unix_dir(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_DIRECTORY` refuses
+    // symlinks and non-directories atomically in the kernel.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return false;
+    }
+    // SAFETY: `raw_fd` is a newly opened descriptor owned exclusively by this scope.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a valid open directory descriptor and `st` is writable memory for `fstat`.
+    if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    // SAFETY: `geteuid` takes no pointers and returns this process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    if st.st_uid != uid || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return false;
+    }
+    if (st.st_mode & 0o7777) != 0o700 {
+        // SAFETY: `fd` is an open directory owned by `uid`; `fchmod` avoids path-based TOCTOU.
+        let rc = unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn chromium_locale(id: &str) -> &str {
@@ -91,13 +283,11 @@ fn prepare_spawn_socket(base: &Path, profile: &Path) -> PathBuf {
     };
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
-            if entry.file_name().to_str().is_some_and(is_numeric_sibling) {
-                let path = entry.path();
-                if std::fs::symlink_metadata(&path)
-                    .is_ok_and(|m| !m.is_dir() && !m.file_type().is_symlink() && m.len() == 0)
-                {
-                    std::fs::remove_file(path).ok();
-                }
+            if entry.file_name().to_str().is_some_and(is_numeric_sibling)
+                && entry.file_type().is_ok_and(|ft| !ft.is_dir() && !ft.is_symlink())
+                && entry.metadata().is_ok_and(|m| m.len() == 0)
+            {
+                std::fs::remove_file(entry.path()).ok();
             }
         }
     }
@@ -140,6 +330,12 @@ pub(crate) fn spawn_and_attach(
     if !link.current() {
         return;
     }
+    #[cfg(windows)]
+    let Some((resolved_software, win_adapter_luid)) =
+        wait_win_launch_target(link.software_frames, || link.current())
+    else {
+        return;
+    };
     profile::wait_until_free(profile, profile::UNLOCK_WAIT);
     if !link.current() {
         return;
@@ -147,6 +343,10 @@ pub(crate) fn spawn_and_attach(
     let spawn_sock = prepare_spawn_socket(sock, profile);
     let mut link = link.clone();
     link.sock = spawn_sock.clone();
+    #[cfg(windows)]
+    {
+        link.software_frames = resolved_software;
+    }
     crate::prompts::scrub_chromium_preferences_for_older_engine(profile, &link.profile_permissions);
     #[cfg(windows)]
     if let Some(dir) = engine.bin.parent()
@@ -159,9 +359,32 @@ pub(crate) fn spawn_and_attach(
     let started = Instant::now();
     engine_log::log(
         Some(profile),
-        &format!("gen={} spawn bin={} sock={}", link.generation, engine.bin.display(), spawn_sock.display()),
+        &format!(
+            "gen={} spawn bin={} sock={} software_frames={}",
+            link.generation,
+            engine.bin.display(),
+            spawn_sock.display(),
+            link.software_frames,
+        ),
     );
-    let mut child = match engine_command(&engine.bin, &spawn_sock, profile, &link.extension_args).spawn() {
+    let mut cmd = engine_command(
+        &engine.bin,
+        &spawn_sock,
+        profile,
+        &link.extension_args,
+        link.software_frames,
+        #[cfg(windows)]
+        win_adapter_luid,
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_SUSPENDED;
+        // Start suspended so the child is assigned to its Job Object before it can execute or
+        // spawn any CEF renderer/GPU/utility subprocesses.
+        cmd.creation_flags(CREATE_SUSPENDED.0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             let fault = spawn_fault(&e);
@@ -169,10 +392,35 @@ pub(crate) fn spawn_and_attach(
             return fail_spawn(&link, engine, fault);
         }
     };
+    let group = match os_proc::ChildGroup::attach(&child) {
+        Ok(group) => group,
+        Err(err) => {
+            engine_log::log(
+                Some(profile),
+                &format!("gen={} pid={} win-job-attach-failed: {err}", link.generation, child.id()),
+            );
+            // Terminate the CREATE_SUSPENDED child via TerminateProcess (`Child::kill`) and
+            // reap it rather than resuming an un-jobbed orphan-prone engine process.
+            child.kill().ok();
+            reap_killed(child);
+            std::fs::remove_file(&spawn_sock).ok();
+            return link.set(EngineStatus::Failed(
+                Fault::Launch(format!("could not attach engine process to job object: {err}")).into(),
+            ));
+        }
+    };
+    #[cfg(windows)]
+    if !os_proc::resume_threads(child.id()) {
+        engine_log::log(Some(profile), &format!("gen={} pid={} resume-failed", link.generation, child.id()));
+        group.terminate_and_reap(child);
+        std::fs::remove_file(&spawn_sock).ok();
+        return link.set(EngineStatus::Failed(Fault::Launch("could not resume engine process".to_owned()).into()));
+    }
     if let Some(stderr) = child.stderr.take() {
         link.stderr = Some(engine_log::capture_stderr(stderr, profile.to_path_buf()));
     }
     let Some(stdout) = child.stdout.take() else {
+        group.terminate_and_reap(child);
         engine_log::log(Some(profile), &format!("gen={} missing stdout pipe", link.generation));
         return link.set(EngineStatus::Failed(Fault::Exited(None).into()));
     };
@@ -185,7 +433,7 @@ pub(crate) fn spawn_and_attach(
         })
         .is_err()
     {
-        child.kill().ok();
+        group.terminate_and_reap(child);
         engine_log::log(Some(profile), &format!("gen={} listen-thread-spawn-failed", link.generation));
         return link.set(EngineStatus::Failed(Fault::Launch("no thread to start it on".to_owned()).into()));
     }
@@ -197,13 +445,14 @@ pub(crate) fn spawn_and_attach(
             );
         }
         Ok(false) => {
-            let fault = exit_fault(&mut child, engine);
+            let pid = child.id();
+            let fault = exit_fault(child, group, engine);
             engine_log::log(
                 Some(profile),
                 &format!(
                     "gen={} pid={} exited-before-listen after {}ms fault={fault}{}",
                     link.generation,
-                    child.id(),
+                    pid,
                     started.elapsed().as_millis(),
                     link.stderr_suffix(),
                 ),
@@ -222,53 +471,69 @@ pub(crate) fn spawn_and_attach(
                     link.stderr_suffix(),
                 ),
             );
-            child.kill().ok();
+            group.terminate_and_reap(child);
             std::fs::remove_file(&spawn_sock).ok();
             return link.set(EngineStatus::Failed(Fault::Hung.into()));
         }
     }
     rune::marks::mark("browser.engine.listening");
     if !link.current() {
+        reap_detached(child, group);
         return;
     }
+    let pid = child.id();
+    let sidecar = group.id();
     match UnixStream::connect(&spawn_sock) {
-        Ok(stream) => match wire_stream(stream, mach_service, &link, ConnectOrigin::Spawned) {
+        Ok(stream) => match wire_stream(stream, mach_service, &link, ConnectOrigin::Spawned, Some(sidecar), Some(pid)) {
             WireResult::Attached => {}
             // Do not kill `child`: on `Stale` a newer generation may already be using it on the
             // same socket, and on `Failed` a newer generation may attach once `lost` released
             // `shared`. An unused engine exits on its own after `RECONNECT_GRACE`.
-            WireResult::Stale | WireResult::Failed => return,
+            WireResult::Stale | WireResult::Failed => {
+                reap_detached(child, group);
+                return;
+            }
         },
         Err(e) => {
             engine_log::log(
                 Some(profile),
-                &format!("gen={} pid={} connect-failed sock={} err={e}", link.generation, child.id(), spawn_sock.display()),
+                &format!("gen={} pid={} connect-failed sock={} err={e}", link.generation, pid, spawn_sock.display()),
             );
             if link.current() {
-                child.kill().ok();
+                group.terminate_and_reap(child);
                 std::fs::remove_file(&spawn_sock).ok();
+            } else {
+                reap_detached(child, group);
             }
             let stderr = link.stderr.as_ref().and_then(engine_log::StderrTail::brief);
             return link.set(EngineStatus::Failed(Fault::Stopped { ended: None, stderr }.into()));
         }
     }
-    let pid = child.id();
-    link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::ProcessSpawned {
-        generation: link.generation,
-        pid,
-    });
-    std::thread::Builder::new()
+    let link_err = link.clone();
+    if std::thread::Builder::new()
         .name("opencode-browser-watch".into())
         .spawn(move || {
-            let ended = wait_for_end(&mut child);
+            let mut group = group;
+            let pre_ended = wait_until_exited(&child);
+            // Invalidate `sidecar` in both the OS kill registry and `SharedEngine` BEFORE reaping
+            // `child` so Retry/shutdown can never signal a recycled PID.
+            group.unregister_before_reap();
             link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::ProcessExited {
                 generation: link.generation,
-                pid,
+                sidecar,
             });
-            lost(&link, ended);
+            let ended = reap_child(&mut child, pre_ended);
             drop(child);
+            group.finish();
+            lost(&link, ended);
         })
-        .ok();
+        .is_err()
+    {
+        link_err.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::ProcessExited {
+            generation: link_err.generation,
+            sidecar,
+        });
+    }
 }
 
 fn spawn_fault(err: &std::io::Error) -> Fault {
@@ -287,9 +552,43 @@ fn spawn_fault(err: &std::io::Error) -> Fault {
     Fault::Launch(err.to_string())
 }
 
-fn exit_fault(child: &mut Child, engine: &Installed) -> Fault {
+/// Waits for a superseded child to exit on its own so its Windows Job Object handle stays open
+/// while a newer generation may still use it, invalidating its PID before reaping it.
+fn reap_detached(mut child: Child, mut group: os_proc::ChildGroup) {
+    std::thread::Builder::new()
+        .name("opencode-browser-reap".into())
+        .spawn(move || {
+            let _ = wait_until_exited(&child);
+            group.unregister_before_reap();
+            child.wait().ok();
+            drop(child);
+            group.finish();
+        })
+        .ok();
+}
+
+/// Reaps a freshly killed child synchronously (bounded to 500 ms so uninterruptible kernel I/O
+/// cannot stall the connect thread, falling back to a detached reaper so no zombie remains).
+pub(super) fn reap_killed(mut child: Child) {
+    for _ in 0..50 {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    std::thread::Builder::new()
+        .name("opencode-browser-reap".into())
+        .spawn(move || {
+            child.wait().ok();
+        })
+        .ok();
+}
+
+fn exit_fault(mut child: Child, mut group: os_proc::ChildGroup, engine: &Installed) -> Fault {
     #[cfg(not(target_os = "macos"))]
     let _ = engine;
+    // Unregister from the live kill map before `try_wait` can reap `child`.
+    group.unregister_before_reap();
     let status = (0..40)
         .find_map(|_| match child.try_wait() {
             Ok(Some(status)) => Some(Some(status)),
@@ -301,7 +600,10 @@ fn exit_fault(child: &mut Child, engine: &Installed) -> Fault {
         })
         .flatten();
     if status.is_none() {
-        child.kill().ok();
+        group.terminate_and_reap(child);
+    } else {
+        drop(child);
+        group.finish();
     }
     let code = status.and_then(|s| s.code()).map(|c| c as u32);
     if let Some(code) = code {
@@ -343,13 +645,25 @@ fn discard(engine: &Installed) {
     }
 }
 
-/// Blocks until the engine has stopped running. On Windows that's its main thread's end (~20 ms
-/// on crash/kill, whereas process/socket teardown can hold in the kernel for 12-60 s, and all
-/// engine work runs on its main thread).
-fn wait_for_end(child: &mut Child) -> Option<Ended> {
+/// Blocks until the engine has stopped running WITHOUT reaping `child` on Unix (`WNOWAIT`) or
+/// closing its process handle on Windows, keeping `child.id()` reserved by the OS until callers
+/// invalidate recorded PIDs. On Windows, waits on the main thread (~20 ms vs 12-60 s kernel teardown).
+fn wait_until_exited(child: &Child) -> Option<Ended> {
     #[cfg(windows)]
-    if let Some(thread) = os_proc::main_thread(child.id()) {
-        return os_proc::wait(thread).map(Ended::Code);
+    {
+        if let Some(thread) = os_proc::main_thread(child.id()) {
+            return os_proc::wait(thread).map(Ended::Code);
+        }
+        os_proc::wait_process_handle(child);
+    }
+    #[cfg(unix)]
+    os_proc::wait_unreaped(child.id());
+    None
+}
+
+fn reap_child(child: &mut Child, pre_ended: Option<Ended>) -> Option<Ended> {
+    if let Some(ended) = pre_ended {
+        return Some(ended);
     }
     let status = child.wait().ok()?;
     #[cfg(unix)]
@@ -359,9 +673,16 @@ fn wait_for_end(child: &mut Child) -> Option<Ended> {
     status.code().map(|c| Ended::Code(c as u32))
 }
 
-/// Ends the engine process with `pid` at once (Retry, when it stopped answering).
-pub(crate) fn kill_pid(pid: u32) {
-    os_proc::kill(pid);
+/// Ends spawned engine instance `sidecar` at once (Retry, when it stopped answering).
+pub(crate) fn kill_sidecar(sidecar: os_proc::SidecarId) {
+    os_proc::kill(sidecar);
+}
+
+/// Waits up to `graceful_wait` for spawned engine instance `sidecar` to exit cleanly; if that
+/// exact instance is still alive when the wait elapses (or `graceful_wait` is zero), kills its
+/// process tree and waits briefly for its watcher thread to finish reaping it.
+pub(crate) fn wait_exit_or_kill(sidecar: os_proc::SidecarId, graceful_wait: Duration) {
+    os_proc::wait_exit_or_kill(sidecar, graceful_wait);
 }
 
 pub(super) fn out_of_memory(code: u32) -> bool {
@@ -372,117 +693,5 @@ pub(super) fn out_of_memory(code: u32) -> bool {
     {
         let _ = code;
         false
-    }
-}
-
-#[allow(unsafe_code)]
-mod os_proc {
-    #[cfg(windows)]
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-
-    /// The engine's main thread: of its threads, the one created first (with the process).
-    #[cfg(windows)]
-    pub(super) fn main_thread(pid: u32) -> Option<HANDLE> {
-        use windows::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        };
-        use windows::Win32::System::Threading::{
-            GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE,
-        };
-        // SAFETY: the snapshot and every thread handle but the one returned are closed here;
-        // `entry` and the times are ours to fill.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).ok()?;
-            let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-            let mut first: Option<(u64, HANDLE)> = None;
-            let mut more = Thread32First(snap, &mut entry).is_ok();
-            while more {
-                if entry.th32OwnerProcessID == pid
-                    && let Ok(thread) = OpenThread(
-                        THREAD_SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION,
-                        false,
-                        entry.th32ThreadID,
-                    )
-                {
-                    let (mut created, mut a, mut b, mut c) =
-                        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-                    let at = GetThreadTimes(thread, &mut created, &mut a, &mut b, &mut c)
-                        .map(|_| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime));
-                    match (at, first) {
-                        (Ok(at), Some((best, old))) if at < best => {
-                            CloseHandle(old).ok();
-                            first = Some((at, thread));
-                        }
-                        (Ok(at), None) => first = Some((at, thread)),
-                        _ => {
-                            CloseHandle(thread).ok();
-                        }
-                    }
-                }
-                more = Thread32Next(snap, &mut entry).is_ok();
-            }
-            CloseHandle(snap).ok();
-            first.map(|(_, thread)| thread)
-        }
-    }
-
-    #[cfg(windows)]
-    /// Waits for the thread's end and returns its exit code (the process's, for its main thread).
-    pub(super) fn wait(thread: HANDLE) -> Option<u32> {
-        use windows::Win32::System::Threading::{GetExitCodeThread, INFINITE, WaitForSingleObject};
-        // SAFETY: `thread` is ours until it's closed here; `code` is ours to fill.
-        unsafe {
-            WaitForSingleObject(thread, INFINITE);
-            let mut code = 0u32;
-            let got = GetExitCodeThread(thread, &mut code).is_ok();
-            CloseHandle(thread).ok();
-            got.then_some(code)
-        }
-    }
-
-    /// Whether commit memory is short now: under 512 MB left on the computer, or this process's
-    /// job has reached its commit limit.
-    #[cfg(windows)]
-    pub(super) fn commit_short() -> bool {
-        use windows::Win32::System::JobObjects::{
-            JOB_OBJECT_LIMIT_JOB_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject,
-        };
-        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: both structures are ours to fill, with their sizes given.
-        unsafe {
-            let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-            if GlobalMemoryStatusEx(&mut status).is_ok() && status.ullAvailPageFile < 512 << 20 {
-                return true;
-            }
-            let mut job = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-            QueryInformationJobObject(None, JobObjectExtendedLimitInformation, (&raw mut job).cast(), size, None).is_ok()
-                && job.BasicLimitInformation.LimitFlags.0 & JOB_OBJECT_LIMIT_JOB_MEMORY.0 != 0
-                && job.PeakJobMemoryUsed.saturating_add(64 << 20) >= job.JobMemoryLimit
-        }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn kill(pid: u32) {
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-        // SAFETY: the handle is closed before returning.
-        unsafe {
-            if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                TerminateProcess(process, 1).ok();
-                CloseHandle(process).ok();
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    pub(super) fn kill(pid: u32) {
-        if let Ok(pid) = libc::pid_t::try_from(pid) && pid > 0 {
-            // SAFETY: `pid > 0` targets a single process (never 0 or a negative process group) and
-            // `libc::kill` has no memory preconditions.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
     }
 }

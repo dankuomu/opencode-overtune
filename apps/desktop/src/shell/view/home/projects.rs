@@ -178,6 +178,7 @@ pub(super) fn project_row(s: &App, p: &Pal, server: &ServerKey, proj: &model::Pr
             crate::projects::home::toggle(s, &server, &dir);
             s.project_state.home_menu_open = false;
             super::picked(s, tx);
+            crate::shell::memory_reclaim::on_navigation_cold_trim(s, tx);
         })
     };
     let mut r = row()
@@ -290,7 +291,7 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
 fn project_unread<'a>(s: &'a App, proj: &'a model::Project) -> impl Iterator<Item = &'a SessionInfo> + 'a {
     let dir = crate::projects::clean_dir(&proj.directory);
     s.sessions.iter().filter(move |i| {
-        i.parent.is_none() && i.archived.is_none() && (i.unread() || crate::session_menu::unread::manual(s, crate::servers::runtime::active(s), &i.id)) && crate::projects::clean_dir(&i.directory) == dir
+        i.parent.is_none() && !i.is_archived() && (i.unread() || crate::session_menu::unread::manual(s, crate::servers::runtime::active(s), &i.id)) && crate::projects::clean_dir(&i.directory) == dir
     })
 }
 
@@ -301,7 +302,8 @@ impl App {
         self.project_state.home_menu_open = false;
         *self.default_dir = dir.to_owned();
         *self.opening = None;
-        self.open_draft_tab();
+        let draft_id = self.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
         tx.settle();
     }
 

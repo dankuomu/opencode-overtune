@@ -117,6 +117,7 @@ impl WindowVisState {
             (_, WindowVisEvent::Placement { minimized: true }) => Self::Minimized,
             (Self::Minimized, WindowVisEvent::Placement { minimized: false }) => Self::Visible,
             (state, WindowVisEvent::Placement { minimized: false }) => state,
+            (Self::Minimized, WindowVisEvent::OsVisibility { shown: false }) => Self::Minimized,
             (_, WindowVisEvent::OsVisibility { shown: false }) => Self::Occluded,
             (_, WindowVisEvent::OsVisibility { shown: true }) => Self::Visible,
         };
@@ -160,7 +161,7 @@ pub(super) fn pane_index(pane: SessionPane) -> usize {
     }
 }
 
-fn pane_is_open(pane: SessionPane, side_open: bool, bottom_open: bool) -> bool {
+pub(super) fn pane_is_open(pane: SessionPane, side_open: bool, bottom_open: bool) -> bool {
     match pane {
         SessionPane::Side | SessionPane::Split => side_open,
         SessionPane::Bottom => bottom_open,
@@ -265,28 +266,64 @@ impl CloseSlide {
     }
 }
 
-/// Explicit timer-arming state for browser polling deadlines so each deadline is scheduled once
-/// instead of re-pushing a fresh `tx.wake_after` on every poll.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Explicit timer-arming state for browser polling deadlines in Rune's `tx.clock()` domain so
+/// each deadline is scheduled once via a keyed wake and cannot be consumed before `BrowserPollWake`
+/// treats it as fired.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum BrowserPollWake {
     #[default]
     Idle,
-    Armed(Instant),
+    Armed {
+        due_clock: f64,
+        want: Instant,
+    },
+}
+
+/// Effect returned by [`BrowserPollWake::step`] for the caller to apply to `Tx`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BrowserPollWakeEffect {
+    None,
+    Arm(f64),
+    Cancel,
 }
 
 impl BrowserPollWake {
-    pub fn step(&mut self, now: Instant, want: Option<Instant>) -> Option<Duration> {
+    pub fn step(
+        &mut self,
+        now: Instant,
+        now_clock: f64,
+        want: Option<Instant>,
+    ) -> BrowserPollWakeEffect {
         match (*self, want) {
-            (_, None) => {
+            (Self::Idle, None) => BrowserPollWakeEffect::None,
+            (Self::Armed { .. }, None) => {
                 *self = Self::Idle;
-                None
+                BrowserPollWakeEffect::Cancel
             }
-            (Self::Armed(prev), Some(at)) if prev > now && prev <= at => None,
+            (Self::Armed { due_clock, want: armed_want }, Some(at))
+                if due_clock > now_clock + 1e-6 && armed_want <= at =>
+            {
+                BrowserPollWakeEffect::None
+            }
             (_, Some(at)) => {
                 let delay = at.saturating_duration_since(now).max(Duration::from_millis(25));
-                *self = Self::Armed(now + delay);
-                Some(delay)
+                let due_clock = now_clock + delay.as_secs_f64();
+                *self = Self::Armed { due_clock, want: at };
+                BrowserPollWakeEffect::Arm(due_clock)
             }
+        }
+    }
+
+    /// True when `step(now, now_clock, want)` would return [`BrowserPollWakeEffect::None`] without
+    /// changing state.
+    #[inline]
+    pub fn is_settled(self, now_clock: f64, want: Option<Instant>) -> bool {
+        match (self, want) {
+            (Self::Idle, None) => true,
+            (Self::Armed { due_clock, want: armed_want }, Some(at)) => {
+                due_clock > now_clock + 1e-6 && armed_want <= at
+            }
+            _ => false,
         }
     }
 }
@@ -297,6 +334,9 @@ pub struct BrowserVisibilityState {
     pub window: WindowVisState,
     pub slide: CloseSlide,
     pub(super) track: PaneTrack,
+    /// Active visible-pane browser tabs preserved against CDP freeze during temporary Cmd+Tab
+    /// window occlusion (`WindowVisState::Occluded` only; cleared on `Visible`/`Minimized`/hide).
+    pub(super) occluded_pane_tabs: Vec<u64>,
     /// Armed wake deadline for browser poll timers (`Cell` so reading/updating avoids `Tracked` writes).
     pub poll_wake: std::cell::Cell<BrowserPollWake>,
     /// Last laid-out `(width_pt, height_pt, scale)` observed per `SessionPane` for pre-resizing
@@ -353,7 +393,7 @@ impl App {
     /// (including third-party plugin tabs rendering `ui.browserSurface` and `pane_active`
     /// fallbacks; empty when on Home, Settings, narrow layout, hidden/minimized window, or
     /// covered by New Tab).
-    fn visible_browser_tabs_with_pane(&self) -> Vec<(Option<SessionPane>, u64)> {
+    fn visible_browser_tabs_with_pane(&self, ignore_occlusion: bool) -> Vec<(Option<SessionPane>, u64)> {
         if self.workspace_panes.browser.host.tabs().is_empty() {
             return Vec::new();
         }
@@ -363,7 +403,7 @@ impl App {
                 .filter(|&id| self.workspace_panes.browser.host.tab(id).is_some())
                 .map(|id| (None, id))
                 .collect();
-        if self.is_browser_hard_hidden() {
+        if if ignore_occlusion { self.window.hidden || self.settings_open() || self.narrow() } else { self.is_browser_hard_hidden() } {
             return visible;
         }
         let (side_is_open, bottom_is_open) = (self.side_open(), self.bottom_open());
@@ -412,7 +452,7 @@ impl App {
         visible
     }
 
-    fn is_browser_hard_hidden(&self) -> bool {
+    pub(super) fn is_browser_hard_hidden(&self) -> bool {
         self.window.hidden
             || rune::Tracked::untracked(&self.workspace_panes.browser).visibility.window.is_hidden()
             || self.settings_open()
@@ -450,34 +490,43 @@ impl App {
             let vis = &rune::Tracked::untracked(&self.workspace_panes.browser).visibility;
             if matches!(vis.slide, CloseSlide::Idle) {
                 let s = super::poll_fast::vis_stamp(self);
-                if vis.cache.vis_stamp.get() == Some(s) { return; }
+                if vis.cache.vis_stamp_matches(self, s) { return; }
                 Some(s)
             } else { None }
         } else { None };
         let (side_open, bottom_open) = (self.side_open(), self.bottom_open());
         let panes = OpenPanes::from_open(side_open, bottom_open);
+        let occluded_only = !self.window.hidden
+            && rune::Tracked::untracked(&self.workspace_panes.browser).visibility.window == WindowVisState::Occluded
+            && !self.settings_open()
+            && !self.narrow();
+        let (occluded_cacheable, occluded_guards, next_occluded): (bool, super::poll_fast::SiblingListedGuards, Vec<u64>) = if occluded_only && (side_open || bottom_open) && !rune::Tracked::untracked(&self.workspace_panes.browser).host.tabs().is_empty() {
+            if embeds_empty && let Some(f) = super::poll_fast::try_fast_visible_pane_tabs(self, side_open, bottom_open) {
+                (f.cacheable, f.sibling_guards, f.iter().map(|(_, id)| id).collect())
+            } else {
+                (false, [None; 3], self.visible_browser_tabs_with_pane(true).into_iter().map(|(_, id)| id).collect())
+            }
+        } else { (true, [None; 3], Vec::new()) };
         let fast = if embeds_empty {
             let no_tabs = rune::Tracked::untracked(&self.workspace_panes.browser).host.tabs().is_empty();
-            if no_tabs || hard_hidden || (!side_open && !bottom_open) {
-                Some(None)
-            } else {
-                super::poll_fast::try_fast_visible_pane_tabs(self, side_open, bottom_open).map(Some)
-            }
+            if no_tabs || hard_hidden || (!side_open && !bottom_open) { Some(None) }
+            else { super::poll_fast::try_fast_visible_pane_tabs(self, side_open, bottom_open).map(Some) }
         } else { None };
-        let (cacheable, current_with_pane) = if let Some(f) = fast {
-            let can_cache = f.as_ref().is_none_or(|v| v.cacheable);
-            if super::poll_fast::refresh_viewports_and_match_track(self, panes, side_closing, f.iter().flat_map(super::poll_fast::FastVisibleTabs::iter)) {
-                rune::Tracked::untracked(&self.workspace_panes.browser).visibility.cache.vis_stamp.set(if can_cache { stamp } else { None });
+        let (cacheable, sibling_guards, current_with_pane) = if let Some(f) = fast {
+            let can_cache = occluded_cacheable && f.as_ref().is_none_or(|v| v.cacheable);
+            let guards = f.as_ref().map_or(occluded_guards, |v| v.sibling_guards);
+            if super::poll_fast::refresh_viewports_and_match_track(self, panes, side_closing, &next_occluded, f.iter().flat_map(super::poll_fast::FastVisibleTabs::iter)) {
+                rune::Tracked::untracked(&self.workspace_panes.browser).visibility.cache.set_vis_stamp(if can_cache { stamp } else { None }, guards);
                 return;
             }
-            (can_cache, f.map_or_else(Vec::new, super::poll_fast::FastVisibleTabs::into_vec))
+            (can_cache, guards, f.map_or_else(Vec::new, super::poll_fast::FastVisibleTabs::into_vec))
         } else {
-            let vec = self.visible_browser_tabs_with_pane();
-            if super::poll_fast::refresh_viewports_and_match_track(self, panes, side_closing, vec.iter().copied()) {
-                rune::Tracked::untracked(&self.workspace_panes.browser).visibility.cache.vis_stamp.set(None);
+            let vec = self.visible_browser_tabs_with_pane(false);
+            if super::poll_fast::refresh_viewports_and_match_track(self, panes, side_closing, &next_occluded, vec.iter().copied()) {
+                rune::Tracked::untracked(&self.workspace_panes.browser).visibility.cache.set_vis_stamp(None, [None; 3]);
                 return;
             }
-            (false, vec)
+            (false, [None; 3], vec)
         };
 
         let session_id = self.panel_session_id().map(str::to_owned);
@@ -489,7 +538,7 @@ impl App {
         let mut effective = current.clone();
         let pane_vps = rune::Tracked::untracked(&self.workspace_panes.browser).visibility.pane_viewports.get();
         let prev_visible: Vec<u64> = self.workspace_panes.browser.host.visible_tabs().to_vec();
-        let current_scale = (crate::windows::view_scale(self) / (*self.zoom).clamp(0.25, 4.0)).max(1.0);
+        let current_scale = (crate::windows::view_scale(self) / self.effective_zoom().clamp(0.25, 4.0)).max(1.0);
         {
             let browser = &mut *self.workspace_panes.browser;
             let vis = &mut browser.visibility;
@@ -502,6 +551,7 @@ impl App {
                     }
                 }
             }
+            vis.occluded_pane_tabs = next_occluded;
             vis.track = PaneTrack::Observed {
                 session_id,
                 panes,
@@ -535,9 +585,26 @@ impl App {
             }
         }
         self.workspace_panes.browser.host.set_visible_tabs(&effective);
-        let vis = &rune::Tracked::untracked(&self.workspace_panes.browser).visibility;
+        let b = rune::Tracked::untracked(&self.workspace_panes.browser);
+        let host_vis = b.host.visible_tabs();
+        let mut vps = b.visibility.pane_viewports.get();
+        let mut vp_updated = false;
+        for &(p, id) in &current_panes {
+            let slot_idx = pane_index(p);
+            if host_vis.contains(&id)
+                && let Some(vp) = b.host.tab(id).and_then(browser_pane::BrowserTab::laid_viewport)
+                && vps[slot_idx] != Some(vp)
+            {
+                vps[slot_idx] = Some(vp);
+                vp_updated = true;
+            }
+        }
+        if vp_updated {
+            b.visibility.pane_viewports.set(vps);
+        }
+        let vis = &b.visibility;
         let can_stamp = cacheable && embeds_empty && !side_closing && matches!(vis.slide, CloseSlide::Idle);
-        vis.cache.vis_stamp.set(can_stamp.then(|| super::poll_fast::vis_stamp(self)));
+        vis.cache.set_vis_stamp(can_stamp.then(|| super::poll_fast::vis_stamp(self)), sibling_guards);
     }
 
     pub(crate) fn browser_visibility_wake_at(&self, now: Instant, connected: bool) -> Option<Instant> {
@@ -573,7 +640,14 @@ impl App {
     /// The engine's messages and the page the engine paints: the
     /// routed session's selected one. True when what the pane shows changed.
     pub fn poll_browser(&mut self) -> bool {
-        self.poll_browser_at(Instant::now()).0
+        let changed = self.poll_browser_at(Instant::now()).0;
+        let b = rune::Tracked::untracked(&self.workspace_panes.browser);
+        if b.host.has_pending_hovered_cursor_update()
+            && let Some(w) = rune::Tracked::untracked(&self.waker).as_ref()
+        {
+            w();
+        }
+        changed
     }
 
     /// Single-clock, single-lock poll returning `(changed, engine_connected, engine_ready)`.
@@ -652,7 +726,7 @@ impl App {
         changed |= self.close_download_only_tabs();
         self.copy_browser_clipboard();
         // Reload persisted site permissions when Settings > Browser edits `rune.sitePermissions`.
-        let perm_ver = crate::plugin_host::services::store::store_version("browser", "rune.sitePermissions");
+        let perm_ver = super::poll_fast::site_permissions_version(self);
         if perm_ver != self.workspace_panes.browser.site_permissions_version {
             self.workspace_panes.browser.site_permissions_version = perm_ver;
             if self.persists() {

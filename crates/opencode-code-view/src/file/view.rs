@@ -10,11 +10,20 @@ use rune_kit::ScrollBar;
 use rune_kit::diff::Side;
 use opencode_ui::palette::Pal;
 
+use super::pose::PoseRoute;
 use super::state::{CodeDocState, Content, FileLineSelection};
 use crate::notes::{Handoff, LineNotes, LineRange};
 use crate::{CodeLook, EDGE_FADE, LINE_H, TraceHooks, expand_tabs};
 
 const INSTANT: Anim = Anim::INSTANT;
+/// Hard UTF-8 byte ceiling shaped per visual line in `code_col_base` so multi-megabyte minified
+/// single-line files never allocate ~80 MB in the text shaper. Oversized lines window around the
+/// active Find match when present; full raw lines stay untouched in `SourceLines` for gutter line
+/// selection copy, whole-line text `selection_copy`, and Find.
+const MAX_SHAPED_LINE_BYTES: usize = 4096;
+/// Line-count ceiling for exact bounded-window `content_width` measurement when a file contains
+/// lines exceeding `MAX_SHAPED_LINE_BYTES`.
+const EXACT_WIDTH_SCAN_MAX_LINES: usize = 512;
 
 type Get<S> = Rc<dyn Fn(&S) -> &CodeDocState>;
 type GetMut<S> = Rc<dyn Fn(&mut S) -> &mut CodeDocState>;
@@ -25,6 +34,7 @@ pub struct CodeViewer<S> {
     get_mut: GetMut<S>,
     notes: Option<Rc<dyn LineNotes<S>>>,
     trace: Option<TraceHooks>,
+    pose: PoseRoute,
 }
 
 impl<S: 'static> CodeViewer<S> {
@@ -43,6 +53,7 @@ impl<S: 'static> CodeViewer<S> {
             get_mut,
             notes: None,
             trace: None,
+            pose: PoseRoute::Baseline,
         }
     }
 
@@ -55,6 +66,16 @@ impl<S: 'static> CodeViewer<S> {
     /// Optional view/row build instrumentation hooks.
     pub fn trace(mut self, hooks: TraceHooks) -> Self {
         self.trace = Some(hooks);
+        self
+    }
+
+    /// Marks this viewer as the narrow Files source route of the `PoseOnly` scroll pilot, with
+    /// the host's layer for it while the host certifies this file as the window's one owner.
+    /// The layer attaches only while the document is eligible
+    /// (`CodeDocState::pose_scroll_eligible`) and its line comments are quiet
+    /// (`LineNotes::pose_quiet`); otherwise the view draws as before.
+    pub fn pose_scroll(mut self, layer: Option<rune::present::RetainedLayerId>) -> Self {
+        self.pose = PoseRoute::Pilot(layer);
         self
     }
 
@@ -92,7 +113,9 @@ impl<S: 'static> CodeViewer<S> {
         // Only attach `sticky_left(0.0)` to every visible gutter when horizontal scrolling can
         // actually occur; omitting it when content fits keeps visible lines `PaintKeep`-reusable.
         let sticky_x = !wrap && (h_over || !(st.text().len() <= 65_536 && st.text().is_ascii()));
-        let inner = Rc::new(Inner { look, pal: *p, v: self, sticky_x });
+        let path: Rc<str> = Rc::from(st.path());
+        let a11y_active = opencode_ui::style::a11y_active();
+        let inner = Rc::new(Inner { look, pal: *p, v: self, sticky_x, path, a11y_active });
         let rows_get = inner.v.get.clone();
         let rows_mut = inner.v.get_mut.clone();
         let mut list = col()
@@ -131,12 +154,22 @@ impl<S: 'static> CodeViewer<S> {
                 move |s: &S, b| key_get(s).band_key(b),
                 move |s: &S, b| build_inner.band(s, b),
             )
-            .virtual_rows_version(sticky_x);
+            .virtual_overscan(0.5, 0.25)
+            .virtual_rows_version((sticky_x, a11y_active, st.web_syntax_version()));
 
         let gutter_w = if wrap { 0.0 } else { inner.look.number_w(st.digits()) };
         let view_get = inner.v.get.clone();
         let view_mut = inner.v.get_mut.clone();
-        let root = wrap_scroll(root_key, scroll_key, wrap, gutter_w, p, bar, list, view_get, view_mut);
+        let pose = inner.v.pose.certify(st, || {
+            inner
+                .v
+                .notes
+                .as_ref()
+                .is_none_or(|n| n.pose_quiet(s, st.path()))
+        });
+        let root = wrap_scroll(
+            root_key, scroll_key, wrap, gutter_w, p, bar, list, view_get, view_mut, pose,
+        );
         match inner.v.notes.clone() {
             Some(notes) => root.on_pointer_move_local(move |s: &mut S, _, tx: &mut Tx| notes.pointer_moved(s, tx)),
             None => root,
@@ -201,8 +234,52 @@ fn non_text_view(st: &CodeDocState, look: &CodeLook, p: &Pal, root_key: &str) ->
     }
 }
 
+/// UTF-8 byte window `start..end` (at most `MAX_SHAPED_LINE_BYTES`) shaped for line `raw`,
+/// centered around the active Find match (or first match) when a match lies past byte 4,096.
+fn shaped_line_window(raw: &str, line_matches: &[(Range<usize>, bool)]) -> (usize, usize) {
+    if raw.len() <= MAX_SHAPED_LINE_BYTES {
+        return (0, raw.len());
+    }
+    let anchor = line_matches
+        .iter()
+        .find(|(_, active)| *active)
+        .or_else(|| line_matches.first())
+        .map(|(r, _)| r.start.min(raw.len()));
+    let half = MAX_SHAPED_LINE_BYTES / 2;
+    let raw_start = match anchor {
+        Some(at) if at >= half => at.saturating_sub(half).min(raw.len().saturating_sub(MAX_SHAPED_LINE_BYTES)),
+        _ => 0,
+    };
+    let start = raw.ceil_char_boundary(raw_start);
+    let end = raw.floor_char_boundary(start.saturating_add(MAX_SHAPED_LINE_BYTES).min(raw.len()));
+    let end = if end > start { end } else { raw.ceil_char_boundary((start + 1).min(raw.len())) };
+    (start, end)
+}
+
 fn content_width(look: &CodeLook, st: &CodeDocState) -> f32 {
-    look.number_w(st.digits()) + (st.columns() + 2) as f32 * look.adv
+    let raw_cols = st.columns();
+    let cols = if raw_cols <= MAX_SHAPED_LINE_BYTES as u32 {
+        raw_cols
+    } else if st.line_count() <= EXACT_WIDTH_SCAN_MAX_LINES {
+        let mut max_cols = 0u32;
+        for i in 0..st.line_count() {
+            let n = (i + 1) as u32;
+            let raw = st.line(n).unwrap_or("");
+            if raw.len() <= MAX_SHAPED_LINE_BYTES {
+                if raw.len().saturating_mul(crate::TAB as usize) > max_cols as usize {
+                    max_cols = max_cols.max(crate::visual_columns(raw));
+                }
+            } else {
+                let (s, e) = shaped_line_window(raw, st.line_matches(n));
+                let ellipses = u32::from(s > 0) + u32::from(e < raw.len());
+                max_cols = max_cols.max(crate::visual_columns(&raw[s..e]).saturating_add(ellipses));
+            }
+        }
+        max_cols
+    } else {
+        MAX_SHAPED_LINE_BYTES as u32 + 2
+    };
+    look.number_w(st.digits()) + (cols + 2) as f32 * look.adv
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -216,6 +293,7 @@ fn wrap_scroll<S: 'static>(
     list: El,
     get: Rc<dyn Fn(&S) -> &CodeDocState>,
     get_mut: Rc<dyn Fn(&mut S) -> &mut CodeDocState>,
+    pose: PoseRoute,
 ) -> El {
     let scroll = col()
         .key(scroll_key)
@@ -233,7 +311,14 @@ fn wrap_scroll<S: 'static>(
         })
         .scroll(ScrollSpec { stick_bottom: false });
     let scroll = if wrap {
-        scroll.child(list).scroll_bar_styled(bar)
+        // `El::retained_layer` goes on before `scroll_bar_styled` registers the native scroll
+        // chrome, as Files HTML's certified view does.
+        let scroll = scroll.child(list);
+        let scroll = match pose.spec() {
+            Some(spec) => scroll.retained_layer(spec),
+            None => scroll,
+        };
+        scroll.scroll_bar_styled(bar)
     } else {
         scroll
             .scroll_xy()
@@ -241,6 +326,9 @@ fn wrap_scroll<S: 'static>(
             .child(list)
             .scroll_bars_xy_styled(bar, bar.horizontal().track_offset(gutter_w, 0.0))
     };
+    if let PoseRoute::Pilot(_) = pose {
+        return super::pose::pilot_root(root_key, p.bg_base, scroll);
+    }
     // The rows on `background-stronger`, the panel's own background under them.
     col().key(root_key).w_full().grow(1.0).min_h(0.0).fill(p.bg_base).child(scroll)
 }
@@ -252,9 +340,25 @@ fn row_matches_hash(st: &CodeDocState, n: u32) -> u64 {
     h.finish()
 }
 
+const PREINTERNED_LINE_KEYS: usize = 1024;
+
+fn line_key_rc(n: u32) -> Rc<str> {
+    let idx = n as usize;
+    if idx == 0 || idx > PREINTERNED_LINE_KEYS {
+        return Rc::from(StackKey::line(n).as_str());
+    }
+    thread_local! {
+        static CACHE: Box<[Rc<str>]> = (1..=PREINTERNED_LINE_KEYS as u32)
+            .map(|i| Rc::from(StackKey::line(i).as_str()))
+            .collect();
+    }
+    CACHE.with(|table| Rc::clone(&table[idx - 1]))
+}
+
 fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: Color, sticky_x: bool) -> El {
     // Pierre's number cell, as a diff's: 2ch in, at least 3ch, 1ch after
     // (`--opencode-diffs-number-inset`, session-ui `pierre/index.ts:270-272`).
+    let num = StackKey::decimal(n);
     let mut gutter = row()
         .key("gutter")
         .w(l.number_w(st.digits()))
@@ -263,7 +367,7 @@ fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: 
         .pr(l.adv)
         .justify_end()
         .items_start()
-        .child(text(n.to_string()).font(l.mono).color(num_color));
+        .child(text(num.as_str()).font(l.mono).color(num_color));
     // Keep the opaque fill on all unwrapped gutters so row hover never flips across resize;
     // only attach `sticky_left(0.0)` when horizontal scrolling can actually occur.
     if !st.wrap() {
@@ -275,25 +379,173 @@ fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: 
     gutter
 }
 
+fn wrap_ellipses<T>(
+    shown: &str,
+    lead: bool,
+    trail: bool,
+    spans: &mut T,
+    on_lead: impl FnOnce(&mut T, u32),
+    on_trail: impl FnOnce(&mut T, usize, usize),
+) -> String {
+    let ell = '…'.len_utf8();
+    let mut buf = String::with_capacity(shown.len() + usize::from(lead) * ell + usize::from(trail) * ell);
+    if lead {
+        buf.push('…');
+        on_lead(spans, ell as u32);
+    }
+    buf.push_str(shown);
+    if trail {
+        let a = buf.len();
+        buf.push('…');
+        on_trail(spans, a, buf.len());
+    }
+    buf
+}
+
 fn code_col_base(l: &CodeLook, st: &CodeDocState, n: u32) -> El {
     let raw = st.line(n).unwrap_or("");
-    let match_bgs: Vec<(Range<usize>, Color)> = st
-        .line_matches(n)
-        .iter()
-        .map(|(r, active)| {
-            (r.clone(), if *active { l.active_match_bg } else { l.match_bg })
-        })
-        .collect();
-    let spans = l.spans(raw.len(), &st.highlights(n), &match_bgs, None);
-    let (shown, spans) = expand_tabs(raw, spans);
-    let mut code_txt = rich(shown, spans)
+    let line_matches = st.line_matches(n);
+    let (win_start, win_end) = shaped_line_window(raw, line_matches);
+    let lead_ell = win_start > 0;
+    let trail_ell = win_end < raw.len();
+    let truncated = lead_ell || trail_ell;
+    let shaped = &raw[win_start..win_end];
+    let cap = shaped.len();
+    let mut hl = st.highlights(n);
+    if truncated {
+        hl.retain_mut(|(r, _)| {
+            let a = r.start.max(win_start);
+            let b = r.end.min(win_end);
+            if a < b {
+                *r = (a - win_start)..(b - win_start);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    let src_key = StackKey::source_file(n);
+    let has_visible_matches = if truncated {
+        line_matches.iter().any(|(r, _)| r.start.max(win_start) < r.end.min(win_end))
+    } else {
+        !line_matches.is_empty()
+    };
+    let mut code_txt = if !has_visible_matches
+        && let Some(cspans) = l.color_spans(cap, &hl, &[], None)
+    {
+        let (shown, mut cspans) = crate::expand_tabs_color_cow(shaped, cspans);
+        if truncated {
+            let buf = wrap_ellipses(&shown, lead_ell, trail_ell, &mut cspans, |out, shift| {
+                for sp in out.iter_mut() {
+                    sp.start = sp.start.saturating_add(shift);
+                    sp.end = sp.end.saturating_add(shift);
+                }
+                out.insert(0, rune::ColorSpan::new(0, shift, l.faint));
+            }, |out, a, b| out.push(rune::ColorSpan::new(a as u32, b as u32, l.faint)));
+            text(buf).color_spans_shared(Rc::from(cspans))
+        } else if cspans.is_empty() {
+            text(shown)
+        } else {
+            text(shown).color_spans_shared(Rc::from(cspans))
+        }
+    } else {
+        let match_bgs: Vec<(Range<usize>, Color)> = line_matches
+            .iter()
+            .filter_map(|(r, active)| {
+                let a = if truncated { r.start.max(win_start) } else { r.start };
+                let b = if truncated { r.end.min(win_end) } else { r.end };
+                (a < b).then(|| ((a - win_start)..(b - win_start), if *active { l.active_match_bg } else { l.match_bg }))
+            })
+            .collect();
+        let spans = l.spans(cap, &hl, &match_bgs, None);
+        let (shown, mut spans) = expand_tabs(shaped, spans);
+        let buf = if truncated {
+            wrap_ellipses(&shown, lead_ell, trail_ell, &mut spans, |out, shift| {
+                for sp in out.iter_mut() {
+                    sp.start = sp.start.saturating_add(shift);
+                    sp.end = sp.end.saturating_add(shift);
+                }
+                out.insert(0, rune::Span { color: Some(l.faint), ..rune::Span::new(0, shift as usize) });
+            }, |out, a, b| out.push(rune::Span { color: Some(l.faint), ..rune::Span::new(a, b) }))
+        } else {
+            shown
+        };
+        rich(buf, spans)
+    };
+    code_txt = code_txt
         .font(l.mono)
         .color(l.plain)
         .selectable(true)
         .selection_color(l.selection)
-        .key(crate::notes::text_key(0, None, n));
+        .key(src_key.as_str());
     code_txt = if st.wrap() { code_txt.w_full().wrap_anywhere() } else { code_txt.single_line() };
-    col().grow(1.0).min_w(0.0).px(l.adv).child(code_txt)
+    let mut cell = col().grow(1.0).min_w(0.0).px(l.adv).child(code_txt);
+    if truncated {
+        // Whole-line text selection (e.g. triple-click + Copy) copies the full raw line via O(1)
+        // `Arc`-shared `SourceLines`; gutter selection also copies the full raw line.
+        let source = st.source.clone();
+        cell = cell.selection_copy(move |sel| {
+            let whole = sel.texts().iter().any(rune::SelectedText::is_selected)
+                && sel.texts().iter().all(|t| t.is_whole() || t.is_empty());
+            whole.then(|| source.line(n).unwrap_or("").to_owned())
+        });
+    }
+    cell
+}
+
+/// Fixed-capacity UTF-8 stack buffer (`<= 24` bytes, `Copy`) avoiding per-line heap `String`
+/// formatting for `"cr{lid}"`, `"cl{n}"`, decimal line numbers, and `"source:0:file:{n}"`.
+#[derive(Clone, Copy)]
+struct StackKey {
+    buf: [u8; 24],
+    len: u8,
+}
+
+impl StackKey {
+    fn row(lid: u32) -> Self {
+        use std::fmt::Write as _;
+        let mut key = Self { buf: [0; 24], len: 0 };
+        write!(key, "cr{lid}").ok();
+        key
+    }
+
+    fn line(n: u32) -> Self {
+        use std::fmt::Write as _;
+        let mut key = Self { buf: [0; 24], len: 0 };
+        write!(key, "cl{n}").ok();
+        key
+    }
+
+    fn decimal(n: u32) -> Self {
+        use std::fmt::Write as _;
+        let mut key = Self { buf: [0; 24], len: 0 };
+        write!(key, "{n}").ok();
+        key
+    }
+
+    fn source_file(n: u32) -> Self {
+        use std::fmt::Write as _;
+        let mut key = Self { buf: [0; 24], len: 0 };
+        write!(key, "source:0:file:{n}").ok();
+        key
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackKey {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let len = self.len as usize;
+        let bytes = s.as_bytes();
+        if bytes.len() > self.buf.len().saturating_sub(len) {
+            return Err(std::fmt::Error);
+        }
+        self.buf[len..len + bytes.len()].copy_from_slice(bytes);
+        self.len = (len + bytes.len()) as u8;
+        Ok(())
+    }
 }
 
 struct Inner<S> {
@@ -301,6 +553,8 @@ struct Inner<S> {
     pal: Pal,
     v: CodeViewer<S>,
     sticky_x: bool,
+    path: Rc<str>,
+    a11y_active: bool,
 }
 
 impl<S: 'static> Inner<S> {
@@ -310,38 +564,44 @@ impl<S: 'static> Inner<S> {
     /// No ring in the viewer (`packages/session-ui/src/components/file.css`): the keyboard's line
     /// shows as the pointer's does, by its fill.
     fn line_stop(&self, st: &CodeDocState, n: u32, cursor: bool, el: El) -> El {
-        let label = opencode_i18n::t!("rune.a11y.diff.line", line = n, code = st.line(n).unwrap_or("").trim());
         let get_mut = self.v.get_mut.clone();
         let notes = self.v.notes.clone();
-        let path = st.path().to_owned();
+        let path = self.path.clone();
         // File viewer takes focus on click for keyboard scroll/commenting and draws no ring,
         // without being a Tab stop (`packages/session-ui/src/components/file.tsx:904`, `opencode#65785`).
         let _ = cursor;
-        el.focusable(true)
+        let mut stopped = el
+            .focusable(true)
             .tab_index(-1)
             .focus_fill(self.look.hover)
             .no_focus_ring()
-            .role("listitem")
-            .label(label)
-            .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-                let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt);
-                let comment = plain && (ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("c")));
-                if comment && let Some(notes) = &notes {
-                    notes.plus(s, &path, None, n, tx);
-                    return true;
-                }
-                let st = get_mut(s);
-                // A line focused by a press is not the cursor's line yet, so it is not the viewer's
-                // Tab stop: Tab would leave from the old cursor line's place (Shift+Tab from a
-                // pressed line 2 landed on line 1). The cursor comes here first, then the key again.
-                if ev.key == rune::Key::Tab && st.cursor != n {
-                    st.cursor = n;
-                    tx.send_key(ev.clone());
-                    return true;
-                }
+            .role("listitem");
+        if self.a11y_active {
+            stopped = stopped.label(opencode_i18n::t!(
+                "rune.a11y.diff.line",
+                line = n,
+                code = st.line(n).unwrap_or("").trim()
+            ));
+        }
+        stopped.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt);
+            let comment = plain && (ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("c")));
+            if comment && let Some(notes) = &notes {
+                notes.plus(s, &path, None, n, tx);
+                return true;
+            }
+            let st = get_mut(s);
+            // A line focused by a press is not the cursor's line yet, so it is not the viewer's
+            // Tab stop: Tab would leave from the old cursor line's place (Shift+Tab from a
+            // pressed line 2 landed on line 1). The cursor comes here first, then the key again.
+            if ev.key == rune::Key::Tab && st.cursor != n {
                 st.cursor = n;
-                st.line_key(ev, tx)
-            })
+                tx.send_key(ev.clone());
+                return true;
+            }
+            st.cursor = n;
+            st.line_key(ev, tx)
+        })
     }
 
     fn band(&self, s: &S, b: usize) -> El {
@@ -367,39 +627,37 @@ impl<S: 'static> Inner<S> {
         // A commented line shows as selected (`[data-comment-selected]`, session-ui
         // `pierre/index.ts:180-196`).
         // Rows build as they lay out, from the state then: the comments are read here.
-        let notes_version = self.v.notes.as_ref().map_or(0, |notes| notes.version(s, st.path()));
-        let commented = self.v.notes.as_ref().is_some_and(|notes| notes.commented(s, st.path(), Side::New, n));
+        let notes_version = self.v.notes.as_ref().map_or(0, |notes| notes.version(s, &self.path));
+        let commented = self.v.notes.as_ref().is_some_and(|notes| notes.commented(s, &self.path, Side::New, n));
         let selected = st.selection().is_some_and(|sel| sel.contains(n)) || commented;
-        let quiet = self.v.notes.as_ref().is_some_and(|notes| notes.plus_quiet(s));
+        let quiet = self.v.notes.as_ref().is_some_and(|notes| notes.plus_quiet_on(s, &self.path));
         // Find lights rows by what each holds, so a key rebuilds only rows whose matches moved.
         let matches = row_matches_hash(st, n);
         let lid = st.line_id(n);
         let hl_hash = st.highlight_hash(n);
-        let row_memo_key = format!("cr{lid}");
-        let line_key = format!("cl{n}");
-        let height_key = line_key.clone();
-        let get_mut = self.v.get_mut.clone();
+        let row_memo_key = StackKey::row(lid);
         let cursor = st.cursor == n;
+        let hovered = st.hovered_line() == Some(n);
         memo(
             row_memo_key.as_str(),
             (
                 self.look.version,
-                st.path(),
+                &*self.path,
                 st.digits(),
-                st.wrap(),
-                self.sticky_x,
                 n,
                 hl_hash,
-                selected,
                 matches,
                 notes_version,
-                quiet,
-                cursor,
+                (st.wrap(), self.sticky_x, self.a11y_active, selected, quiet, cursor, hovered),
             ),
             || {
-                let line = self.line_row(st, n, hl_hash, matches, selected, quiet);
+                let line_key = line_key_rc(n);
+                let height_key = StackKey::line(n);
+                let get_mut = self.v.get_mut.clone();
+                let items = self.v.notes.as_ref().map_or_else(Vec::new, |notes| notes.annotations(s, &self.pal, &self.path, Side::New, n));
+                let show_plus = hovered || cursor || commented || !items.is_empty();
+                let line = self.line_row(st, n, hl_hash, matches, selected, quiet, show_plus);
                 let line = self.line_stop(st, n, cursor, line).key(line_key);
-                let items = self.v.notes.as_ref().map_or_else(Vec::new, |notes| notes.annotations(s, &self.pal, st.path(), Side::New, n));
                 let wrap_row = col().w_full().child(line);
                 let wrap_row = if items.is_empty() {
                     wrap_row
@@ -409,13 +667,14 @@ impl<S: 'static> Inner<S> {
                 // `CodeDocState::heights` is only read by line-number drag gestures (`drag_to_offset`),
                 // never during `view()`, so keep height updates `live_only`.
                 crate::report_height(wrap_row, move |s: &mut S, h| {
-                    let _ = get_mut(s).heights.record(&height_key, h);
+                    let _ = get_mut(s).heights.record(height_key.as_str(), h);
                     false
                 })
             },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn line_row(
         &self,
         st: &CodeDocState,
@@ -424,18 +683,19 @@ impl<S: 'static> Inner<S> {
         matches: u64,
         selected: bool,
         quiet: bool,
+        show_plus: bool,
     ) -> El {
         let l = &self.look;
         let fill = if selected { l.selected } else { l.bg };
         let num_color = if selected { l.selected_number } else { l.faint };
         let get_mut = self.v.get_mut.clone();
         let notes = self.v.notes.clone();
+        let drag_path = self.path.clone();
         let gutter = gutter_base(l, st, n, fill, num_color, self.sticky_x).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
             tx.instant();
             let st = get_mut(s);
             let before = st.selection();
             let unselect = st.unselecting();
-            let path = st.path().to_owned();
             let ended = match d.phase {
                 Phase::Down => {
                     st.press_line(n, tx.mods().shift);
@@ -457,22 +717,23 @@ impl<S: 'static> Inner<S> {
             let after = st.selection().map(file_range);
             let Some(notes) = &notes else { return };
             if let (true, Some(line)) = (ended, unselect) {
-                return notes.handoff(s, &path, Handoff::Unselected(file_range(line)), tx);
+                return notes.handoff(s, &drag_path, Handoff::Unselected(file_range(line)), tx);
             }
             if before.map(file_range) != after {
-                notes.handoff(s, &path, Handoff::Selected(after), tx);
+                notes.handoff(s, &drag_path, Handoff::Selected(after), tx);
             }
             if ended {
-                notes.handoff(s, &path, Handoff::Ended(after), tx);
+                notes.handoff(s, &drag_path, Handoff::Ended(after), tx);
             }
         });
 
         let code_col = memo(
             "code",
-            (l.version, st.wrap(), n, hl_hash, matches),
+            (l.version, &*self.path, st.wrap(), n, hl_hash, matches),
             || {
                 let notes = self.v.notes.clone();
                 let get_mut = self.v.get_mut.clone();
+                let tap_path = self.path.clone();
                 code_col_base(l, st, n).on_background_press(move |s: &mut S, tx: &mut Tx| {
                     if !tx.touch_tap() {
                         return;
@@ -481,12 +742,11 @@ impl<S: 'static> Inner<S> {
                     let before = st.selection().map(file_range);
                     st.click_code(n);
                     let after = st.selection().map(file_range);
-                    let path = st.path().to_owned();
                     if let Some(notes) = &notes {
                         if before != after {
-                            notes.handoff(s, &path, Handoff::Selected(after), tx);
+                            notes.handoff(s, &tap_path, Handoff::Selected(after), tx);
                         }
-                        notes.handoff(s, &path, Handoff::Ended(after), tx);
+                        notes.handoff(s, &tap_path, Handoff::Ended(after), tx);
                     }
                 })
             },
@@ -502,11 +762,26 @@ impl<S: 'static> Inner<S> {
             // The pointer's click, not a control: the keyboard selects and comments by the line's row.
             .child(code_col);
         if let Some(notes) = self.v.notes.as_ref().filter(|_| !quiet) {
-            let notes = notes.clone();
-            let path = st.path().to_owned();
-            line = line.hover_group().child(crate::notes::plus_button(&self.pal, l.number_w(st.digits()), opencode_i18n::t!("ui.lineComment.submit"), move |s: &mut S, tx: &mut Tx| {
-                notes.plus(s, &path, None, n, tx);
-            }));
+            let hover_mut = self.v.get_mut.clone();
+            line = line.hover_group().on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+                if hover_mut(s).set_hovered_line(n, inside) {
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+            });
+            if show_plus {
+                let notes = notes.clone();
+                let path = self.path.clone();
+                line = line.child(crate::notes::plus_button(
+                    &self.pal,
+                    l.number_w(st.digits()),
+                    opencode_i18n::t!("ui.lineComment.submit"),
+                    move |s: &mut S, tx: &mut Tx| {
+                        notes.plus(s, &path, None, n, tx);
+                    },
+                ));
+            }
         }
         // A selected line keeps its fill under the pointer, as session-ui sets it outright; and
         // a line redrawn under a still pointer has lost its hover until it moves.

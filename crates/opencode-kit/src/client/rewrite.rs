@@ -147,12 +147,17 @@ impl Server {
             // Already delivered or cancelled on the server: nothing left to reorder.
             return Ok(());
         };
-        let target = current[pos];
-        let mut ordered: Vec<&Value> = current.iter().enumerate().filter(|(k, _)| *k != pos).map(|(_, i)| *i).collect();
-        let insert_at = ordered
+        let insert_at = current
             .iter()
-            .rposition(|i| after.iter().any(|a| i["id"] == a.as_str()))
-            .map_or(0, |k| k + 1);
+            .enumerate()
+            .rev()
+            .find(|&(k, i)| k != pos && after.iter().any(|a| i["id"] == a.as_str()))
+            .map_or(0, |(k, _)| if k < pos { k + 1 } else { k });
+        if insert_at == pos {
+            return Ok(());
+        }
+        let mut ordered = current.clone();
+        let target = ordered.remove(pos);
         ordered.insert(insert_at, target);
         let Some(changed) = ordered.iter().enumerate().position(|(k, i)| i["id"] != current[k]["id"]) else {
             return Ok(());
@@ -217,13 +222,20 @@ impl Server {
         }
         // An edit cancels last first: the strip shows each original until it goes, so its copies
         // never show out of order.
-        let mut replaced: Vec<String> = current[changed..].iter().map(|i| id_of(i)).collect();
-        if replace.is_some() {
-            replaced.reverse();
-        }
-        for id in replaced {
+        let mut cancel = |item: &Value| -> Result<(), WireError> {
+            let id = id_of(item);
             self.cancel_inbox(session, &id)?;
             progress(Progress::Hidden(id));
+            Ok(())
+        };
+        if replace.is_some() {
+            for item in current[changed..].iter().rev() {
+                cancel(item)?;
+            }
+        } else {
+            for item in &current[changed..] {
+                cancel(item)?;
+            }
         }
         Ok(())
     }
@@ -338,7 +350,7 @@ pub fn is_composer_file(file: &Value) -> bool {
     if file.get("mention").is_none_or(Value::is_null) {
         return true;
     }
-    file["mime"].as_str().is_some_and(|m| m.starts_with("image/") || m == "application/pdf")
+    file["mime"].as_str().is_some_and(crate::model::Attachment::is_inline_media)
 }
 
 /// The text the queue shows and an edit loads (`queuedPromptText`).
@@ -347,6 +359,10 @@ pub fn queued_text(payload: &Value) -> String {
         Some(t) => t.to_owned(),
         None => payload["text"].as_str().unwrap_or_default().to_owned(),
     }
+}
+
+fn listed<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v[key].as_array().map_or(&[], Vec::as_slice)
 }
 
 /// The admission that replaces a queued prompt with what the composer holds (`editedPromptInput`,
@@ -366,8 +382,6 @@ pub fn edited_admission(_session: &str, payload: &Value, prompt: &Prompt) -> Val
         Some(json!({ "text": t, "start": start, "end": start + t.encode_utf16().count() }))
     };
     let mentioned = |v: &Value| v["mention"]["text"].as_str().is_none_or(|t| text.contains(t));
-    let empty = Vec::new();
-    let listed = |v: &Value, key: &str| -> Vec<Value> { v[key].as_array().unwrap_or(&empty).clone() };
     let merge = |key: &str, same: &dyn Fn(&Value, &Value) -> bool, out: &dyn Fn(&Value) -> Value| -> Vec<Value> {
         let typed = listed(&request, key);
         listed(payload, key)

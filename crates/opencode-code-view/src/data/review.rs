@@ -1,7 +1,9 @@
 //! Review panel data model: server & fixture diff loading, off-main-thread patch parsing,
 //! depth-first directory-first path sorting (`review/kinds.ts`), and file filtering.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_kit::client::Server;
@@ -85,15 +87,37 @@ pub struct ReviewFetchSpec {
     pub narrow_open: Vec<String>,
 }
 
-pub struct PreparedReview {
+/// Scope of a live review diff fetch: lightweight summary metadata or full diff hunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReviewFetchScope {
+    SummaryOnly,
+    Full,
+}
+
+/// Full worker-prepared diff payload, boxed inside [`PreparedDiffPayloads::Full`] so
+/// `SummaryOnly` payloads do not carry the stack size of [`PreparedDiffDoc`].
+pub struct PreparedFullPayloads {
     pub diffs: PreparedDiffDoc,
-    pub meta: Vec<ReviewFileMeta>,
+    pub narrow: Vec<(String, PreparedDiffDoc)>,
+}
+
+/// Whether a worker-prepared review carries only lightweight summary metadata or full diff hunks.
+pub enum PreparedDiffPayloads {
+    /// Summary-only load: zero `FileDiff`, `DiffDocState`, `PreparedDiff`, or `DiffSyntaxData`
+    /// allocations.
+    SummaryOnly,
+    /// Full diff hydration ready to install onto `SessionReview`.
+    Full(Box<PreparedFullPayloads>),
+}
+
+pub struct PreparedReview {
+    pub payloads: PreparedDiffPayloads,
+    pub meta: Vec<Arc<ReviewFileMeta>>,
     pub listed: Vec<String>,
-    pub tree: TreeModel<FileNode<ReviewFileMeta>>,
+    pub tree: TreeModel<FileNode<Arc<ReviewFileMeta>>>,
     pub folders: Vec<String>,
     pub count: usize,
     pub active_path: Option<String>,
-    pub narrow: Vec<(String, PreparedDiffDoc)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +142,7 @@ pub struct FetchedDiffs {
 
 /// The counted rows and the previewable files are different sets: Git returns one `dir/` row
 /// for an untracked folder, not every file below it (`review/model.ts`, `untracked: "folders"`).
+#[derive(Default)]
 pub struct ChangeList {
     pub files: Vec<FileDiff>,
     pub meta: Vec<ReviewFileMeta>,
@@ -128,36 +153,36 @@ pub struct ChangeList {
 
 impl ChangeList {
     pub fn read(v: Value) -> Self {
-        let rows = v["data"].as_array().or_else(|| v.as_array()).map_or(&[][..], Vec::as_slice);
-        let more = rows.iter().any(|r| r["more"] == true);
-        let folders = rows
-            .iter()
-            .filter(|r| r["more"] != true)
-            .filter_map(|r| r["file"].as_str())
-            .filter(|p| p.ends_with('/'))
-            .map(normalize_path)
-            .filter(|p| !p.is_empty())
-            .collect();
-        let (files, meta) = parse_diff_list(&v);
-        Self { files, meta, folders, count: rows.len() - usize::from(more), more }
+        super::diff_json::read_value_rows(&v)
+    }
+
+    /// Streams `/api/vcs/diff` or `/api/session/:id/diff` JSON bytes directly into a
+    /// [`ChangeList`] without building an intermediate `serde_json::Value` DOM. Unused fields
+    /// (such as raw `before`/`after` bodies) are skipped with zero heap allocations, and each
+    /// row's decoded patch string is dropped as soon as its [`FileDiff`] is built.
+    pub fn read_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        super::diff_json::read_json_bytes(bytes)
+    }
+
+    /// Streams `/api/vcs/diff` or `/api/session/:id/diff` JSON bytes into a summary-only
+    /// [`ChangeList`] (`files` stays empty): skips `"patch"` string allocation/parsing while
+    /// extracting `file`, `status`, `additions`, `deletions`, `folders`, `count`, and `more`
+    /// (falling back to zero-allocation raw-slice `+`/`-` counting when explicit counts are omitted).
+    pub fn read_json_bytes_summary_only(bytes: &[u8]) -> Result<Self, String> {
+        super::diff_json::read_json_bytes_summary_only(bytes)
     }
 }
-
 
 /// Depth-first file order with directories before sibling files (`review/kinds.ts::sortReviewPaths`).
 pub fn sort_review_paths(paths: &[String]) -> Vec<String> {
     opencode_search::file_rank::sort_review_paths_with(paths, rune::text::compare_names)
 }
 
-/// Parses one `FileDiff.Info` JSON entry from `/api/vcs/diff` or `/api/session/:id/diff`.
-pub fn parse_diff_entry(v: &Value) -> Option<FileDiff> {
-    let raw_file = v["file"].as_str()?;
+pub(super) fn parse_diff_fields(raw_file: &str, status_str: &str, patch: &str) -> Option<FileDiff> {
     let file = normalize_path(raw_file);
     if file.is_empty() {
         return None;
     }
-    let status_str = v["status"].as_str().unwrap_or("modified");
-    let patch = v["patch"].as_str().unwrap_or("");
     let trimmed = patch.trim_start();
     let fold_full = full_context_header(patch);
     let parse_one = |p: &str| {
@@ -170,16 +195,8 @@ pub fn parse_diff_entry(v: &Value) -> Option<FileDiff> {
         .next()
     };
     let parsed = if trimmed.starts_with("@@ ") {
-        let old_hdr = if status_str == "added" {
-            "/dev/null".to_owned()
-        } else {
-            format!("a/{file}")
-        };
-        let new_hdr = if status_str == "deleted" {
-            "/dev/null".to_owned()
-        } else {
-            format!("b/{file}")
-        };
+        let old_hdr = if status_str == "added" { Cow::Borrowed("/dev/null") } else { Cow::Owned(format!("a/{file}")) };
+        let new_hdr = if status_str == "deleted" { Cow::Borrowed("/dev/null") } else { Cow::Owned(format!("b/{file}")) };
         let full = format!("--- {old_hdr}\n+++ {new_hdr}\n{patch}");
         parse_one(&full)
     } else {
@@ -218,6 +235,14 @@ pub fn parse_diff_entry(v: &Value) -> Option<FileDiff> {
     Some(FileDiff::between(old_p, new_p, "", ""))
 }
 
+/// Parses one `FileDiff.Info` JSON entry from `/api/vcs/diff` or `/api/session/:id/diff`.
+pub fn parse_diff_entry(v: &Value) -> Option<FileDiff> {
+    let raw_file = v["file"].as_str()?;
+    let status_str = v["status"].as_str().unwrap_or("modified");
+    let patch = v["patch"].as_str().unwrap_or("");
+    parse_diff_fields(raw_file, status_str, patch)
+}
+
 /// Unchanged lines kept around each change when a whole-file patch folds, as Desktop's review
 /// splits one (`hunkContext` in session-ui's `session-diff.ts`).
 const REVIEW_CONTEXT: u32 = 4;
@@ -233,47 +258,8 @@ fn full_context_header(patch: &str) -> bool {
 }
 
 pub fn parse_diff_list(v: &Value) -> (Vec<FileDiff>, Vec<ReviewFileMeta>) {
-    let arr = v["data"].as_array().or_else(|| v.as_array());
-    let Some(items) = arr else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut by_path: HashMap<String, (FileDiff, ReviewFileMeta)> = HashMap::new();
-    let mut raw_paths = Vec::with_capacity(items.len());
-    for item in items {
-        if item["more"] == true || item["file"].as_str().is_some_and(|p| p.ends_with('/')) {
-            continue;
-        }
-        let Some(fd) = parse_diff_entry(item) else { continue };
-        let path = fd.path().to_owned();
-        if path.is_empty() || by_path.contains_key(&path) {
-            continue;
-        }
-        let additions = item["additions"]
-            .as_u64()
-            .map_or_else(|| fd.additions() as u32, |n| n as u32);
-        let deletions = item["deletions"]
-            .as_u64()
-            .map_or_else(|| fd.deletions() as u32, |n| n as u32);
-        let meta = ReviewFileMeta {
-            path: path.clone(),
-            status: fd.status,
-            additions,
-            deletions,
-            listed: raw_paths.len(),
-        };
-        raw_paths.push(path.clone());
-        by_path.insert(path, (fd, meta));
-    }
-    let sorted = sort_review_paths(&raw_paths);
-    let mut files = Vec::with_capacity(sorted.len());
-    let mut metas = Vec::with_capacity(sorted.len());
-    for p in sorted {
-        if let Some((fd, meta)) = by_path.remove(&p) {
-            files.push(fd);
-            metas.push(meta);
-        }
-    }
-    (files, metas)
+    let list = super::diff_json::read_value_rows(v);
+    (list.files, list.meta)
 }
 
 /// The changed files' paths in the order the server listed them (newest change first).
@@ -290,12 +276,12 @@ pub fn listed_paths(v: &Value) -> Vec<String> {
 /// Builds the change tree with every folder open except those in `collapsed`, so a refetch keeps
 /// the folders the user closed (`collapsed_folders` of the old tree).
 pub fn build_change_tree(
-    metas: &[ReviewFileMeta],
+    metas: &[Arc<ReviewFileMeta>],
     collapsed: &HashSet<String>,
-) -> TreeModel<FileNode<ReviewFileMeta>> {
+) -> TreeModel<FileNode<Arc<ReviewFileMeta>>> {
     let mut tree = FileTree::new()
         .compact_folders(false)
-        .build(metas.iter().map(|m| (m.path.as_str(), m.clone())));
+        .build(metas.iter().map(|m| (m.path.as_str(), Arc::clone(m))));
     tree.expand_all();
     for id in collapsed {
         tree.set_expanded(id, false);
@@ -384,22 +370,30 @@ pub fn fetch_live_vcs(server: &Server, directory: &str) -> Option<FetchedVcs> {
     // or resolved `/api/location` `project.vcs` says whether the folder (including a cold Git
     // worktree outside `project.canonical`) has version control
     // (`packages/gui-plugins/src/review/model.ts:229-231`).
-    let known_vcs = opencode_kit::project::directory_vcs(directory).or_else(|| {
+    let scope = server.project_scope();
+    let known_vcs = opencode_kit::project::with_project_scope(scope, || {
+        opencode_kit::project::directory_vcs(directory)
+    })
+    .or_else(|| {
         if provider.is_some() || branch_current.is_some() {
             return Some(true);
         }
+        // Never hold `with_project_scope` across `server.get`, which may suspend on `wasm32` fibers.
         let loc_val = server.get(&format!("/api/location?{loc}")).ok()?;
         let data = loc_val.get("data").unwrap_or(&loc_val);
         let project = &data["project"];
-        let has_vcs = project["vcs"].as_str().is_some_and(|v| !v.is_empty())
-            || project["canonical"]
-                .as_str()
-                .and_then(opencode_kit::project::directory_vcs)
-                .unwrap_or(false)
-            || project["id"]
-                .as_str()
-                .is_some_and(opencode_kit::project::project_git);
-        opencode_kit::project::record_directory_vcs(directory, has_vcs);
+        let has_vcs = opencode_kit::project::with_project_scope(scope, || {
+            let has_vcs = project["vcs"].as_str().is_some_and(|v| !v.is_empty())
+                || project["canonical"]
+                    .as_str()
+                    .and_then(opencode_kit::project::directory_vcs)
+                    .unwrap_or(false)
+                || project["id"]
+                    .as_str()
+                    .is_some_and(opencode_kit::project::project_git);
+            opencode_kit::project::record_directory_vcs(directory, has_vcs);
+            has_vcs
+        });
         Some(has_vcs)
     });
     let lacks_provider = provider.is_none()
@@ -411,22 +405,41 @@ pub fn fetch_live_vcs(server: &Server, directory: &str) -> Option<FetchedVcs> {
 /// Matches `REVIEW_DIFF_TIMEOUT_MS = 30_000` (`packages/gui-plugins/src/review/model.ts`).
 const REVIEW_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Fetches and prepares only lightweight summary metadata (`meta`, `listed`, `tree`, `folders`,
+/// `count`) without decoding patches or allocating `Vec<FileDiff>`, `DiffDocState`,
+/// `PreparedDiff`, or `DiffSyntaxData`.
+pub fn fetch_live_summary_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDiffs {
+    fetch_live_review(server, spec, ReviewFetchScope::SummaryOnly)
+}
+
 /// Fetches and prepares only the diff list (`/api/vcs/diff` or `/api/session/:id/diff`),
-/// without blocking on `/api/vcs`.
+/// without blocking on `/api/vcs` or materializing an intermediate `serde_json::Value` DOM.
 pub fn fetch_live_diff_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDiffs {
+    fetch_live_review(server, spec, ReviewFetchScope::Full)
+}
+
+fn fetch_live_review(server: &Server, spec: ReviewFetchSpec, scope: ReviewFetchScope) -> FetchedDiffs {
     let loc = format!("location%5Bdirectory%5D={}", encode_uri_component(&spec.directory));
-    let raw_diff = match spec.mode {
-        ChangeMode::Turn => server.get_within(&format!("/api/session/{}/diff", encode_uri_component(&spec.session_id)), REVIEW_DIFF_TIMEOUT),
-        ChangeMode::Branch => server.get_within(&format!("/api/vcs/diff?{loc}&mode=branch&untracked=folders"), REVIEW_DIFF_TIMEOUT),
-        ChangeMode::Git => server.get_within(&format!("/api/vcs/diff?{loc}&mode=working&untracked=folders"), REVIEW_DIFF_TIMEOUT),
+    let url = match spec.mode {
+        ChangeMode::Turn => format!("/api/session/{}/diff", encode_uri_component(&spec.session_id)),
+        ChangeMode::Branch => format!("/api/vcs/diff?{loc}&mode=branch&untracked=folders"),
+        ChangeMode::Git => format!("/api/vcs/diff?{loc}&mode=working&untracked=folders"),
+    };
+    let raw_diff = match scope {
+        ReviewFetchScope::SummaryOnly => {
+            server.get_json_within_with(&url, REVIEW_DIFF_TIMEOUT, ChangeList::read_json_bytes_summary_only)
+        }
+        ReviewFetchScope::Full => {
+            server.get_json_within_with(&url, REVIEW_DIFF_TIMEOUT, ChangeList::read_json_bytes)
+        }
     };
 
-    let changes = raw_diff.map(|v| {
-        let parsed = ChangeList::read(v);
-        let mut by_server: Vec<_> = parsed.meta.iter().collect();
+    let changes = raw_diff.map(|parsed| {
+        let meta: Vec<Arc<ReviewFileMeta>> = parsed.meta.into_iter().map(Arc::new).collect();
+        let mut by_server: Vec<_> = meta.iter().collect();
         by_server.sort_unstable_by_key(|m| m.listed);
         let listed: Vec<String> = by_server.into_iter().map(|m| m.path.clone()).collect();
-        let mut tree = build_change_tree(&parsed.meta, &spec.collapsed);
+        let mut tree = build_change_tree(&meta, &spec.collapsed);
         insert_folder_nodes(&mut tree, parsed.folders.iter().map(String::as_str));
         let active_path = spec
             .active_path
@@ -435,23 +448,33 @@ pub fn fetch_live_diff_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDi
         if let Some(p) = &active_path {
             tree.select(p);
         }
-        let narrow = prepare_narrow_paths(&spec.narrow_open, &parsed.files);
-        let diffs = DiffDocState::prepared(
-            parsed.files,
-            spec.diff_mode,
-            spec.expand_mode,
-            active_path.as_deref(),
-            spec.find_query,
-        );
+        let payloads = match scope {
+            ReviewFetchScope::SummaryOnly => PreparedDiffPayloads::SummaryOnly,
+            ReviewFetchScope::Full => {
+                let narrow = prepare_narrow_paths(&spec.narrow_open, &parsed.files);
+                let deferred_cap = match spec.mode {
+                    ChangeMode::Git => crate::diff::highlight::MAX_DEFERRED_FULL_TEXT_BYTES,
+                    ChangeMode::Branch | ChangeMode::Turn => crate::diff::highlight::MAX_FULL_TEXT_BYTES,
+                };
+                let diffs = DiffDocState::prepared_with_deferred_cap(
+                    parsed.files,
+                    spec.diff_mode,
+                    spec.expand_mode,
+                    active_path.as_deref(),
+                    spec.find_query,
+                    deferred_cap,
+                );
+                PreparedDiffPayloads::Full(Box::new(PreparedFullPayloads { diffs, narrow }))
+            }
+        };
         PreparedReview {
-            diffs,
-            meta: parsed.meta,
+            payloads,
+            meta,
             listed,
             tree,
             folders: parsed.folders,
             count: parsed.count,
             active_path,
-            narrow,
         }
     });
 

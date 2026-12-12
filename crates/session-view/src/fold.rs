@@ -8,6 +8,7 @@
 
 use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
+use rustc_hash::FxHashMap;
 
 use crate::TimelineHost;
 use crate::focus::FocusExt;
@@ -56,9 +57,8 @@ fn clamped_viewport_bits(r: [f32; 4]) -> u32 {
     r[2].clamp(0.0, default_viewport()).to_bits()
 }
 
-/// Reads `f` from the held `"timeline"` growth stack (`.hold_landing_width()`) so opening or
-/// closing a side panel resolves the landing wrap width on Frame 0 instead of an outer pane frame;
-/// falls back to `timeline_frame` or `scroll-{session}` before `"timeline"` first lays out.
+/// Read the same width the timeline wraps at as the split moves. Fall back to the
+/// outer frame or `scroll-{session}` before the growth stack first lays out.
 fn read_timeline_width<S: TimelineHost, T: PartialEq + 'static>(
     s: &S,
     session: &str,
@@ -71,8 +71,7 @@ fn read_timeline_width<S: TimelineHost, T: PartialEq + 'static>(
 }
 
 /// Timeline viewport width for prompt folding (clamped to the content column so wide window
-/// resizes don't invalidate row memos). Reads the persistent held `"timeline"` stack so tab
-/// switches and side-panel springs use the landing width without per-session cache misses.
+/// resizes don't invalidate row memos).
 pub fn viewport<S: TimelineHost>(s: &S, session: &str) -> f32 {
     let v = s
         .fold_user_messages()
@@ -189,7 +188,7 @@ impl FoldMask {
 
 #[derive(Debug, Default)]
 pub(crate) struct FoldMaskStore {
-    entries: std::collections::HashMap<String, FoldMask>,
+    entries: FxHashMap<String, FoldMask>,
     next_seq: u64,
 }
 
@@ -253,6 +252,62 @@ impl FoldMaskStore {
         });
     }
 
+    pub(crate) fn has_prunable_settled(
+        &self,
+        disclosures: &std::collections::HashMap<String, crate::disclosure::Disclosure>,
+        keep_owner: impl Fn(&str) -> bool,
+    ) -> bool {
+        let len = self.entries.len();
+        let cap = self.entries.capacity();
+        if (len == 0 && cap > 0) || cap > len.max(16).saturating_mul(2) {
+            return true;
+        }
+        self.entries.keys().any(|k| {
+            matches!(
+                disclosures.get(k.as_str()),
+                None | Some(crate::disclosure::Disclosure::Shut)
+            ) && !keep_owner(k)
+        })
+    }
+
+    pub(crate) fn prune_settled(
+        &mut self,
+        disclosures: &std::collections::HashMap<String, crate::disclosure::Disclosure>,
+        keep_owner: impl Fn(&str) -> bool,
+    ) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|k, entry| {
+            let active = !matches!(
+                disclosures.get(k.as_str()),
+                None | Some(crate::disclosure::Disclosure::Shut)
+            );
+            let keep = active || keep_owner(k);
+            if !keep {
+                entry.snap_shut();
+            }
+            keep
+        });
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+        } else if self.entries.capacity() > self.entries.len().max(16).saturating_mul(2) {
+            let len = self.entries.len();
+            self.entries.shrink_to(len);
+        }
+        self.entries.len() != before
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let table = self
+            .entries
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<FoldMask>() + 1);
+        self.entries
+            .keys()
+            .fold(table, |acc, k| acc.saturating_add(k.capacity()))
+    }
+
     pub(crate) fn clear(&mut self) {
         for entry in self.entries.values() {
             entry.snap_shut();
@@ -266,7 +321,7 @@ pub const KEY_PREFIX: &str = "user-expanded:";
 
 /// The `expanded` key of an opened prompt, Desktop's disclosure key.
 pub fn key(id: &str) -> String {
-    format!("{KEY_PREFIX}{id}")
+    [KEY_PREFIX, id].concat()
 }
 
 /// The width a prompt's words wrap at in a timeline viewport `viewport` points wide: the row is

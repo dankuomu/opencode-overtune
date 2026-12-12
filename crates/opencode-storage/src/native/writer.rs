@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,10 @@ use indexmap::IndexMap;
 use rune_core::machine::{Attempt, Seq};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use super::import::{self, Deferred};
+use super::import::Deferred;
 use super::sql;
 use crate::cache::{Cache, OutboxCache};
-use crate::machine::draft_gc::{self, DraftGcEvent, DraftGcState, STARTUP_COLLECT_DELAY_MS};
+use crate::machine::draft_gc::{self, DraftGcEvent, DraftGcState};
 use crate::machine::write_behind::{self as wb, WriteBehindEffect, WriteBehindEvent, WriteBehindState};
 use crate::outbox;
 use crate::{Cmd, FlushReason, FlushReport, Loaded, StorageError, WindowFrame};
@@ -28,22 +28,25 @@ use crate::{Cmd, FlushReason, FlushReport, Loaded, StorageError, WindowFrame};
 mod durability;
 mod reserve;
 mod rows;
+mod run_loop;
 pub(in crate::native) mod stats;
 use durability::{SYNCED, UNSYNCED, Wal, WalEvent, WalFile};
 pub(crate) use reserve::OpenJournal;
 use reserve::{Reservation, ReserveStep};
-use rows::{apply, cmd_name, note, settled, slow};
+use rows::{apply, note, settled};
 
 pub(crate) enum Msg {
     /// Commands are in the queue (`super::Queue`).
     Wake,
     Flush { reason: FlushReason, started: Instant, reply: SyncSender<FlushReport> },
     FirstFrame { done: Option<Loaded> },
-    Stop,
+    Stop { reason: FlushReason },
 }
 
 type StateKey = (String, String);
 type Value = Option<Arc<str>>;
+/// A state row's value and dirty write generation (0 unless tracked for lazy plugin eviction).
+type StateValue = (Value, u64);
 /// A document's text, draft journal revision (0: none), and dirty write generation.
 type DocValue = (Value, u64, u64);
 type PreviewKey = (String, String);
@@ -54,7 +57,7 @@ pub(crate) type CacheEntry = (i64, Arc<[u8]>);
 
 /// A write batch a buffer's machine asked for, tagged with the buffer.
 enum Batch {
-    State(Attempt, IndexMap<StateKey, Value>),
+    State(Attempt, IndexMap<StateKey, StateValue>),
     Docs(Attempt, IndexMap<String, DocValue>),
     Windows(Attempt, IndexMap<String, Option<WindowFrame>>),
     Previews(Attempt, IndexMap<PreviewKey, Option<Preview>>),
@@ -88,47 +91,6 @@ const DOCS_MS: u64 = 5_000;
 const WINDOWS_MS: u64 = 2_000;
 const PREVIEWS_MS: u64 = 5_000;
 const CACHES_MS: u64 = 5_000;
-/// Quiet delay before running background FTS5 indexing after a commit dirties a draft or copy;
-/// an active search query promotes `Cooling` to `Pending` immediately.
-const SEARCH_INDEX_DELAY: Duration = Duration::from_secs(45);
-/// Idle grace period before `opencode-storage` releases SQLite's page cache (`PRAGMA shrink_memory`)
-/// and drains its thread-local allocator heap via `rune_core::task::idle()`.
-const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
-/// Minimum interval between consecutive `rune_core::task::idle()` runs on `opencode-storage`.
-const IDLE_COLLECT_MIN_GAP: Duration = Duration::from_secs(30);
-
-/// Explicit state machine tracking whether `opencode-storage` has done work since its last idle
-/// thread-heap collection (with a `30 s` minimum gap matching `rune_core::task::Tidy`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IdleHeap {
-    Clean { last: Option<Instant> },
-    Dirty { last: Option<Instant> },
-    Cooling { last: Option<Instant>, deadline: Instant },
-}
-
-enum IdleHeapEvent { Work, Idle { now: Instant } }
-enum IdleHeapStep { None, WaitUntil(Instant), Collect }
-
-fn step_idle_heap(state: &mut IdleHeap, event: IdleHeapEvent) -> IdleHeapStep {
-    match (*state, event) {
-        (IdleHeap::Clean { last } | IdleHeap::Dirty { last } | IdleHeap::Cooling { last, .. }, IdleHeapEvent::Work) => {
-            *state = IdleHeap::Dirty { last };
-            IdleHeapStep::None
-        }
-        (IdleHeap::Dirty { last }, IdleHeapEvent::Idle { now }) => {
-            let quiet = now + IDLE_COLLECT_DELAY;
-            let deadline = last.map_or(quiet, |prev| (prev + IDLE_COLLECT_MIN_GAP).max(quiet));
-            *state = IdleHeap::Cooling { last, deadline };
-            IdleHeapStep::WaitUntil(deadline)
-        }
-        (IdleHeap::Cooling { deadline, .. }, IdleHeapEvent::Idle { now }) if now >= deadline => {
-            *state = IdleHeap::Clean { last: Some(now) };
-            IdleHeapStep::Collect
-        }
-        (IdleHeap::Cooling { deadline, .. }, IdleHeapEvent::Idle { .. }) => IdleHeapStep::WaitUntil(deadline),
-        (IdleHeap::Clean { .. }, IdleHeapEvent::Idle { .. }) => IdleHeapStep::None,
-    }
-}
 
 /// A timer a machine armed: its attempt and when it's due.
 type Armed = Option<(Attempt, Instant)>;
@@ -143,7 +105,7 @@ pub(crate) struct Writer {
     search_cache: super::search::index::IndexCache,
     clock: fn() -> i64,
     seq: Seq,
-    state: WriteBehindState<StateKey, Value>,
+    state: WriteBehindState<StateKey, StateValue>,
     docs: WriteBehindState<String, DocValue>,
     windows: WriteBehindState<String, Option<WindowFrame>>,
     previews: WriteBehindState<PreviewKey, Option<Preview>>,
@@ -162,6 +124,7 @@ pub(crate) struct Writer {
     stamp: Stamp,
     tracer: stats::Tracer,
     sqlite_bytes: Arc<AtomicUsize>,
+    pending_handoff: Option<(std::path::PathBuf, Vec<u8>, u64, u64)>,
 }
 
 /// Whether the stored boot record may still carry the header's generation, which is what a raw
@@ -219,6 +182,7 @@ impl Writer {
             gc: DraftGcState::Closed, wal: Wal::Clean,
             timers: HashMap::new(), touched: HashMap::new(), written: 0,
             wal_file: WalFile::Unopened, stamp: Stamp::Carried, tracer: stats::Tracer::new(),
+            pending_handoff: None,
         };
         if wal_dirty || boot_stale {
             writer.wal_event(WalEvent::OpenedDirty { boot_stale, now: Instant::now() });
@@ -228,200 +192,9 @@ impl Writer {
 
     /// The WAL holds frames to checkpoint (quit has work even with nothing queued).
     pub(crate) fn wal_dirty(&self) -> bool { !self.wal.is_clean() }
+    /// Marks the on-disk boot record behind the WAL so the next clean quit rebuilds it.
+    pub(crate) fn mark_boot_stale(&mut self) { self.wal_event(WalEvent::BootStale); }
     pub(super) fn sqlite_bytes_handle(&self) -> Arc<AtomicUsize> { self.sqlite_bytes.clone() }
-
-    pub(crate) fn run(mut self, rx: Receiver<Msg>, queue: super::SharedQueue, urgent: Arc<std::sync::atomic::AtomicU64>) {
-        let (gc, effects) = draft_gc::initial(&mut self.seq, (self.clock)(), STARTUP_COLLECT_DELAY_MS);
-        self.gc = gc;
-        self.gc_effects(effects);
-        let mut idle_heap = IdleHeap::Clean { last: None };
-        loop {
-            // Take what's queued, then say whether a buffer's timer will wake this thread: until
-            // it does, coalesced writes are queued without a wake.
-            loop {
-                let armed = self.buffer_armed();
-                if !self.drain_queued(&queue, Some(armed), &mut idle_heap, true) {
-                    break;
-                }
-            }
-            let admitted = urgent.load(std::sync::atomic::Ordering::Acquire);
-            let msg = match rx.try_recv() {
-                Ok(m) => Ok(m),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    let query = {
-                        let mut q = super::lock_queue(&queue);
-                        if !q.cmds.is_empty() { continue }
-                        if matches!(self.search, super::search::State::BeforeFrame) { None } else { q.queries.pop() }
-                    };
-                    if let Some(query) = query {
-                        let _ = step_idle_heap(&mut idle_heap, IdleHeapEvent::Work);
-                        if matches!(self.search, super::search::State::Ready(super::search::Work::Cooling)) {
-                            self.search.promote();
-                            self.timers.insert("search", None);
-                        }
-                        match &self.search {
-                            super::search::State::Ready(_) => {
-                                use super::search::query::Completion;
-                                match query.run(&mut self.conn, &urgent, admitted, self.search.has_work()) {
-                                    Completion::Done => {},
-                                    Completion::Yield(q) => super::lock_queue(&queue).queries.replace(q),
-                                    Completion::AwaitIndex(q) => super::lock_queue(&queue).queries.wait(q),
-                                }
-                            }
-                            super::search::State::Unavailable(why) => query.unavailable(why.clone()),
-                            super::search::State::BeforeFrame => unreachable!(),
-                        }
-                        let _ = self.fire_due();
-                        continue;
-                    }
-                    if matches!(self.search, super::search::State::Ready(super::search::Work::Pending)) {
-                        use super::search::index::Step;
-                        let _ = step_idle_heap(&mut idle_heap, IdleHeapEvent::Work);
-                        // Derived data: unsynced like every commit here (`commit`).
-                        let stepped = with_unsynced(&mut self.conn, |c| super::search::index::step(c, &urgent, &mut self.search_cache));
-                        match stepped {
-                            Ok(Step::Done { key, work_us, commit_us }) => {
-                                stats::record_search_tx();
-                                self.wal_unsynced(false);
-                                if work_us + commit_us >= 250_000 {
-                                    eprintln!("opencode-storage: indexing {key:?} for search took {work_us} us, its commit {commit_us} us");
-                                }
-                                let _ = self.fire_due();
-                                continue;
-                            }
-                            Ok(Step::Yielded) => continue,
-                            Ok(Step::Empty) => {
-                                self.search = super::search::State::Ready(super::search::Work::Drained);
-                                self.conn.execute_batch("PRAGMA shrink_memory").ok();
-                            }
-                            Err(e) => self.search = super::search::State::Unavailable(e.to_string()),
-                        }
-                        // A still-open query whose answer was partial gets a final answer (or
-                        // unavailable) without a timer, another keystroke or one wake per row.
-                        if super::lock_queue(&queue).queries.indexing_finished() { continue; }
-                    }
-                    let now = Instant::now();
-                    let idle_due = match step_idle_heap(&mut idle_heap, IdleHeapEvent::Idle { now }) {
-                        IdleHeapStep::Collect => {
-                            rows::shrink_memory(&self.conn, &self.sqlite_bytes);
-                            rune_core::task::idle();
-                            None
-                        }
-                        IdleHeapStep::WaitUntil(due) => Some(due),
-                        IdleHeapStep::None => None,
-                    };
-                    let timer_due = self.timers.values().filter_map(|t| t.map(|(_, due)| due)).min();
-                    match (timer_due, idle_due) {
-                        (Some(a), Some(b)) => rx.recv_timeout(a.min(b).saturating_duration_since(Instant::now())),
-                        (Some(due), None) | (None, Some(due)) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
-                        (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                    }
-                }
-            };
-            // Commands made before the message (a flush, the first frame, a stop) come first.
-            self.drain_queued(&queue, None, &mut idle_heap, false);
-            match msg {
-                Ok(Msg::Wake) => {}
-                Ok(Msg::Flush { reason, started, reply }) => {
-                    let _ = step_idle_heap(&mut idle_heap, IdleHeapEvent::Work);
-                    rune_core::marks::mark("writer.flush");
-                    let report = self.flush(reason, started);
-                    reply.send(report).ok();
-                    rune_core::marks::mark("writer.flushed");
-                }
-                Ok(Msg::FirstFrame { done }) => {
-                    let _ = step_idle_heap(&mut idle_heap, IdleHeapEvent::Work);
-                    let t = Instant::now();
-                    self.first_frame(done);
-                    slow("the work that waited for the first frame", t);
-                }
-                Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                    rune_core::marks::mark("writer.stop");
-                    self.reserve_stopped();
-                    self.flush(FlushReason::Quit, Instant::now());
-                    self.repage();
-                    self.close_machines();
-                    if self.tracer.is_enabled() {
-                        let wal_bytes = self.wal_file.len(&self.conn);
-                        self.tracer.report_final(wal_bytes);
-                    }
-                    rune_core::marks::mark("writer.stopped");
-                    return;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            if self.fire_due() {
-                let _ = step_idle_heap(&mut idle_heap, IdleHeapEvent::Work);
-            }
-        }
-    }
-
-    /// The write-behind buffers whose timer is armed (it wakes this thread, which takes the queue).
-    fn buffer_armed(&self) -> u8 {
-        [("state", crate::BUFFER_STATE), ("docs", crate::BUFFER_DOCS), ("windows", crate::BUFFER_WINDOWS), ("previews", crate::BUFFER_PREVIEWS), ("caches", crate::BUFFER_CACHES)]
-            .iter()
-            .filter(|(n, _)| self.timers.get(n).is_some_and(Option::is_some))
-            .fold(0, |m, (_, b)| m | b)
-    }
-
-    fn fire_due(&mut self) -> bool {
-        let now = Instant::now();
-        let due: Vec<(&'static str, Attempt)> = self.timers.iter().filter_map(|(n, t)| t.filter(|(_, d)| *d <= now).map(|(a, _)| (*n, a))).collect();
-        let fired = !due.is_empty();
-        for (name, attempt) in due {
-            let t = Instant::now();
-            self.fire(name, attempt);
-            slow(name, t);
-        }
-        fired
-    }
-
-    fn fire(&mut self, name: &'static str, attempt: Attempt) {
-        self.timers.insert(name, None);
-        match name {
-            "state" => self.state_event(WriteBehindEvent::TimerFired { attempt }),
-            "docs" => self.docs_event(WriteBehindEvent::TimerFired { attempt }),
-            "windows" => self.windows_event(WriteBehindEvent::TimerFired { attempt }),
-            "previews" => self.previews_event(WriteBehindEvent::TimerFired { attempt }),
-            "caches" => self.caches_event(WriteBehindEvent::TimerFired { attempt }),
-            "gc" => self.step_gc(DraftGcEvent::TimerFired { attempt, at_ms: (self.clock)() }),
-            "reserve" => self.reserve_step(),
-            "search" => self.search.promote(),
-            _ => self.wal_event(WalEvent::TimerFired { attempt }),
-        }
-    }
-
-    fn drain_queued(&mut self, queue: &super::SharedQueue, armed: Option<u8>, idle_heap: &mut IdleHeap, timed: bool) -> bool {
-        let cmds = {
-            let mut q = super::lock_queue(queue);
-            if let Some(a) = armed {
-                q.armed = a;
-            }
-            q.commit_queued = false;
-            std::mem::take(&mut q.cmds)
-        };
-        if cmds.is_empty() {
-            return false;
-        }
-        let _ = step_idle_heap(idle_heap, IdleHeapEvent::Work);
-        let mut commit_due = false;
-        for cmd in cmds {
-            let mark = timed.then(|| (cmd_name(&cmd), Instant::now()));
-            commit_due |= self.handle(cmd);
-            if let Some((what, t)) = mark {
-                slow(what, t);
-            }
-        }
-        if commit_due {
-            let t = timed.then(Instant::now);
-            self.commit_buffered();
-            if let Some(t) = t {
-                slow("the kill-safe commit", t);
-            }
-        }
-        true
-    }
 
     fn note_boot_write(&mut self, unstamp: bool, boot: bool) {
         if unstamp {
@@ -430,7 +203,7 @@ impl Writer {
         self.wal_unsynced(boot);
     }
 
-    fn state_event(&mut self, event: WriteBehindEvent<StateKey, Value>) { let out = step_buffer(&mut self.seq, &mut self.state, event, STATE_MS, "state", &mut self.timers); self.dispatch_buffer(out, Batch::State); }
+    fn state_event(&mut self, event: WriteBehindEvent<StateKey, StateValue>) { let out = step_buffer(&mut self.seq, &mut self.state, event, STATE_MS, "state", &mut self.timers); self.dispatch_buffer(out, Batch::State); }
     fn docs_event(&mut self, event: WriteBehindEvent<String, DocValue>) { let out = step_buffer(&mut self.seq, &mut self.docs, event, DOCS_MS, "docs", &mut self.timers); self.dispatch_buffer(out, Batch::Docs); }
     fn windows_event(&mut self, event: WriteBehindEvent<String, Option<WindowFrame>>) { let out = step_buffer(&mut self.seq, &mut self.windows, event, WINDOWS_MS, "windows", &mut self.timers); self.dispatch_buffer(out, Batch::Windows); }
     fn previews_event(&mut self, event: WriteBehindEvent<PreviewKey, Option<Preview>>) { let out = step_buffer(&mut self.seq, &mut self.previews, event, PREVIEWS_MS, "previews", &mut self.timers); self.dispatch_buffer(out, Batch::Previews); }
@@ -513,11 +286,15 @@ impl Writer {
     fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::CommitSoon => return true,
-            Cmd::ShrinkMemory => rows::shrink_memory(&self.conn, &self.sqlite_bytes),
-            Cmd::State { name, key, value } => self.state_event(WriteBehindEvent::Set { key: (name, key), value }),
+            Cmd::ShrinkMemory => {
+                self.search_cache.clear_entries();
+                rows::shrink_memory(&self.conn, &self.sqlite_bytes);
+                opencode_kit::model::release_tls_zstd_contexts();
+            }
+            Cmd::State { name, key, value, seq } => self.state_event(WriteBehindEvent::Set { key: (name, key), value: (value, seq) }),
             Cmd::ClearState { name } => {
                 let n = name.clone();
-                self.state_event(WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &Value| k.0 == n)));
+                self.state_event(WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &StateValue| k.0 == n)));
                 let boot = crate::in_boot_record(&name, "");
                 let unstamp = boot && self.stamp == Stamp::Carried;
                 let done = (|| -> rusqlite::Result<usize> {
@@ -605,16 +382,20 @@ impl Writer {
                     done(adopted.and_then(|_| outbox::native::read(&self.conn, &server).map_err(|e| StorageError(e.to_string()))));
                 }
             },
-            Cmd::LoadState { names, done } => {
-                for name in names {
-                    if self.cache().is_loaded(&name) {
-                        continue;
-                    }
-                    if let Ok(rows) = sql::read_namespace(&self.conn, &name) {
-                        self.cache().hydrate(&name, rows);
-                    }
-                }
-                ran(done);
+            Cmd::LoadState { names, done } => rows::load_state(&self.conn, &self.cache, names, done),
+            Cmd::GetState { name, key, done } => {
+                let res = match sql::read_state_row(&self.conn, &name, &key) {
+                    Ok(Some(v)) => crate::ColdRead::Present(v),
+                    Ok(None) => crate::ColdRead::Absent,
+                    Err(_) => crate::ColdRead::Unavailable,
+                };
+                done(res);
+            }
+            Cmd::ClaimState { name, key, value, can_claim, gate, done } => {
+                done(self.claim_state(name, key, value, can_claim, &gate));
+            }
+            Cmd::ReleaseStateClaim { name, key, expected, done } => {
+                done(self.release_state_claim(name, key, expected));
             }
             Cmd::LoadDocs { keys, done } => rows::load_docs(&self.conn, &self.cache, keys, done),
             Cmd::LoadOutbox { done } => {
@@ -645,60 +426,117 @@ impl Writer {
         false
     }
 
-    fn arm_search_index(&mut self) {
-        if self.search.changed() && self.timers.get("search").is_none_or(Option::is_none) {
-            let attempt = self.seq.next();
-            self.timers.insert("search", Some((attempt, Instant::now() + SEARCH_INDEX_DELAY)));
+
+    fn claim_state(
+        &mut self,
+        name: String,
+        key: String,
+        value: Arc<str>,
+        can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+        gate: &AtomicU8,
+    ) -> crate::StateClaim {
+        if gate.load(Ordering::Acquire) == super::CLAIM_CANCELLED {
+            return crate::StateClaim::Unavailable;
+        }
+        if wb::has_pending(&self.state) {
+            self.commit_buffered();
+            if wb::has_pending(&self.state) {
+                return crate::StateClaim::Unavailable;
+            }
+        }
+        if gate
+            .compare_exchange(
+                super::CLAIM_PENDING,
+                super::CLAIM_RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return crate::StateClaim::Unavailable;
+        }
+        let now = (self.clock)();
+        let boot = crate::in_boot_record(&name, &key);
+        let unstamp = boot && self.stamp == Stamp::Carried;
+        let result = (|| -> rusqlite::Result<crate::StateClaim> {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let outcome = sql::claim_state_cas(&tx, &name, &key, value.as_ref(), now, can_claim)?;
+            if matches!(outcome, crate::StateClaim::Claimed) {
+                if unstamp {
+                    super::boot_record::unstamp(&tx)?;
+                }
+                tx.commit()?;
+            }
+            Ok(outcome)
+        })();
+        note(&result);
+        match result {
+            Ok(crate::StateClaim::Claimed) => {
+                stats::record_tx(true);
+                stats::record_state(name.len() + key.len() + value.len());
+                self.written += 1;
+                self.note_boot_write(unstamp, boot);
+                self.sqlite_bytes.store(rows::query_sqlite_memory_estimate(&self.conn), Ordering::Relaxed);
+                self.cache().set(&name, key, Some(value));
+                crate::StateClaim::Claimed
+            }
+            Ok(crate::StateClaim::Rejected(existing)) => {
+                let mut cache = self.cache();
+                if matches!(cache.get(&name, &key), crate::Lookup::Ready(ref cur) if *cur != existing) {
+                    cache.set(&name, key, existing.clone());
+                }
+                crate::StateClaim::Rejected(existing)
+            }
+            Ok(crate::StateClaim::Unavailable) | Err(_) => crate::StateClaim::Unavailable,
+        }
+    }
+
+    fn release_state_claim(&mut self, name: String, key: String, expected: String) -> bool {
+        if wb::has_pending(&self.state) {
+            self.commit_buffered();
+            if wb::has_pending(&self.state) {
+                return false;
+            }
+        }
+        let boot = crate::in_boot_record(&name, &key);
+        let unstamp = boot && self.stamp == Stamp::Carried;
+        let result = (|| -> rusqlite::Result<bool> {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let released = sql::release_state_claim_cas(&tx, &name, &key, &expected)?;
+            if released {
+                if unstamp {
+                    super::boot_record::unstamp(&tx)?;
+                }
+                tx.commit()?;
+            }
+            Ok(released)
+        })();
+        note(&result);
+        match result {
+            Ok(true) => {
+                stats::record_tx(true);
+                stats::record_state(name.len() + key.len());
+                self.written += 1;
+                self.note_boot_write(unstamp, boot);
+                self.sqlite_bytes.store(rows::query_sqlite_memory_estimate(&self.conn), Ordering::Relaxed);
+                self.cache().set(&name, key, None);
+                true
+            }
+            Ok(false) => {
+                if let Ok(live) = sql::read_state_row(&self.conn, &name, &key) {
+                    let mut cache = self.cache();
+                    if matches!(cache.get(&name, &key), crate::Lookup::Ready(ref cur) if *cur != live) {
+                        cache.set(&name, key, live);
+                    }
+                }
+                false
+            }
+            Err(_) => false,
         }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn first_frame(&mut self, done: Option<Loaded>) {
-        if self.reservation == Reservation::Unsynced {
-            self.sync_reservation();
-        }
-        self.reserve_after_frame();
-        let now = (self.clock)();
-        if matches!(self.search, super::search::State::BeforeFrame) {
-            let before = super::schema::user_version(&self.conn).ok();
-            let initialized = with_unsynced(&mut self.conn, |c| super::search::initialize(c, now, self.origin));
-            // `initialize` commits a schema-2 migration transaction iff `user_version` advances.
-            if matches!(initialized, Ok(true)) && super::schema::user_version(&self.conn).ok() != before {
-                self.wal_unsynced(false);
-            }
-            self.search = match initialized {
-                Ok(true) => super::search::State::Ready(super::search::Work::Pending),
-                Ok(false) => super::search::State::Unavailable("schema 2 is off for this profile (RUNE_STORAGE_V2)".into()),
-                Err(e) => super::search::State::Unavailable(e.to_string()),
-            };
-        }
-        if !self.deferred.pending() {
-            ran(done);
-            self.conn.execute_batch("PRAGMA shrink_memory").ok();
-            return;
-        }
-        let seeded = import::after_first_frame(&mut self.conn, &mut self.deferred, now);
-        let boot = seeded.iter().any(|(name, key, _)| crate::in_boot_record(name, key));
-        // The import commits on its own (and may rebuild the record): what the record carries
-        // now is unknown, and rows it seeded that the record holds move the generation on at once.
-        self.stamp = Stamp::Carried;
-        if boot && with_unsynced(&mut self.conn, |c| super::boot_record::unstamp(c)).is_ok() {
-            self.stamp = Stamp::Moved;
-        }
-        if !seeded.is_empty() {
-            let mut cache = self.cache();
-            for (name, key, value) in seeded {
-                if matches!(cache.get(&name, &key), crate::Lookup::Ready(None)) {
-                    cache.set(&name, key, Some(value.into()));
-                }
-            }
-        }
-        self.wal_unsynced(boot);
-        ran(done);
-        self.conn.execute_batch("PRAGMA shrink_memory").ok();
     }
 }
 

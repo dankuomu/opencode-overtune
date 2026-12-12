@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 
 use opencode_kernel::Slot;
-use opencode_kit::client::{DEFAULT_SERVER, Incoming, Request, Server, Write};
+use opencode_kit::client::{DEFAULT_SERVER, Request, Server, Write};
 use opencode_kit::model::{Inbox, Message, Pending, Project, SessionInfo, Transcript};
 use opencode_kit::servers::ServerKey;
 use rune::{KeyEvent, TextEdit, Tracked, Tx, Waker};
@@ -20,18 +20,21 @@ use crate::{
     Route, appearance, background, commands, context_window, demo, dictation, dirs, events, files,
     find, history, inbox_model, jobs, keymap, knobs, launch, layout_state, model_prefs,
     plugin_host, popup, projects, prompt_history, recent_page, restore, send_failed, servers,
-    session_catalog, session_pages, session_status, settings, shortcuts, slash, start_location, status_toast, stop,
+    session_catalog, session_pages, session_status, settings, shortcuts, start_location, status_toast, stop,
     switcher, tabs, telemetry, turn_diffs, view, wall_ms, windows,
 };
 
 // A static, not a const: a const's bytes are copied into every codegen unit that names it.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) static FIXTURE: &str = include_str!("../assets/fixture.json");
+#[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+pub(crate) static FIXTURE: &str = "";
 
 pub use opencode_runtime::TabStatus;
 
 #[derive(Default)]
 pub enum Source {
-    Live { server: Server, requests: Option<Sender<Request>>, writes: Option<Sender<Write>>, allow_send: bool },
+    Live { server: Server, requests: Option<rune::task::Queue<Request>>, writes: Option<rune::task::Queue<Write>>, allow_send: bool },
     #[default]
     Fixture,
 }
@@ -46,12 +49,20 @@ pub(crate) struct ViewRuns(pub(crate) std::cell::Cell<u64>);
 /// `TimelineHost::display_hz` to pace streaming text bursts with the display cadence.
 #[derive(Default)]
 pub(crate) struct DisplayHz(pub(crate) std::cell::Cell<Option<f64>>);
+/// Active renderer (`Cx::renderer_kind`) and settled rendering tier (`Cx::render_tier`)
+/// backing this window, updated on each root view pass.
+#[derive(Default)]
+pub(crate) struct ActiveRenderer {
+    pub(crate) kind: std::cell::Cell<rune::RendererKind>,
+    pub(crate) tier: std::cell::Cell<Option<rune::RenderTier>>,
+}
 
 pub(crate) static OUTPUT_ERRORS: Slot<OutputErrors> = Slot::new();
 pub(crate) static VIEW_RUNS: Slot<ViewRuns> = Slot::new();
 pub(crate) static DISPLAY_HZ: Slot<DisplayHz> = Slot::new();
+pub(crate) static ACTIVE_RENDERER: Slot<ActiveRenderer> = Slot::new();
 /// Per-code-block soft-wrap overrides keyed by `"{row_key}:{block_index}"` (the timeline's Wrap button).
-pub(crate) static CODE_WRAP: Slot<HashMap<String, bool>> = Slot::new();
+pub(crate) static CODE_WRAP: Slot<crate::view::CodeWrapState> = Slot::new();
 /// This window's display math: its wake when an equation finishes, and its say in when cached
 /// bitmaps go (`rune_kit::math::Client`).
 pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
@@ -60,8 +71,8 @@ pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
 pub(crate) static FRAMED: Slot<bool> = Slot::new();
 /// Monotonic fixture send counter for synthetic reply/prompt IDs.
 pub(crate) static FIXTURE_SENDS: Slot<u32> = Slot::new();
-/// The subagent call whose row is under the pointer, its chevron slid in (`subagent_card`).
-pub(crate) static AGENT_HOVER: Slot<Option<String>> = Slot::new();
+/// The subagent call whose row is under the pointer, scoped by session (`subagent_card`).
+pub(crate) static AGENT_HOVER: Slot<Option<(String, String)>> = Slot::new();
 
 #[derive(Default)]
 pub struct App {
@@ -69,7 +80,7 @@ pub struct App {
     /// and commands).
     pub kernel: opencode_kernel::Kernel<App>,
     pub source: rune::Tracked<Source>,
-    pub(crate) inbox: rune::Tracked<Option<Receiver<Incoming>>>,
+    pub(crate) inbox: rune::Tracked<Option<servers::runtime::InboxRx>>,
     pub(crate) pages: rune::Tracked<session_pages::State>,
     pub(crate) opening: rune::Tracked<Option<session_pages::Opening>>,
     /// The server's projects and sessions. This and the other server data (transcripts, running,
@@ -216,14 +227,13 @@ impl App {
     pub fn toggle_expanded(&mut self, key: &str) -> bool { session_view::disclosure::toggle_expanded(self, key) }
     pub fn shutting(&self, key: &str) -> bool { session_view::disclosure::is_shutting(self, key) }
     pub fn mark_copied(&mut self, key: impl Into<String>, tx: &mut Tx) { session_view::copied::mark_copied(self, key, tx); }
-    pub fn copied(&self, key: &str) -> bool { session_view::copied::is_copied(self, key) }
+    pub fn copied(&self, key: &str) -> bool { self.timeline_fx.copied.contains(key) }
     pub(crate) fn view_runs(&self) -> u64 { self.kernel.slots.try_untracked(&VIEW_RUNS).map_or(0, |r| r.0.get()) }
-
-    pub(crate) fn bump_view_runs(&self) {
-        if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) {
-            r.0.set(r.0.get().wrapping_add(1));
-        }
-    }
+    pub(crate) fn bump_view_runs(&self) { if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) { r.0.set(r.0.get().wrapping_add(1)); } }
+    pub(crate) fn active_renderer(&self) -> rune::RendererKind { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.kind.get()) }
+    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.kind.set(kind); } }
+    pub(crate) fn render_tier(&self) -> Option<rune::RenderTier> { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).and_then(|r| r.tier.get()) }
+    pub(crate) fn set_render_tier(&self, tier: Option<rune::RenderTier>) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.tier.set(tier); } }
 
     pub(crate) fn empty() -> App {
         crate::init_features();
@@ -256,6 +266,7 @@ impl App {
         let arrived = self.route != Route::Home;
         if arrived {
             *self.gestures.home_return_tab = self.current_tab();
+            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
         }
         self.close_settings();
         *self.opening = None;
@@ -275,11 +286,11 @@ impl App {
         let deferred = fixture_path.is_none() && launch::deferred();
         let want_live = fixture_path.is_none() && !demo::requested() && (deferred || flag("--live") || (!headless()));
         if want_live && app.load_live(server, false) { return app; }
-        let src = match &fixture_path {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+        app.load_fixture(&match &fixture_path {
             Some(p) => std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}")),
             None => FIXTURE.to_owned(),
-        };
-        app.load_fixture(&src);
+        });
         // The demo plays on Kit's own zoom; a fixture run never saves it.
         if demo::requested() && arg("--zoom").is_none() && !headless() && let Some(z) = tabs::load_zoom() {
             *app.zoom = clamp_zoom(z);
@@ -305,6 +316,7 @@ impl App {
             for pair in all.iter().zip(all.iter().skip(1)).filter(|(k, _)| *k == "--knob").map(|(_, v)| v) {
                 knobs::apply_arg(self, pair);
             }
+            appearance::fonts::ensure_for_knobs(rune::Tracked::untracked(&self.diag.knobs).as_ref(), None);
         }
         knobs::mark_synced(self);
         session_view::scroller::set_device_scale(windows::view_scale(self));
@@ -312,8 +324,7 @@ impl App {
     }
 
     pub(crate) fn new() -> App {
-        // A harness run that writes keeps a real window's rows, so its tabs and drafts come back.
-        Self::new_window(if harness_writes() { windows::first_saved() } else { windows::Window::unsaved() })
+        Self::new_window(windows::initial_window())
     }
 
     /// Initializes an unsaved built-in fixture world on the live `streaming` scene for the
@@ -340,11 +351,12 @@ impl App {
         app
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
     pub(crate) fn load_fixture(&mut self, src: &str) {
         let (v, transcripts) = opencode_kit::model::parse_fixture_json(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
         self.composer_ext.pickers.load(&v);
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).load(&v);
-        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(slash::commands(&v["commands"]));
+        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(crate::slash::commands(&v["commands"]));
         *self.fixture_run.base_ms = v["now"].as_i64().unwrap_or(0);
         *self.now_ms = *self.fixture_run.base_ms;
         *self.projects = opencode_kit::model::parse_projects(&v["projects"]);
@@ -380,10 +392,27 @@ impl App {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+    pub(crate) fn load_fixture(&mut self, _src: &str) {}
     pub(crate) fn load_live(&mut self, server: Server, fallback_fixture: bool) -> bool {
+        *self.settings = appearance::load_cached_settings();
+        crate::background_notice::sync_keep_running(self.settings.keep_service_running);
+        let setting_changed = servers::sync_local_server_disabled(self.settings.disable_local_server, attended());
+        appearance::reconcile_settings_renderer(&mut *self.settings, attended());
+        let local_disabled = servers::local_server_disabled();
+        #[cfg(not(target_arch = "wasm32"))]
+        if setting_changed {
+            if local_disabled {
+                servers::sidecar::disable();
+            } else {
+                servers::sidecar::start();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = setting_changed;
         // A headless snapshot reads the server now; a window reads it and probes after its first frame.
         let deferred = launch::deferred();
-        let first = if deferred {
+        let first = if local_disabled || deferred {
             None
         } else {
             match launch::First::fetch(&server) {
@@ -396,22 +425,38 @@ impl App {
                 }
             }
         };
-        // The window starts on the app's own server; its tabs' other servers join as they're listed.
-        let server = servers::runtime::bind(self, server);
+        // The window starts on the app's own server (unless local server is disabled); its tabs'
+        // other servers join as they're listed.
+        let server = if local_disabled {
+            servers::runtime::bind_remote_only();
+            self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Unlisted);
+            server
+        } else {
+            servers::runtime::bind(self, server)
+        };
         let is_settings = self.window.is_settings();
-        let doc = if is_settings { Default::default() } else { telemetry::startup("launch.window_doc", || restore::read_window(self)) };
+        let mut doc = if is_settings { Default::default() } else { telemetry::startup("launch.window_doc", || restore::read_window(self)) };
+        let explicit_session = arg("--session");
+        if explicit_session.is_some() { doc.last_active_url = None; }
         if !is_settings {
             let saved_tabs = doc.tabs.as_ref().map(|list| list.iter().map(|t| Tab::from_doc(t, doc.info(&t.key()))).collect());
             self.kernel.slots.get_mut(&restore::RESTORE).unread_tabs = doc.unread_tabs.clone();
-            // Desktop's tabs come into a fresh profile's first window only.
-            let beta = self.window.fresh && server.base == DEFAULT_SERVER;
-            match saved_tabs.or_else(|| (beta && !deferred).then(tabs::from_beta).flatten()) {
+            // Desktop's tabs come into a fresh profile's first window only when no Desktop
+            // profile seed is deferred for retry; deferred launches gate application in
+            // `launch::first_reads` until `storage::is_ready()` reports the seed disposition.
+            let beta = !local_disabled
+                && self.window.fresh
+                && !crate::storage::seed_deferred()
+                && server.base == DEFAULT_SERVER;
+            match saved_tabs
+                .or_else(|| (beta && !deferred && crate::storage::is_ready()).then(tabs::from_beta).flatten())
+            {
                 Some(tabs) => *self.tabs = tabs,
-                None if deferred => self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Waiting { beta_tabs: beta, fallback_fixture }),
+                None if !local_disabled && deferred => self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Waiting { beta_tabs: beta, fallback_fixture }),
                 None => {}
             }
         }
-        if deferred && self.launch.phase(ServerKey::SIDECAR).is_none() {
+        if !local_disabled && deferred && self.launch.phase(ServerKey::SIDECAR).is_none() {
             self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Waiting { beta_tabs: false, fallback_fixture });
         }
         if let Some(first) = first {
@@ -422,8 +467,6 @@ impl App {
         if let Some(z) = tabs::load_zoom() {
             *self.zoom = clamp_zoom(z);
         }
-        *self.settings = settings::load();
-        crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         *self.layout = layout_state::Shell::at_rest(self.settings.effective_tab_layout());
         tabs::pins::restore(self);
         tabs::snooze::restore(self);
@@ -443,6 +486,19 @@ impl App {
         crate::pickers::saved::restore(self);
         if !is_settings {
             telemetry::startup("launch.restore_ui", || self.restore_ui(&doc, &server.base));
+            if let Some(id) = explicit_session.as_deref().and_then(crate::switcher::parse_session_id) {
+                *self.route = Route::Session { id: id.to_owned(), server: ServerKey::sidecar() };
+            }
+            if local_disabled {
+                let on_sidecar = match &*self.route {
+                    Route::Session { server, .. } => server.is_sidecar(),
+                    Route::Draft(id) => self.tabs.iter().any(|t| t.is_draft() && t.id == *id && t.server.is_sidecar()),
+                    Route::Home | Route::Automations => false,
+                };
+                if on_sidecar {
+                    *self.route = Route::Home;
+                }
+            }
             launch::saved::page_tab::note(self);
             tabs::groups::restore(self);
             tabs::auto_groups::restore(self);
@@ -454,13 +510,11 @@ impl App {
         *self.source = Source::Live { server, requests: None, writes: None, allow_send };
         self.open_outbox();
         // A window whose server answers after its first frame lists what that server last listed.
-        if deferred {
+        if deferred && !local_disabled {
             let _ = launch::saved_list::restore(self);
             launch::saved_catalog::restore(self);
             launch::saved_gutters::restore(self);
         }
-        // After the saved list: a restored session's folder is its info's.
-        crate::location_missing::restore(self);
         if !is_settings {
             tabs::navigation_switch::sync(self, &mut Tx::default());
         }
@@ -495,11 +549,32 @@ impl App {
         self.projects.sort_by_key(|p| std::cmp::Reverse(key(p)));
     }
 
+    /// Effective UI scale combining window zoom and OS text scale (`packages/app/src/settings/model.tsx`
+    /// stores `appearance.fontSize` passively without applying it to UI zoom).
+    /// Equals `*self.zoom` bit-for-bit when `system_text_scale == 1.0`.
+    pub fn effective_zoom(&self) -> f32 {
+        crate::view::active_zoom(*self.zoom)
+    }
+
+    /// Effective UI scale using an explicit `cx.system_text_scale()` reading.
+    pub(crate) fn effective_zoom_for(&self, system_text_scale: f32) -> f32 {
+        crate::view::effective_zoom(*self.zoom, system_text_scale)
+    }
+
+    /// Untracked variant of [`App::effective_zoom`] for layout/pose caches that read without tracking.
+    pub(crate) fn effective_zoom_untracked(&self) -> f32 {
+        let z = *rune::Tracked::untracked(&self.zoom);
+        crate::view::active_zoom(z)
+    }
+
     pub fn set_zoom(&mut self, dir: i32) {
         *self.zoom = shortcuts::step_zoom(*self.zoom, dir);
         self.gestures.zoom_pinch.leveled();
         if self.persists() {
             tabs::save_zoom(*self.zoom);
+        }
+        if !self.window.id.is_empty() {
+            crate::windows::sync_zoom(&self.window.id, *self.zoom);
         }
     }
 
@@ -561,18 +636,17 @@ impl App {
 
     /// `App::on_active_trim`: bounded periodic sweep on Rune's 30 s sustained active drawing
     /// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Returns `false` (no redraw).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool { crate::shell::memory_reclaim::active_trim(s, tx) }
 
-    /// `id` and its loaded parents, up to 32 steps.
+    /// `id` and its loaded (or `session_states`-remembered) parents, up to 32 steps.
     pub(crate) fn ancestors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
-        std::iter::successors(Some(id), |cur| self.session_untracked(cur)?.parent.as_deref()).take(33)
+        crate::session_state::ancestors_here(self, id)
     }
 
-    /// The first session in `id`'s parent chain (itself included) that isn't loaded, so a
-    /// running subagent can be traced to its tab.
+    /// The first session in `id`'s parent chain (itself included) that isn't loaded or known missing,
+    /// so a running subagent or restored child can be traced to its tab.
     pub(crate) fn missing_ancestor(&self, id: &str) -> Option<String> {
-        self.ancestors(id).take(32).last().filter(|cur| self.session_untracked(cur).is_none()).map(str::to_owned)
+        self.ancestors(id).take(32).find(|cur| self.session_untracked(cur).is_none() && !crate::session_state::is_missing(self, cur)).map(str::to_owned)
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> { let _ = &*self.sessions; self.session_untracked(id) }
@@ -710,7 +784,8 @@ impl App {
             *self.default_dir = dir;
         }
         *self.opening = None;
-        self.open_draft_tab();
+        let draft_id = self.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
         if self.fixture_run.stage.is_none() && auto_focus_composer(tx) { self.composer.focused = true; }
         tx.settle();
     }

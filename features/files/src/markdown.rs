@@ -1,14 +1,15 @@
 //! Markdown files read as prose in the file viewer: drawn with the replies' renderer and look,
-//! virtualized by verified top-level document structure above [`MIN_VIRTUAL_BLOCKS`], with a
+//! virtualized by verified document structure and rendering cost, with a
 //! toolbar toggle to the source, ⌘F over the rendered text, and persisted wrap defaults.
 
+mod actions;
 mod blocks;
 mod cache;
 mod index;
+mod tables;
 mod virtualize;
 
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::mem::size_of;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -19,20 +20,28 @@ use opencode_ui::palette::{Pal, kit};
 use opencode_ui::style::{markdown_mark, markdown_style};
 use rune::{Direction, El, Icon, Tx, col, memo};
 use rune_kit::Markdown;
-use rune_kit::markdown::Case;
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 
+pub use actions::{file_find_step, scroll_to_heading, set_file_wrap, sync_rendered_find, toggle_rendered};
+pub(crate) use cache::{has_pending_fence_syntax, install_prebuilt_plan, step_pending_fence_syntax};
+pub use cache::{evict_doc, evict_session, has_trimmable_cache, rest_trim_cache};
 pub use index::MIN_VIRTUAL_BLOCKS;
+pub(crate) use index::{PrebuiltPlan, precompute_plan};
 
-use super::links::slug;
 use crate::{FilesHost, FilesPane, SessionFiles};
 use cache::PreparedDoc;
+
+/// Parse dialect for rendered Markdown files: enables clickable HTTP(S) URLs inside inline code
+/// spans while keeping parse caches unified across rendering, block indexing, and ⌘F search.
+pub(crate) const DIALECT: rune_kit::markdown::Dialect =
+    rune_kit::markdown::Dialect::new().autolink_code(true);
 
 /// The rendered column's width: a comfortable line for reading.
 pub const READ_W: f32 = 720.0;
 
 /// Bigger Markdown files open as source by default (`PreviewMode::Auto`), while explicit
-/// `Preview` renders documents of any size with block virtualization above [`MIN_VIRTUAL_BLOCKS`].
+/// `Preview` renders documents of any size with cost-based block virtualization.
 pub use opencode_code_view::data::RENDER_LIMIT;
 
 /// Storage namespace for persisted per-kind line wrap preferences.
@@ -112,6 +121,7 @@ pub struct MdView {
     /// Kit's pick, rendered (`Preview`) or source (`Source`); `Auto` is rendered up to [`RENDER_LIMIT`].
     pub mode: PreviewMode,
     applied: String,
+    applied_mermaid_gen: u64,
     /// Matches in the rendered body (`frontmatter::split`'s `body`), not the file's text.
     pub matches: Vec<Vec<Range<usize>>>,
     pub active: usize,
@@ -125,6 +135,7 @@ impl MdView {
     /// `mode` and `properties`.
     pub(crate) fn clear_find(&mut self) {
         self.applied.clear();
+        self.applied_mermaid_gen = 0;
         self.matches.clear();
         self.active = 0;
         if let Some(id) = self.virtual_slot.take() {
@@ -318,24 +329,30 @@ pub(super) struct MdSliceOpts<M> {
     pub join_outer_selection: bool,
 }
 
-/// Shared `rune_kit::Markdown` builder used by both the flat path (`< MIN_VIRTUAL_BLOCKS`) and
-/// each mounted virtual row (`>= MIN_VIRTUAL_BLOCKS`), ensuring 100% identical link, tooltip,
-/// verified inline-code path, selection, and wrapping semantics.
-pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
+/// Shared `Markdown` configuration used by both [`build_markdown_slice`] and
+/// [`tables::build_table_plan`] so selection, links, tooltips, and wrapping stay identical with a
+/// single `.selectable(true)` site.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn configure_markdown_slice<H: FilesHost + 'static>(
+    md: Markdown,
     p: &Pal,
+    read_w: f32,
     sid: &str,
     path: &str,
-    base: &Rc<String>,
-    found: &Rc<HashSet<String>>,
-    src: &str,
-    opts: MdSliceOpts<(Vec<Range<usize>>, rune_kit::Highlight)>,
-) -> El {
+    base: &Rc<str>,
+    found: &Rc<FxHashSet<String>>,
+    highlights: Vec<(Vec<Range<usize>>, rune_kit::Highlight)>,
+    block_keys: Vec<(usize, String)>,
+    inherited_dir: Option<Direction>,
+) -> Markdown {
     let (sid_link, path_link) = (sid.to_owned(), path.to_owned());
-    let mut md = Markdown::borrowed()
-        // Outside the timeline, so not its selection colour (`quote-highlight.css`).
-        .style(markdown_style(p, p.text, READ_W).selection(p.selection))
-        .highlights(opts.highlights)
-        .block_keys(opts.block_keys)
+    let mut md = md
+        .dialect(DIALECT)
+        // Outside the timeline, so not its selection colour (`quote-highlight.css`); Files
+        // Markdown renders with `scroll_wide == false`, so disable unused horizontal table fade.
+        .style(markdown_style(p, p.text, read_w).selection(p.selection).table_fade(0.0))
+        .highlights(highlights)
+        .block_keys(block_keys)
         .selectable(true)
         // Official Markdown sets `overflow-wrap: break-word` (`packages/session-ui/src/components/markdown.css:54`).
         .wrap_anywhere(true)
@@ -344,21 +361,48 @@ pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
             crate::links::open_link(s, &sid_link, Some(&path_link), url, tx);
         })
         .link_help_key((
-            base.as_str(),
+            &**base,
             crate::link_tip::version(),
             opencode_i18n::locale().id(),
         ))
         .link_help({
             let base = Rc::clone(base);
-            move |url| crate::link_tip::tip(url, base.as_str())
+            move |url| crate::link_tip::tip(url, &base)
         })
         .code_link(p.v2.text_code_path, {
             let found = Rc::clone(found);
             move |code| found.contains(code).then(|| code.to_owned())
         });
-    if let Some(dir) = opts.inherited_dir {
+    if let Some(dir) = inherited_dir {
         md = md.dir_tentative(dir);
     }
+    md
+}
+
+/// Both eager documents and virtual rows use the same links, tooltips, selection and wrapping.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
+    p: &Pal,
+    read_w: f32,
+    sid: &str,
+    path: &str,
+    base: &Rc<str>,
+    found: &Rc<FxHashSet<String>>,
+    src: &str,
+    opts: MdSliceOpts<(Vec<Range<usize>>, rune_kit::Highlight)>,
+) -> El {
+    let md = configure_markdown_slice::<H>(
+        Markdown::borrowed(),
+        p,
+        read_w,
+        sid,
+        path,
+        base,
+        found,
+        opts.highlights,
+        opts.block_keys,
+        opts.inherited_dir,
+    );
     let built = md.build_str(&kit(p), src);
     if opts.join_outer_selection {
         built.selection_group(false)
@@ -390,7 +434,7 @@ pub fn rendered<H: FilesHost + 'static>(
             if let Some(v) = view {
                 v.bind_slot(slot.slot_id);
             }
-            let body = virtualize::build_body::<H>(p, sid, path, shown, paths, &slot);
+            let body = virtualize::build_body::<H>(p, sid, path, shown, paths, &slot, page);
             (body, Some(slot))
         }
         PreparedDoc::Eager(eager) => {
@@ -410,14 +454,15 @@ pub fn rendered<H: FilesHost + 'static>(
                     opencode_ui::readability::stamp(),
                     opencode_i18n::locale().id(),
                     crate::link_tip::version(),
+                    (rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()),
                     find_ver,
                     paths.map(|c| c.rev),
                     shown,
                 ),
                 || {
                     let split = crate::frontmatter::split(doc.text());
-                    let base = Rc::new(opencode_kit::path::parent(path).to_owned());
-                    let found: Rc<HashSet<String>> = Rc::new(
+                    let base: Rc<str> = Rc::from(opencode_kit::path::parent(path));
+                    let found: Rc<FxHashSet<String>> = Rc::new(
                         paths
                             .map(|c| c.found().map(str::to_owned).collect())
                             .unwrap_or_default(),
@@ -439,6 +484,7 @@ pub fn rendered<H: FilesHost + 'static>(
                         .collect();
                     let text = build_markdown_slice::<H>(
                         p,
+                        if page { 768.0 } else { READ_W },
                         sid,
                         path,
                         &base,
@@ -466,276 +512,4 @@ pub fn rendered<H: FilesHost + 'static>(
     };
 
     virtualize::wrap_scroller::<H>(p, sid, path, body, virtual_slot.as_ref(), page)
-}
-
-/// Switches `path` between rendered and source.
-pub fn toggle_rendered(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) {
-    tx.instant();
-    let Some(ws) = host.files_mut().sessions.get_mut(sid) else {
-        return;
-    };
-    let currently_preview = shows_rendered(ws, path);
-    if let Some(doc) = ws.docs.get_mut(path) {
-        doc.set_find_open(false);
-    }
-    if let Some(table) = ws.tables.get(path) {
-        ws.table_find.forget(table);
-    }
-    if let Some(page) = ws.html.get(path) {
-        ws.html_find.forget(page);
-    }
-    if let Some(drawing) = ws.shown_diagram(path) {
-        ws.diagram_find.forget(&drawing);
-    }
-    let next = ws
-        .md
-        .entry(path.to_owned())
-        .or_default()
-        .mode
-        .step(PreviewModeEvent::Toggle { currently_preview });
-    if next {
-        ws.restore_evicted_preview(path);
-        if let Some(d) = ws.docs.get_mut(path) {
-            d.set_selection(None);
-        }
-    } else {
-        cache::evict_doc(sid, path);
-    }
-    if super::image::is_svg(path) {
-        if next {
-            let need_bytes = (!ws.images.contains_key(path))
-                .then(|| ws.docs.get(path).filter(|d| d.content().is_text()))
-                .flatten()
-                .map(|d| std::sync::Arc::<[u8]>::from(d.text().as_bytes()));
-            if let Some(bytes) = need_bytes {
-                let len = bytes.len() as u64;
-                let pane = host.files_mut();
-                let cache = pane.image_cache();
-                let seq = pane.next_image_seq();
-                let img = super::image::FileImage::from_handle(cache.load(bytes), len, true, seq);
-                if let Some(ws) = pane.sessions.get_mut(sid) {
-                    ws.install_image(path.to_owned(), img);
-                }
-            }
-        } else if ws.images.get(path).is_some_and(|i| {
-            !i.has_error()
-                && (i.is_pending() || i.decoded_bytes() > super::image::BG_IMAGE_PIXEL_BUDGET)
-        }) {
-            ws.evict_image(path);
-            host.files_mut().maybe_drop_image_cache();
-        }
-    }
-}
-
-/// Turns wrap on or off for `path`, and for every file of its kind from now on.
-pub fn set_file_wrap(host: &mut dyn FilesHost, sid: &str, path: &str, wrap: bool) {
-    let prose = is_prose(path);
-    let prefs = {
-        let pane = host.files_mut();
-        if prose {
-            pane.wrap.prose = Some(wrap);
-        } else {
-            pane.wrap.code = Some(wrap);
-        }
-        for ws in pane.sessions.values_mut() {
-            for (p, d) in ws.docs.iter_mut() {
-                if is_prose(p) == prose {
-                    d.set_wrap(wrap);
-                }
-            }
-        }
-        if let Some(d) = pane
-            .sessions
-            .get_mut(sid)
-            .and_then(|w| w.docs.get_mut(path))
-        {
-            d.set_wrap(wrap);
-        }
-        pane.wrap
-    };
-    if host.persists() {
-        prefs.save(host);
-    }
-}
-
-/// Finds the find bar's query in the rendered text of `path` when it changed; whether it did.
-pub fn sync_rendered_find(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) -> bool {
-    let eligible = host.files().sessions.get(sid).is_some_and(|ws| {
-        shows_rendered(ws, path) && ws.docs.get(path).is_some_and(|d| d.find_open())
-    });
-    if !eligible {
-        return false;
-    }
-    let Some(ws) = host.files_mut().sessions.get_mut(sid) else {
-        return false;
-    };
-    let Some(doc) = ws.docs.get(path).filter(|d| d.find_open()) else {
-        return false;
-    };
-    if let Some(page) = ws.html.get(path) {
-        if !ws.html_find.sync(page, &doc.find_input.text) {
-            return false;
-        }
-        ws.html_find.reveal(sid, path, tx);
-        return true;
-    }
-    if let Some(drawing) = ws.shown_diagram(path) {
-        if !ws.diagram_find.sync(&drawing, &doc.find_input.text) {
-            return false;
-        }
-        ws.diagram_find.reveal(sid, path, tx);
-        return true;
-    }
-    if let Some(table) = ws.tables.get(path) {
-        if !ws.table_find.sync(table, &doc.find_input.text) {
-            return false;
-        }
-        ws.table_find.reveal(sid, path, tx);
-        return true;
-    }
-    if ws.evicted_previews.contains_key(path) {
-        return false;
-    }
-    let q = doc.find_input.text.clone();
-    let v = ws.md.entry(path.to_owned()).or_default();
-    if v.applied == q {
-        return false;
-    }
-    let fold = rune_kit::search::Fold::for_language(opencode_i18n::locale().tag());
-    let split = crate::frontmatter::split(doc.text());
-    // The rendered body's offsets, which the highlights in [`rendered`] are given in.
-    v.matches = rune_kit::markdown::find(&split.body, &q, Case::Folded(fold));
-    v.applied = q;
-    v.active = 0;
-    // A new query lands its first match at once, however far down it is
-    // (`gui-plugins/src/file/find.tsx`: `search(query, 0)`, `scrollIntoView({ block: "center" })`).
-    if !v.matches.is_empty() {
-        virtualize::reveal_rendered_match(
-            sid,
-            path,
-            (doc.keys_rev, doc.rev),
-            doc.text(),
-            &v.matches,
-            0,
-            tx,
-        );
-    }
-    true
-}
-
-/// The find bar's next (or previous) match in `path`, in whichever view shows.
-pub fn file_find_step(host: &mut dyn FilesHost, sid: &str, path: &str, forward: bool, tx: &mut Tx) {
-    let Some(ws) = host.files_mut().sessions.get_mut(sid) else {
-        return;
-    };
-    if !shows_rendered(ws, path) {
-        if let Some(d) = ws.docs.get_mut(path) {
-            d.sync_find_query();
-            d.step_match(&format!("file-code-{sid}-{path}-scroll"), forward, tx);
-        }
-        return;
-    }
-    sync_rendered_find(host, sid, path, tx);
-    let Some(ws) = host.files_mut().sessions.get_mut(sid) else {
-        return;
-    };
-    if ws.shown_html(path).is_some() {
-        ws.html_find.step(forward);
-        ws.html_find.reveal(sid, path, tx);
-        return;
-    }
-    if ws.shown_diagram(path).is_some() {
-        ws.diagram_find.step(forward);
-        ws.diagram_find.reveal(sid, path, tx);
-        return;
-    }
-    if ws.shown_table(path).is_some() {
-        ws.table_find.step(forward);
-        ws.table_find.reveal(sid, path, tx);
-        return;
-    }
-    let Some(v) = ws.md.get_mut(path) else { return };
-    let n = v.matches.len();
-    if n == 0 {
-        return;
-    }
-    v.active = if forward {
-        (v.active + 1) % n
-    } else {
-        (v.active + n - 1) % n
-    };
-    let active = v.active;
-    let Some(doc) = ws.docs.get(path) else { return };
-    let Some(v) = ws.md.get(path) else { return };
-    virtualize::reveal_rendered_match(
-        sid,
-        path,
-        (doc.keys_rev, doc.rev),
-        doc.text(),
-        &v.matches,
-        active,
-        tx,
-    );
-}
-
-/// Scrolls `path` to its heading `anchor`: in the rendered view, or to its line in the source.
-pub fn scroll_to_heading(
-    host: &mut dyn FilesHost,
-    sid: &str,
-    path: &str,
-    anchor: &str,
-    tx: &mut Tx,
-) {
-    let want = slug(anchor);
-    let is_rendered = host
-        .files()
-        .sessions
-        .get(sid)
-        .is_some_and(|ws| shows_rendered(ws, path));
-    if is_rendered {
-        let target = host.files().sessions.get(sid).and_then(|ws| {
-            let doc = ws.docs.get(path)?;
-            match cache::resolve_plan_for_nav(sid, path, doc.keys_rev, doc.rev, doc.text()) {
-                PreparedDoc::Virtual(slot) => {
-                    let h = slot.doc.headings.iter().find(|h| h.slug.as_ref() == want)?;
-                    let row_key = slot.doc.row_key(h.row_idx as usize);
-                    let h_key = heading_key(&h.slug);
-                    Some((Some(slot.recall), format!("{row_key}/{h_key}")))
-                }
-                PreparedDoc::Eager(eager) => {
-                    let h = eager.headings.iter().find(|h| h.slug.as_ref() == want)?;
-                    let scoped = format!("{}/{}", flat_scope_key(sid, path), heading_key(&h.slug));
-                    Some((None, scoped))
-                }
-            }
-        });
-        if let Some((recall, key)) = target {
-            if let Some(r) = recall {
-                r.note_explicit_seek();
-            }
-            // Below the 20 pt top fade, so the heading lands fully drawn.
-            tx.scroll_key_to(key, 24.0);
-        }
-        return;
-    }
-
-    let source_line = host.files().sessions.get(sid).and_then(|ws| {
-        let doc = ws.docs.get(path)?;
-        let raw = doc.text();
-        // Past the frontmatter, whose `#` comments aren't headings; resolved directly against
-        // `&raw[rest..]` so synthesized YAML fences in `frontmatter::split` never shift byte offsets.
-        let rest = raw.floor_char_boundary(crate::frontmatter::split(raw).rest.min(raw.len()));
-        let rel = index::source_heading_offset(&raw[rest..], &want)?;
-        let at = raw.floor_char_boundary(rest.saturating_add(rel).min(raw.len()));
-        Some(raw[..at].matches('\n').count() as u32 + 1)
-    });
-    if let Some(line) = source_line
-        && let Some(d) = host
-            .files_mut()
-            .sessions
-            .get_mut(sid)
-            .and_then(|ws| ws.docs.get_mut(path))
-    {
-        d.scroll_to_line(&format!("file-code-{sid}-{path}-scroll"), line, false, tx);
-    }
 }

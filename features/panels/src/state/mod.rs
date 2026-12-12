@@ -28,7 +28,7 @@ pub use actions::{
     press_side_toggle, promote_preview_tab, reopen_closed_side_tab, routed_unlisted, select_side_tab, show_pane_tab, show_side_tab,
     sync_empty_side, toggle_bottom_region, toggle_side_region,
 };
-pub use resolve::resolve_side_region;
+pub use resolve::{peek_resolved_side_region, resolve_side_region};
 
 /// `PANE_HEIGHT_MIN` (`side-region.tsx`): each pane of a split side region keeps this much.
 pub const SPLIT_MIN_H: f32 = 120.0;
@@ -38,6 +38,8 @@ pub const SPLIT_DEFAULT_RATIO: f32 = 0.5;
 pub const BOTTOM_DEFAULT_H: f32 = 280.0;
 /// `BOTTOM_PANE_HEIGHT_MIN` (`session/screen.tsx`).
 pub const BOTTOM_MIN_H: f32 = 120.0;
+/// Closed sessions retained in `SideState::sessions` for undo-reopen; kept sessions are never evicted.
+const MAX_CLOSED_SESSIONS: usize = 128;
 
 /// One session's side region, as Desktop keeps it per shell tab (`TabRegions`): whether its
 /// panes show, its strip, and the sizes the user dragged (none until they do).
@@ -408,6 +410,8 @@ pub struct SideState {
     /// Sessions that mounted the side region while `shared_open` was true (transient, for smooth close).
     pub shared_mounted: HashSet<String>,
     pub sessions: HashMap<String, SessionSideState>,
+    /// Most-recently-closed order for closed `sessions` entries retained up to `MAX_CLOSED_SESSIONS`.
+    pub closed_order: Vec<String>,
     pub adding: Vec<NewTabEntry>,
     pub chosen_new_tab: HashMap<SessionPane, String>,
     pub compact: crate::width::CompactState,
@@ -423,11 +427,121 @@ pub struct SideState {
 }
 
 impl SideState {
+    /// Stable non-zero per-window slot identity used by retained presentation layers.
+    #[inline]
+    pub fn window_id(&self) -> u32 {
+        self.window_id
+    }
+
+    /// Generation incremented when [`resolve_side_region`] changes the resolved tab entry list.
+    #[inline]
+    pub fn resolved_gen(&self) -> u64 {
+        self.resolved_gen.get()
+    }
+
     /// Whether the last resolved strip for `sid` contains a visible (including pinned) tab in `pane`.
     pub fn cached_pane_has_tab(&self, sid: &str, pane: SessionPane) -> bool {
         self.resolved.borrow().as_ref().and_then(|(_, _, r)| r.as_ref()).is_some_and(|r| {
             r.session_id == sid && r.strip.iter().any(|e| e.pane == pane && !e.tab.hidden)
         })
+    }
+
+    /// Steps `edge_flight` while recording a non-structural `resize_only` bump so
+    /// `panels::structural_version` and `panel_tabs_stamp` stay constant across sidebar toggles.
+    pub fn step_edge_flight(&mut self, event: EdgeFlightEvent) -> Option<EdgeFlightEffect> {
+        self.resize_only.record(None);
+        self.edge_flight.step(event)
+    }
+
+    /// Whether `self` retains transient state or unrecorded close order for closed session `sid`.
+    pub fn has_prunable_transient_session(&self, sid: &str) -> bool {
+        self.sessions
+            .get(sid)
+            .is_some_and(|st| st.closed.capacity() > st.closed.len() || self.closed_order.last().map(String::as_str) != Some(sid))
+            || self.shared_mounted.contains(sid)
+            || self.adding.iter().any(|n| n.session_id == sid)
+            || self.closing.session() == Some(sid)
+    }
+
+    /// Whether `self` has transient allocations or closed `sessions` beyond `MAX_CLOSED_SESSIONS`.
+    pub fn has_prunable_transient_sessions(&self, keep: impl Fn(&str) -> bool) -> bool {
+        let sliding = self.closing.session();
+        let prunable = |sid: &str| sliding != Some(sid) && !keep(sid);
+        let closed_count = self.sessions.keys().filter(|id| prunable(id)).count();
+        closed_count > MAX_CLOSED_SESSIONS
+            || self.sessions.capacity() > self.sessions.len().max(16).saturating_mul(2)
+            || self.closed_order.iter().any(|id| !prunable(id) || !self.sessions.contains_key(id))
+            || self.sessions.iter().any(|(id, st)| prunable(id) && st.closed.capacity() > st.closed.len())
+            || self.shared_mounted.iter().any(|id| prunable(id))
+            || self.adding.iter().any(|n| prunable(&n.session_id))
+    }
+
+    /// Releases transient allocations for closed session `sid` and records close recency for LRU.
+    pub fn forget_transient_session(&mut self, sid: &str) -> bool {
+        let mut changed = false;
+        if let Some(st) = self.sessions.get_mut(sid) {
+            if st.closed.capacity() > st.closed.len() {
+                st.closed.shrink_to_fit();
+                changed = true;
+            }
+            if self.closed_order.last().map(String::as_str) != Some(sid) {
+                self.closed_order.retain(|id| id != sid);
+                self.closed_order.push(sid.to_owned());
+                changed = true;
+            }
+        }
+        changed |= self.shared_mounted.remove(sid);
+        let prev_adding = self.adding.len();
+        self.adding.retain(|n| n.session_id != sid);
+        changed |= self.adding.len() != prev_adding;
+        if self.closing.session() == Some(sid) {
+            self.closing = closing::State::Idle;
+            changed = true;
+        }
+        if changed { self.shrink_transient_maps(); }
+        changed
+    }
+
+    /// Releases transient allocations and bounds closed `self.sessions` entries to `MAX_CLOSED_SESSIONS`
+    /// (preserving 100% of `keep` sessions, any `closing` hold, and most-recently-closed undo tabs).
+    pub fn retain_transient_sessions(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        let sliding = self.closing.session().map(str::to_owned);
+        let kept = |sid: &str| sliding.as_deref() == Some(sid) || keep(sid);
+        let prev_order = self.closed_order.len();
+        self.closed_order.retain(|id| !kept(id) && self.sessions.contains_key(id));
+        let mut changed = self.closed_order.len() != prev_order;
+        if self.sessions.keys().filter(|id| !kept(id)).count() > MAX_CLOSED_SESSIONS {
+            let mut keep_closed: HashSet<String> = self.closed_order.iter().rev().take(MAX_CLOSED_SESSIONS).cloned().collect();
+            if keep_closed.len() < MAX_CLOSED_SESSIONS {
+                let mut rest: Vec<String> = self.sessions.keys().filter(|id| !kept(id) && !keep_closed.contains(id.as_str())).cloned().collect();
+                rest.sort_unstable();
+                keep_closed.extend(rest.into_iter().rev().take(MAX_CLOSED_SESSIONS - keep_closed.len()));
+            }
+            let prev = self.sessions.len();
+            self.sessions.retain(|id, _| kept(id) || keep_closed.contains(id.as_str()));
+            self.closed_order.retain(|id| self.sessions.contains_key(id));
+            changed |= self.sessions.len() != prev;
+        }
+        for (id, st) in &mut self.sessions {
+            if !kept(id) && st.closed.capacity() > st.closed.len() { st.closed.shrink_to_fit(); changed = true; }
+        }
+        let (prev_m, prev_a) = (self.shared_mounted.len(), self.adding.len());
+        self.shared_mounted.retain(|id| kept(id));
+        self.adding.retain(|n| kept(&n.session_id));
+        changed |= self.shared_mounted.len() != prev_m || self.adding.len() != prev_a;
+        self.shrink_transient_maps();
+        changed
+    }
+
+    fn shrink_transient_maps(&mut self) {
+        if self.sessions.is_empty() && self.sessions.capacity() > 0 { self.sessions.shrink_to_fit(); }
+        else if self.sessions.capacity() > self.sessions.len().max(16).saturating_mul(2) { let n = self.sessions.len(); self.sessions.shrink_to(n); }
+        if (self.closed_order.is_empty() && self.closed_order.capacity() > 4)
+            || self.closed_order.capacity() > self.closed_order.len().max(16).saturating_mul(2)
+        { self.closed_order.shrink_to_fit(); }
+        if self.shared_mounted.is_empty() { self.shared_mounted.shrink_to_fit(); }
+        else if self.shared_mounted.capacity() > self.shared_mounted.len().max(8).saturating_mul(2) { let n = self.shared_mounted.len(); self.shared_mounted.shrink_to(n); }
+        if self.adding.is_empty() && self.adding.capacity() > 4 { self.adding.shrink_to_fit(); }
     }
 }
 
@@ -456,6 +570,7 @@ impl Default for SideState {
             shared_open: None,
             shared_mounted: HashSet::new(),
             sessions: HashMap::new(),
+            closed_order: Vec::new(),
             adding: Vec::new(),
             chosen_new_tab: HashMap::new(),
             compact: Default::default(),
@@ -493,28 +608,40 @@ impl ResolvedRegion {
     }
 
     pub fn pane_active(&self, pane: SessionPane, stored: &SessionTabs) -> Option<String> {
-        let members: Vec<&ResolvedEntry> = self.strip.iter().filter(|e| e.pane == pane).collect();
+        let members = || self.strip.iter().filter(|e| e.pane == pane);
         if let Some(act) = self.active.as_deref()
-            && members.iter().any(|e| e.key == act)
+            && members().any(|e| e.key == act)
         {
             return Some(act.to_owned());
         }
         if let Some(shown) = stored.selected.get(&pane)
-            && members.iter().any(|e| e.key == *shown)
+            && members().any(|e| e.key == *shown)
         {
             return Some(shown.clone());
         }
         if pane != SessionPane::Side {
-            return members.first().map(|e| e.key.clone());
+            return members().next().map(|e| e.key.clone());
         }
-        let eligible: Vec<&&ResolvedEntry> = members.iter().filter(|e| e.tab.fallback).collect();
-        eligible
-            .iter()
-            .find(|e| !e.tab.pinned && !e.tab.first)
-            .or_else(|| eligible.iter().find(|e| !e.tab.pinned && e.tab.first))
-            .or_else(|| eligible.iter().find(|e| e.tab.pinned))
-            .map(|e| e.key.clone())
-            .or_else(|| members.first().map(|e| e.key.clone()))
+        let mut first_member = None;
+        let mut unpinned_first = None;
+        let mut pinned = None;
+        for e in members() {
+            if first_member.is_none() {
+                first_member = Some(e);
+            }
+            if !e.tab.fallback {
+                continue;
+            }
+            if !e.tab.pinned && !e.tab.first {
+                return Some(e.key.clone());
+            }
+            if !e.tab.pinned && unpinned_first.is_none() {
+                unpinned_first = Some(e);
+            } else if e.tab.pinned && pinned.is_none() {
+                pinned = Some(e);
+            }
+        }
+        unpinned_first.or(pinned).or(first_member).map(|e| e.key.clone())
     }
 
     pub fn entry(&self, key: &str) -> Option<&ResolvedEntry> {
@@ -525,7 +652,8 @@ impl ResolvedRegion {
 /// The panel providers: each running plugin that adds panels, sorted by `(order, plugin)`.
 pub fn all_panels(host: &dyn PanelsHost) -> Vec<PanelRegistration> {
     let mut out = host.panel_providers();
-    out.sort_by_key(|p| (p.order, p.plugin));
+    // One registration per plugin id, so `(order, plugin)` keys are unique.
+    out.sort_unstable_by_key(|p| (p.order, p.plugin));
     out
 }
 
@@ -579,7 +707,8 @@ pub fn bottom_stored_open(host: &dyn PanelsHost) -> bool {
 /// open with no tab in it, which draws nothing: its first tab opens it.
 pub fn panes_shown(host: &dyn PanelsHost) -> (bool, bool) {
     let bottom = bottom_open(host)
-        && resolve_side_region(host).is_some_and(|r| !r.pane_entries(SessionPane::Bottom).is_empty());
+        && resolve_side_region(host)
+            .is_some_and(|r| r.strip.iter().any(|e| e.pane == SessionPane::Bottom && !e.tab.hidden));
     (side_open(host), bottom)
 }
 
@@ -600,17 +729,15 @@ pub fn shown_new_tab<'a>(
     pane_active: Option<&str>,
 ) -> Option<&'a NewTabEntry> {
     let side = host.side();
-    let live: Vec<&NewTabEntry> = side
-        .adding
-        .iter()
-        .filter(|n| n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active)
-        .collect();
+    let is_live = |n: &NewTabEntry| {
+        n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active
+    };
     if let Some(chosen) = side.chosen_new_tab.get(&pane)
-        && let Some(found) = live.iter().copied().find(|n| n.id == *chosen)
+        && let Some(found) = side.adding.iter().find(|n| is_live(n) && n.id == *chosen)
     {
         return Some(found);
     }
-    live.last().copied()
+    side.adding.iter().rev().find(|n| is_live(n))
 }
 
 pub fn live_new_tabs<'a>(

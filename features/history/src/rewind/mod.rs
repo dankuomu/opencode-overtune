@@ -21,7 +21,7 @@ use opencode_kit::client::{PathAttachment, Ticket, TicketKind, Write};
 use opencode_kit::mention::{self, MentionKind};
 use opencode_kit::model::{self, Attachment, Inbox, Message, PromptComment, SessionInfo, Transcript};
 use opencode_kit::wire_error::WireError;
-use opencode_runtime::ContextFile;
+use opencode_runtime::{ContextFile, DehydratedFile};
 use opencode_ui::popup::{Align, Item, Menu, MenuButton as _, PopupHost};
 use rune::machine::Attempt;
 use rune::{El, LocalTime, Tx, icon};
@@ -38,6 +38,8 @@ pub struct SavedDraft {
     pub entry: Entry,
     pub caret: usize,
     pub files: Vec<Attachment>,
+    /// Durable SQLite blob attachment `(slot, stub)` entries not yet hydrated into `files`.
+    pub dehydrated: Vec<(usize, DehydratedFile)>,
     pub paths: Vec<PathAttachment>,
     /// The staged code-context cards the draft carries, which a rewind must not drop.
     pub context: Vec<ContextFile>,
@@ -49,6 +51,7 @@ impl SavedDraft {
     pub fn same_words(&self, other: &SavedDraft) -> bool {
         self.entry == other.entry
             && self.files == other.files
+            && self.dehydrated == other.dehydrated
             && self.paths == other.paths
             && self.context == other.context
             && self.quotes == other.quotes
@@ -57,6 +60,7 @@ impl SavedDraft {
     pub fn is_empty(&self) -> bool {
         self.entry.text.trim().is_empty()
             && self.files.is_empty()
+            && self.dehydrated.is_empty()
             && self.paths.is_empty()
             && self.context.is_empty()
             && self.quotes.is_empty()
@@ -78,7 +82,8 @@ pub struct RewindState {
     sessions: HashMap<String, SessionRevert>,
     /// Each session's prompt on its way back after a Stop (`take_back.rs`).
     taking: HashMap<String, take_back::TakeBack>,
-    /// Failed assistant message IDs whose prompt was already recalled on a limit/Go refusal.
+    /// Failed step keys (`{session_id}:{assistant_id}:{created_ms}`) whose prompt was already
+    /// recalled on a limit/Go refusal.
     recalled: HashSet<String>,
 }
 
@@ -125,8 +130,8 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn popup_open_at(&self, _anchor: &str) -> bool { false }
     fn dismiss_popup(&mut self, _tx: &mut Tx) {}
     fn open_message_popup(&mut self, _menu: Menu, _anchor: String, _session: String, _message_id: String, _tx: &mut Tx) {}
-    fn queue_pending(&mut self, _session: &str, _message_id: &str) {}
-    fn withdraw_pending(&mut self, _session: &str, _message_id: &str) {}
+    fn queue_pending(&mut self, _session: &str, _message_id: &str, _tx: &mut Tx) {}
+    fn withdraw_pending(&mut self, _session: &str, _message_id: &str, _tx: &mut Tx) {}
     fn fork_from_message(&mut self, _session: &str, _message_id: &str, _tx: &mut Tx) {}
 }
 
@@ -202,6 +207,7 @@ pub fn draft_from_message_with(
         entry: Entry { text: shown, pills },
         caret,
         files: model::user_files(id).to_vec(),
+        dehydrated: Vec::new(),
         paths,
         context: Vec::new(),
         quotes: model::user_comments(id).to_vec(),
@@ -228,7 +234,7 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
     }
     let Some(body) = host.transcript(session).and_then(|t| {
         t.messages.iter().find_map(|m| match m {
-            Message::User { id, text } if id == message_id => Some(text.clone()),
+            Message::User { id, text } if id == message_id => Some(text.as_cow().into_owned()),
             _ => None,
         })
     }) else {
@@ -593,7 +599,7 @@ pub fn message_items(host: &dyn RewindHost, session: &str, mid: &str, mut menu: 
 /// Runs message item `id` ([`message_items`]) on message `mid`.
 pub fn run_message_item(host: &mut dyn RewindHost, sid: &str, mid: &str, id: &str, tx: &mut Tx) {
     match id {
-        "queue" => host.queue_pending(sid, mid),
+        "queue" => host.queue_pending(sid, mid, tx),
         "copy" => {
             if let Some(body) = message_body(host, sid, mid).or_else(|| pending_body(host, sid, mid)).or_else(|| reply_body(host, sid, mid)) {
                 tx.copy(body);
@@ -606,7 +612,7 @@ pub fn run_message_item(host: &mut dyn RewindHost, sid: &str, mid: &str, id: &st
             tx.animated();
             rewind_to(host, sid, mid, tx);
         }
-        "delete" => host.withdraw_pending(sid, mid),
+        "delete" => host.withdraw_pending(sid, mid, tx),
         _ => {}
     }
 }
@@ -616,14 +622,13 @@ fn reply_body(host: &dyn RewindHost, session: &str, mid: &str) -> Option<String>
     let t = host.transcript(session)?;
     t.messages.iter().find_map(|m| match m {
         Message::Assistant(a) if a.id == mid => {
-            let texts: Vec<&str> = a
+            let texts: Vec<String> = a
                 .parts
                 .iter()
                 .filter_map(|p| match p {
-                    model::Part::Text { text } => Some(text.trim()),
+                    model::Part::Text { text } if !text.is_blank() => Some(text.with_str(|s| s.trim().to_owned())),
                     _ => None,
                 })
-                .filter(|t| !t.is_empty())
                 .collect();
             Some(texts.join("\n\n"))
         }
@@ -641,7 +646,7 @@ fn message_body(host: &dyn RewindHost, session: &str, mid: &str) -> Option<Strin
     let t = host.transcript(session)?;
     let shown = t.visible_len(revert);
     t.messages[..shown].iter().find_map(|m| match m {
-        Message::User { id, text } if id == mid => Some(text.clone()),
+        Message::User { id, text } if id == mid => Some(text.as_cow().into_owned()),
         _ => None,
     })
 }

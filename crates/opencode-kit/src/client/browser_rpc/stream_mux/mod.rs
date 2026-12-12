@@ -6,7 +6,7 @@
 mod stream;
 mod worker;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -20,7 +20,7 @@ use super::stream_wire::{
     MAX_PENDING_CONNECTS_PER_ATTACHMENT, MAX_STREAMS_PER_ATTACHMENT, MAX_WS_BUFFERED_BYTES,
     Frame, ResetCode, encode_frame,
 };
-use super::types::{CLOSE_ATTACHMENT_REPLACED, MuxCloseInfo, TunnelTarget};
+use super::types::{CLOSE_ATTACHMENT_REPLACED, MuxCloseInfo, TunnelTarget, setup_failed};
 pub use stream::{MuxStream, ReadOutcome};
 
 pub(super) const POLL_SLICE: Duration = Duration::from_millis(200);
@@ -307,7 +307,7 @@ impl ClientMux {
         on_closed: Box<dyn FnOnce(MuxCloseInfo) + Send + 'static>,
     ) -> Result<Arc<Self>, String> {
         let poller = Arc::new(
-            polling::Poller::new().map_err(|e| format!("Failed to create stream mux poller: {e}"))?,
+            polling::Poller::new().map_err(|e| setup_failed("create stream mux poller", &e))?,
         );
         let mux = Arc::new(Self {
             state: Mutex::new(MuxState {
@@ -327,7 +327,7 @@ impl ClientMux {
         std::thread::Builder::new()
             .name("browser-stream-mux".into())
             .spawn(move || worker::run_mux_loop(mux_thread, ws, on_closed))
-            .map_err(|e| format!("Failed to spawn browser stream mux thread: {e}"))?;
+            .map_err(|e| setup_failed("spawn browser stream mux thread", &e))?;
         Ok(mux)
     }
 
@@ -337,14 +337,14 @@ impl ClientMux {
 
     pub fn ping(&self) {
         let mut token = [0u8; 8];
-        let _ = getrandom::fill(&mut token);
+        getrandom::fill(&mut token).ok();
         let mut g = self.lock();
         if g.is_closed() {
             return;
         }
         g.enqueue_control(&Frame::Ping { token });
         drop(g);
-        let _ = self.poller.notify();
+        self.poller.notify().ok();
     }
 
     /// Requests clean detach closure: sends best-effort `GOAWAY` + WS close, settles every
@@ -355,7 +355,7 @@ impl ClientMux {
             g.lifecycle = MuxLifecycle::Closing { code, reason: reason.to_owned(), send_goaway: true };
         }
         drop(g);
-        let _ = self.poller.notify();
+        self.poller.notify().ok();
     }
 
     /// Opens one multiplexed TCP stream to `target` on the remote server.
@@ -379,36 +379,34 @@ impl ClientMux {
                     g.cfg.max_streams
                 ));
             }
+            let initial_window = g.cfg.stream_window_bytes;
+            let state = ClientStreamState {
+                status: StreamStatus::Opening,
+                send_window: 0,
+                recv_window: initial_window,
+                consumed_since_credit: 0,
+                inbound_chunks: VecDeque::new(),
+                inbound_offset: 0,
+                inbound_bytes: 0,
+                inbound_fin_received: false,
+                outbound_chunks: VecDeque::new(),
+                outbound_offset: 0,
+                outbound_bytes: 0,
+                outbound_fin: OutboundFin::None,
+                in_round_robin: false,
+                error: None,
+            };
             let mut candidate = g.next_stream_id;
             g.next_stream_id = if candidate >= 0xffff_fffe { 1 } else { candidate + 1 };
-            if g.streams.contains_key(&candidate) {
-                if let Some(id_free) = (1..=0xffff_fffe).find(|k| !g.streams.contains_key(k)) {
-                    candidate = id_free;
-                } else {
-                    return Err("Browser stream ID space exhausted.".into());
-                }
+            if let Entry::Vacant(v) = g.streams.entry(candidate) {
+                v.insert(state);
+            } else if let Some(id_free) = (1..=0xffff_fffe).find(|k| !g.streams.contains_key(k)) {
+                candidate = id_free;
+                g.streams.insert(candidate, state);
+            } else {
+                return Err("Browser stream ID space exhausted.".into());
             }
-            let initial_window = g.cfg.stream_window_bytes;
             g.pending_connects += 1;
-            g.streams.insert(
-                candidate,
-                ClientStreamState {
-                    status: StreamStatus::Opening,
-                    send_window: 0,
-                    recv_window: initial_window,
-                    consumed_since_credit: 0,
-                    inbound_chunks: VecDeque::new(),
-                    inbound_offset: 0,
-                    inbound_bytes: 0,
-                    inbound_fin_received: false,
-                    outbound_chunks: VecDeque::new(),
-                    outbound_offset: 0,
-                    outbound_bytes: 0,
-                    outbound_fin: OutboundFin::None,
-                    in_round_robin: false,
-                    error: None,
-                },
-            );
             g.enqueue_control(&Frame::Open {
                 stream_id: candidate,
                 host: target.host.clone(),
@@ -417,7 +415,7 @@ impl ClientMux {
             });
             candidate
         };
-        let _ = self.poller.notify();
+        self.poller.notify().ok();
 
         let mut g = self.lock();
         loop {
@@ -430,7 +428,7 @@ impl ClientMux {
                     );
                     g.streams.remove(&id);
                     drop(g);
-                    let _ = self.poller.notify();
+                    self.poller.notify().ok();
                 }
                 return Err("Browser tunnel open was cancelled.".into());
             }

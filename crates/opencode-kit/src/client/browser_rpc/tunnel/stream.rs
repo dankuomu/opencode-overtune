@@ -4,13 +4,14 @@
 //!
 //! Matches `packages/gui-plugins/src/browser/network-machine.ts`: retries transient prewarm
 //! failures (`Transport`, transient `Ticket` / 408 / 429 / 5xx) in-place with capped exponential
-//! backoff (6 attempts), notifies `on_stream_closed` if transient retries exhaust so the host can
-//! re-register cleanly, and keeps permanent failures (`Auth`, `Tls`, `Blocked`, `Protocol`)
-//! non-downgrading and terminal.
+//! backoff (6 attempts), notifies `on_stream_closed` when transient retries exhaust or when a
+//! ticket/handshake HTTP 400 or `Auth` race rejects the stale attachment so the host re-attaches
+//! with a fresh `connection_id` and ticket instead of permanently wedging the proxy, and keeps
+//! permanent infrastructure failures (`Tls`, `Blocked`, `Protocol`) non-downgrading and terminal.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rune_core::time::Instant;
@@ -67,9 +68,9 @@ impl AttachmentEndpoint {
     }
 
     fn grant(&self, target: &TunnelTarget, extra_ports: &[u16]) {
-        let _ = self.server.browser_rpc_tunnel_grant(
-            &self.location, &self.session_id, &self.connection_id, target, extra_ports,
-        );
+        self.server
+            .browser_rpc_tunnel_grant(&self.location, &self.session_id, &self.connection_id, target, extra_ports)
+            .ok();
     }
 
     fn open(&self, target: &TunnelTarget, abort: &AbortHandle) -> Result<String, RpcCallError> {
@@ -87,7 +88,7 @@ impl AttachmentEndpoint {
     }
 
     fn close(&self, tunnel_id: &str) {
-        let _ = self.server.browser_rpc_tunnel_close(&self.location, &self.session_id, &self.connection_id, tunnel_id);
+        self.server.browser_rpc_tunnel_close(&self.location, &self.session_id, &self.connection_id, tunnel_id).ok();
     }
 }
 
@@ -148,6 +149,15 @@ enum TransportEffect {
     NotifyStreamClosed(MuxCloseInfo),
 }
 
+/// Whether a terminal prewarm failure should emit `NotifyStreamClosed` so the host tears down
+/// the stale attachment and re-attaches with a fresh `connection_id` and ticket instead of
+/// leaving the loopback proxy permanently wedged in `TransportState::Failed`.
+fn should_notify_stream_closed(err: &TunnelUpgradeError) -> bool {
+    is_retryable_upgrade_error(err)
+        || matches!(err.kind, TunnelUpgradeFailureKind::Ticket | TunnelUpgradeFailureKind::Auth)
+        || err.status_code == Some(400)
+}
+
 fn step_transport(state: &mut TransportState, event: TransportEvent) -> TransportEffect {
     match event {
         TransportEvent::Activate { server_advertised, forced_legacy } => {
@@ -171,12 +181,14 @@ fn step_transport(state: &mut TransportState, event: TransportEvent) -> Transpor
                 *state = TransportState::Retrying { attempt, next_at: now + delay };
                 return TransportEffect::ScheduleRetry { delay };
             }
+            let notify = should_notify_stream_closed(&error);
+            let reason = error.message.clone();
             *state = TransportState::Failed(error);
-            if retryable {
+            if notify {
                 return TransportEffect::NotifyStreamClosed(MuxCloseInfo {
                     code: 1006,
                     replaced: false,
-                    reason: String::new(),
+                    reason,
                 });
             }
             TransportEffect::None
@@ -293,32 +305,53 @@ impl TransportController {
         on_reset_pools: Arc<dyn Fn() + Send + Sync + 'static>,
     ) {
         let server_advertised = capabilities.iter().any(|c| c == STREAM_CAPABILITY);
-        #[allow(clippy::disallowed_methods)]
-        let forced_legacy = std::env::var("OPENCODE_BROWSER_TUNNEL_TRANSPORT")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy"));
+        static FORCED_LEGACY: OnceLock<bool> = OnceLock::new();
+        let forced_legacy = *FORCED_LEGACY.get_or_init(|| {
+            std::env::var_os("OPENCODE_BROWSER_TUNNEL_TRANSPORT")
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy"))
+        });
         if matches!(
             self.step(TransportEvent::Activate { server_advertised, forced_legacy }),
             TransportEffect::SpawnPrewarm
         ) {
             let ctrl = self.clone();
-            std::thread::Builder::new()
+            let closed_slot: StreamClosedSlot = Arc::new(Mutex::new(Some(on_stream_closed)));
+            let spawn_slot = closed_slot.clone();
+            let spawn_pools = on_reset_pools.clone();
+            if let Err(err) = std::thread::Builder::new()
                 .name("browser-tunnel-prewarm".into())
                 .spawn(move || {
-                    ctrl.run_prewarm_loop(on_stream_ready, on_stream_closed, on_reset_pools);
+                    ctrl.run_prewarm_loop(on_stream_ready, closed_slot, on_reset_pools);
                 })
-                .ok();
+            {
+                let upgrade_err = TunnelUpgradeError::new(
+                    TunnelUpgradeFailureKind::Transport,
+                    format!("Failed to spawn browser tunnel prewarm thread: {err}"),
+                );
+                if let TransportEffect::NotifyStreamClosed(info) = self.step(
+                    TransportEvent::PrewarmAttemptFailed {
+                        attempt: MAX_PREWARM_ATTEMPTS,
+                        error: upgrade_err,
+                        now: Instant::now(),
+                    },
+                ) {
+                    spawn_pools();
+                    if let Some(cb) = lock(&spawn_slot).take() {
+                        cb(info);
+                    }
+                }
+            }
         }
     }
 
     fn run_prewarm_loop(
         self: &Arc<Self>,
         on_stream_ready: Box<dyn FnOnce() + Send + 'static>,
-        on_stream_closed: Box<dyn FnOnce(MuxCloseInfo) + Send + 'static>,
+        closed_slot: StreamClosedSlot,
         on_reset_pools: Arc<dyn Fn() + Send + Sync + 'static>,
     ) {
         let mut ready_cb = Some(on_stream_ready);
-        let closed_slot: StreamClosedSlot = Arc::new(Mutex::new(Some(on_stream_closed)));
         loop {
             let attempt = {
                 let g = lock(&self.state);
@@ -372,6 +405,7 @@ impl TransportController {
                         other => {
                             self.emit_diag(TunnelDiag::PrewarmFailed { attempt, kind, phase, status, cause, retryable });
                             if let TransportEffect::NotifyStreamClosed(info) = other {
+                                on_reset_pools();
                                 let cb = lock(&closed_slot).take();
                                 if let Some(cb) = cb {
                                     cb(info);

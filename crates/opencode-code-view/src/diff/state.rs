@@ -12,7 +12,8 @@ use rune_kit::diff::{
     DiffHighlightProvider, DiffMode, DiffRowKind, DiffState, FileDiff, LineRef, PreparedDiff, Side,
 };
 
-use super::highlight::{DiffSyntax, DiffSyntaxData, empty_shared_files};
+pub use super::highlight::ACTIVE_FULL_TEXT_BYTES;
+use super::highlight::{DiffSyntax, DiffSyntaxData, MAX_FULL_TEXT_BYTES, empty_shared_files};
 pub use crate::prepared::PreparedDiffDoc;
 use crate::{GAP_H, HEADER_H, KeyMatch, LINE_H, NOTE_H, RowHeights, drop_off_ui};
 
@@ -30,6 +31,7 @@ pub struct DiffDocState {
     pub state: DiffState,
     pub(crate) expand_mode: ExpandMode,
     pub(crate) hide_file_headers: bool,
+    pub(crate) can_reload_working_tree: bool,
     pub(crate) syntax: Rc<DiffSyntax>,
     pub(crate) heights: RowHeights,
     pub find: super::find::DiffFind,
@@ -50,7 +52,7 @@ impl DiffDocState {
         if expand_mode == ExpandMode::Expand { state.set_gaps_expanded(true); }
         let syntax = DiffSyntax::from_data(state.shared_files(), data);
         state.set_highlight_provider(Rc::clone(&syntax) as Rc<dyn DiffHighlightProvider>);
-        let mut doc = Self { state, expand_mode, hide_file_headers, syntax, heights: RowHeights::default(), find: Default::default(), overview: Default::default() };
+        let mut doc = Self { state, expand_mode, hide_file_headers, can_reload_working_tree: false, syntax, heights: RowHeights::default(), find: Default::default(), overview: Default::default() };
         if let Some(q) = find_query { doc.seed_find(q); doc.refind(); }
         doc
     }
@@ -63,14 +65,15 @@ impl DiffDocState {
     }
 
     pub fn inline(file: FileDiff) -> Self { let mut doc = Self::new(vec![file]); doc.hide_file_headers = true; doc }
-    pub fn inline_prepared(file: FileDiff) -> PreparedDiffDoc { Self::prepared_inner(vec![file], DiffMode::Unified, ExpandMode::Collapse, None, None, true) }
-    pub fn prepared(files: Vec<FileDiff>, mode: DiffMode, expand_mode: ExpandMode, active_path: Option<&str>, find_query: Option<String>) -> PreparedDiffDoc { Self::prepared_inner(files, mode, expand_mode, active_path, find_query, false) }
+    pub fn inline_prepared(file: FileDiff) -> PreparedDiffDoc { Self::prepared_inner(vec![file], DiffMode::Unified, ExpandMode::Collapse, None, None, true, MAX_FULL_TEXT_BYTES) }
+    pub fn prepared(files: Vec<FileDiff>, mode: DiffMode, expand_mode: ExpandMode, active_path: Option<&str>, find_query: Option<String>) -> PreparedDiffDoc { Self::prepared_inner(files, mode, expand_mode, active_path, find_query, false, MAX_FULL_TEXT_BYTES) }
+    pub fn prepared_with_deferred_cap(files: Vec<FileDiff>, mode: DiffMode, expand_mode: ExpandMode, active_path: Option<&str>, find_query: Option<String>, deferred_cap: usize) -> PreparedDiffDoc { Self::prepared_inner(files, mode, expand_mode, active_path, find_query, false, deferred_cap) }
 
-    fn prepared_inner(mut files: Vec<FileDiff>, mode: DiffMode, expand_mode: ExpandMode, active_path: Option<&str>, find_query: Option<String>, hide_file_headers: bool) -> PreparedDiffDoc {
+    fn prepared_inner(mut files: Vec<FileDiff>, mode: DiffMode, expand_mode: ExpandMode, active_path: Option<&str>, find_query: Option<String>, hide_file_headers: bool, deferred_cap: usize) -> PreparedDiffDoc {
         files.shrink_to_fit();
         let only = active_path.and_then(|p| files.iter().position(|f| f.path() == p || f.old_path.as_deref() == Some(p)));
         let mut syntax = DiffSyntaxData::empty();
-        syntax.extract_sources(&files, only);
+        syntax.extract_sources(&files, only, deferred_cap);
         let mut prepared = PreparedDiff::with_options(files, mode, true, only)
             .with_attached_texts(syntax.attached.iter().map(|(f, s)| (*f, Arc::clone(&s.text))));
         prepared.strip_sources();
@@ -91,11 +94,95 @@ impl DiffDocState {
     pub fn has_pending_highlights(&self) -> bool { self.syntax.has_pending() }
     pub fn side_line(&self, f: usize, side: Side, n: u32) -> Option<&str> { self.state.line_text(f, LineRef::new(side, n)) }
 
+    pub fn can_reload_working_tree(&self) -> bool { self.can_reload_working_tree }
+
+    /// Enables or disables stripping inactive full-file source texts on single-file preview
+    /// switches. Only live working-tree reviews (`ChangeMode::Git` backed by a live server)
+    /// may set this to `true`; historical Turn/Branch snapshots and offline/fixture diffs must
+    /// keep it `false` so unrecoverable source texts are never dropped.
+    pub fn set_can_reload_working_tree(&mut self, reloadable: bool) {
+        self.can_reload_working_tree = reloadable;
+    }
+
+    fn active_full_text_budget(&self) -> usize {
+        if self.can_reload_working_tree && self.state.only().is_some() {
+            ACTIVE_FULL_TEXT_BYTES
+        } else {
+            MAX_FULL_TEXT_BYTES
+        }
+    }
+
+    /// Trims inactive caches while viewing a single file (`only() == Some(active)`):
+    /// - When [`Self::can_reload_working_tree`] is `true` (live working-tree review), evicts
+    ///   non-active attached/deferred full-file texts above `max_bytes`, detaches them from
+    ///   `DiffState`, drops non-active highlight chunks, and cancels evicted syntax sessions.
+    /// - When `false` (historical Turn/Branch or offline/fixture diffs), never drops unrecoverable
+    ///   source text: demotes non-active attached texts back to raw deferred `Arc<str>`s to free
+    ///   derived line-start tables, highlight chunks, and syntax sessions.
+    pub fn trim_inactive_full_texts(&mut self, max_bytes: usize) -> bool {
+        let Some(active) = self.state.only() else {
+            return false;
+        };
+        let (detached, evicted_def, evicted_chunks) =
+            self.syntax.trim_inactive(active, max_bytes, self.can_reload_working_tree);
+        let dropped_arcs: Vec<_> = detached
+            .iter()
+            .map(|(ev, _)| *ev)
+            .filter(|&ev| ev != active)
+            .filter_map(|ev| self.state.detach_file_text(ev))
+            .collect();
+        let trimmed = !detached.is_empty()
+            || !evicted_def.is_empty()
+            || !evicted_chunks.is_empty()
+            || !dropped_arcs.is_empty();
+        if trimmed {
+            drop_off_ui((detached, evicted_def, evicted_chunks, dropped_arcs));
+        }
+        trimmed
+    }
+
     pub fn show_only(&mut self, file: Option<usize>) {
-        if let Some(f) = file { self.syntax.touch_attached(f); }
         let prev = self.state.only();
         self.state.show_only(file);
-        if self.state.only() != prev && self.find_open() { self.refind(); }
+        let mut attached = false;
+        match self.state.only() {
+            Some(f) => {
+                if !self.can_reload_working_tree {
+                    // Demote non-active line tables before indexing `f` so historical/offline
+                    // switches never evict unrecoverable `deferred` texts under `MAX_FULL_TEXT_BYTES`.
+                    self.trim_inactive_full_texts(MAX_FULL_TEXT_BYTES);
+                }
+                if !self.syntax.touch_attached(f) {
+                    let lazy_text = self
+                        .syntax
+                        .take_deferred(f)
+                        .or_else(|| self.state.files().get(f).and_then(|fd| fd.text(Side::New)).map(Arc::<str>::from));
+                    if let Some(shared) = lazy_text {
+                        attached = self.attach_shared_text(f, shared, Some(f));
+                    }
+                }
+                if self.can_reload_working_tree {
+                    self.trim_inactive_full_texts(ACTIVE_FULL_TEXT_BYTES);
+                }
+            }
+            None => {
+                for (f, shared) in self.syntax.take_all_deferred() {
+                    if !self.syntax.touch_attached(f) {
+                        attached |= self.attach_shared_text(f, shared, None);
+                    }
+                }
+                let file_count = self.state.files().len();
+                for f in 0..file_count {
+                    if !self.syntax.touch_attached(f) {
+                        let lazy_text = self.state.files().get(f).and_then(|fd| fd.text(Side::New)).map(Arc::<str>::from);
+                        if let Some(shared) = lazy_text {
+                            attached |= self.attach_shared_text(f, shared, None);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.find_open() { self.find.clear_slab(); } else if self.state.only() != prev || attached { self.refind(); }
     }
 
     pub fn set_wrap(&mut self, wrap: bool) { if self.state.wrap() != wrap { self.heights.clear(); self.state.set_wrap(wrap); } }
@@ -121,8 +208,9 @@ impl DiffDocState {
         self.syntax.clear_files();
         self.heights.clear();
         self.overview.clear();
-        let (s, src) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
-        if !s.is_empty() || !src.is_empty() { drop_off_ui((s, src)); }
+        if !self.find_open() { self.find.clear_slab(); }
+        let (s, (src, def)) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
+        if !s.is_empty() || !src.is_empty() || !def.is_empty() { drop_off_ui((s, src, def)); }
         self.syntax.reset(16);
     }
 
@@ -136,7 +224,7 @@ impl DiffDocState {
     pub fn set_files(&mut self, mut files: Vec<FileDiff>) {
         files.shrink_to_fit();
         let mut extracted = DiffSyntaxData::empty();
-        extracted.extract_sources(&files, None);
+        extracted.extract_sources(&files, None, MAX_FULL_TEXT_BYTES);
         files.iter_mut().for_each(FileDiff::strip_sources);
         self.set_shared_files(if files.is_empty() { empty_shared_files() } else { Rc::new(files) });
         if !extracted.attached.is_empty() {
@@ -157,19 +245,30 @@ impl DiffDocState {
         if self.find_open() { self.refind(); }
     }
 
-    pub fn attach_file_text(&mut self, path: &str, text: &str) -> bool {
-        let Some(f) = self.file_index(path) else { return false };
-        let shared: Arc<str> = Arc::from(text);
-        let Some(evicted) = self.syntax.attach(f, Arc::clone(&shared), self.state.only().or(Some(self.state.visible_file()))) else {
-            self.text_failed(path);
+    fn attach_shared_text(&mut self, f: usize, shared: Arc<str>, active: Option<usize>) -> bool {
+        let budget = self.active_full_text_budget();
+        let Some((evicted, evicted_def)) = self.syntax.attach(f, Arc::clone(&shared), active, budget) else {
             return false;
         };
         let evicted_ids: Vec<usize> = evicted.iter().map(|(ev, _)| *ev).collect();
         let dropped_arcs: Vec<_> = evicted_ids.iter().filter(|&&ev| ev != f).filter_map(|&ev| self.state.detach_file_text(ev)).collect();
         self.state.attach_file_text(f, shared);
-        if !evicted.is_empty() || !dropped_arcs.is_empty() { drop_off_ui((evicted, dropped_arcs)); }
+        if !evicted.is_empty() || !evicted_def.is_empty() || !dropped_arcs.is_empty() {
+            drop_off_ui((evicted, evicted_def, dropped_arcs));
+        }
         self.syntax.invalidate_for_files(f, &evicted_ids);
         if self.expand_mode == ExpandMode::Expand { self.state.set_gaps_expanded(true); }
+        true
+    }
+
+    pub fn attach_file_text(&mut self, path: &str, text: &str) -> bool {
+        let Some(f) = self.file_index(path) else { return false };
+        let shared: Arc<str> = Arc::from(text);
+        let active = self.state.only().or(Some(self.state.visible_file()));
+        if !self.attach_shared_text(f, shared, active) {
+            self.text_failed(path);
+            return false;
+        }
         if self.find_open() { self.refind(); }
         true
     }
@@ -180,11 +279,11 @@ impl DiffDocState {
 
     pub fn clear_full_texts(&mut self) -> bool {
         if self.syntax.attached_bytes() == 0 { return false; }
-        let (s, src) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
-        if !s.is_empty() || !src.is_empty() { drop_off_ui((s, src)); }
+        let (s, (src, def)) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
+        if !s.is_empty() || !src.is_empty() || !def.is_empty() { drop_off_ui((s, src, def)); }
         self.heights.clear();
         self.syntax.reset(16);
-        if self.find_open() { self.refind(); }
+        if self.find_open() { self.refind(); } else { self.find.clear_slab(); }
         true
     }
 
@@ -222,7 +321,14 @@ impl DiffDocState {
 
     pub fn estimated_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
         let files = if !self.files().is_empty() && seen.insert(self.files_ptr()) { files_bytes(self.files()) } else { 0 };
-        files.saturating_add(self.syntax.attached_bytes()).saturating_add(self.syntax.chunks_bytes()).saturating_add(self.state.row_count() * 48).saturating_add(self.overview.estimated_bytes())
+        files
+            .saturating_add(self.syntax.attached_bytes())
+            .saturating_add(self.syntax.chunks_bytes())
+            .saturating_add(self.syntax.source_fingerprints_bytes())
+            .saturating_add(self.state.row_count() * 48)
+            .saturating_add(self.heights.estimated_bytes())
+            .saturating_add(self.find.estimated_bytes())
+            .saturating_add(self.overview.estimated_bytes())
     }
 }
 

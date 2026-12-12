@@ -11,17 +11,17 @@
 
 mod parents;
 mod router;
+mod sync;
 pub mod tools;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use opencode_kit::client::{DEFAULT_SERVER, Server};
+use opencode_kit::client::Server;
 use opencode_kit::client_mcp::{
     ClientMcp, ClientMcpOptions, McpCall, RECONNECT_MAX, RECONNECT_MIN, UNSUPPORTED_RETRY,
 };
@@ -30,6 +30,10 @@ use opencode_kit::model::SessionInfo;
 use opencode_kit::path;
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+pub use self::sync::sync_window;
+use self::sync::Registration;
 
 pub const MCP_NAME: &str = "rune";
 pub const SESSION_NOT_OPEN_ERROR: &str = "This session isn't open in OpenCode (Rune)";
@@ -79,7 +83,7 @@ static GLOBAL_HUB: OnceLock<Arc<RuneMcpHub>> = OnceLock::new();
 
 type EndpointKey = (String, u64);
 type FolderKey = (EndpointKey, String);
-type ParkedBusy = HashMap<ServerKey, BTreeMap<String, String>>;
+type ParkedBusy = FxHashMap<ServerKey, BTreeMap<String, String>>;
 
 fn global_hub() -> Arc<RuneMcpHub> {
     GLOBAL_HUB.get_or_init(RuneMcpHub::new).clone()
@@ -93,10 +97,22 @@ fn clean_dir(raw: &str) -> String {
 /// separators and folds case so tabs referencing the same folder with different casing
 /// share one `ClientMcp` WebSocket instead of booting duplicate server locations.
 fn folder_key(dir: &str) -> String {
-    if path::windows(dir) {
-        dir.replace('\\', "/").to_lowercase()
+    if !path::windows(dir) {
+        return dir.to_owned();
+    }
+    if dir.is_ascii() {
+        let mut out = String::with_capacity(dir.len());
+        for ch in dir.chars() {
+            out.push(if ch == '\\' { '/' } else { ch.to_ascii_lowercase() });
+        }
+        return out;
+    }
+    // Preserve whole-string Unicode case folding (e.g. Greek final sigma: `C:\ΟΣ` -> `c:/ος`).
+    let out = dir.to_lowercase();
+    if out.contains('\\') {
+        out.replace('\\', "/")
     } else {
-        dir.to_owned()
+        out
     }
 }
 
@@ -134,6 +150,10 @@ pub trait RuneMcpHost: opencode_kernel::AppEnv {
     fn draft_dir(&self) -> &str;
     fn tab_count(&self) -> usize;
     fn tab_at(&self, index: usize) -> Option<McpTab<'_>>;
+    /// Collects all open tabs in one pass so hosts can precompute busy roots once (`O(R + I + P + T)`).
+    fn collect_tabs(&self) -> Vec<McpTab<'_>> {
+        (0..self.tab_count()).filter_map(|i| self.tab_at(i)).collect()
+    }
     fn sessions(&self) -> &[SessionInfo];
     fn session(&self, id: &str) -> Option<&SessionInfo>;
     fn sessions_version(&self) -> (u64, u64);
@@ -170,7 +190,7 @@ struct WindowEntry {
     folders: BTreeMap<String, String>,
     routed_exact: Option<String>,
     routed_root: Option<String>,
-    open_roots: HashSet<String>,
+    open_roots: FxHashSet<String>,
     known_parents: parents::KnownParents,
     tx: Sender<RoutedCall>,
     waker: Waker,
@@ -178,16 +198,18 @@ struct WindowEntry {
 
 struct HubInner {
     /// Per window, per server it has tabs on.
-    windows: HashMap<(u64, EndpointKey), WindowEntry>,
+    windows: FxHashMap<(u64, EndpointKey), WindowEntry>,
     /// Open connections and whether `browser_*` tools were suppressed in the last pushed catalog.
-    connections: HashMap<FolderKey, (ClientMcp, bool)>,
+    connections: FxHashMap<FolderKey, (ClientMcp, bool)>,
     /// Explicit lifecycle for the single shared `desktop-rune-mcp-router` service.
     router: RouterState,
     /// Per `(window_id, EndpointKey)` set of session IDs actively suppressing legacy `browser_*`
     /// calls because `experimental.browser` v4 is attached (or in short transient reconnect).
-    browser_rpc_attached: HashMap<(u64, EndpointKey), BTreeSet<String>>,
-    /// The plugin tools generation the open connections listed (`tools::generation`).
-    tools_generation: u64,
+    browser_rpc_attached: FxHashMap<(u64, EndpointKey), BTreeSet<String>>,
+    /// `(provider_configured, tools::generation())` the open connections and `catalog` listed.
+    tools_key: (bool, u64),
+    /// Cached tool catalog (and lazy remote-filtered slice) for `tools_key`.
+    catalog: tools::LazyCatalog,
     reconnect_min: Duration,
     reconnect_max: Duration,
     unsupported_retry: Duration,
@@ -206,11 +228,12 @@ impl RuneMcpHub {
     pub fn with_timings(reconnect_min: Duration, reconnect_max: Duration, unsupported_retry: Duration) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(HubInner {
-                windows: HashMap::new(),
-                connections: HashMap::new(),
+                windows: FxHashMap::default(),
+                connections: FxHashMap::default(),
                 router: RouterState::Stopped,
-                browser_rpc_attached: HashMap::new(),
-                tools_generation: tools::generation(),
+                browser_rpc_attached: FxHashMap::default(),
+                tools_key: tools::catalog_key(),
+                catalog: tools::LazyCatalog::default(),
                 reconnect_min,
                 reconnect_max,
                 unsupported_retry,
@@ -271,7 +294,7 @@ impl RuneMcpHub {
         self: &Arc<Self>,
         window_id: u64,
         entry: WindowEntry,
-        keep: &HashSet<ServerKey>,
+        keep: &FxHashSet<ServerKey>,
         parked_busy: &ParkedBusy,
         retired: Vec<parents::ParentsMap>,
     ) {
@@ -304,7 +327,7 @@ impl RuneMcpHub {
             }
             let needs_reconcile = !dropped.is_empty()
                 || parked_changed
-                || inner.tools_generation != tools::generation()
+                || inner.tools_key != tools::catalog_key()
                 || inner.windows.get(&(window_id, key.clone())).is_none_or(|prev| {
                     prev.runtime.is_sidecar() != entry.runtime.is_sidecar()
                         || prev.server.as_ref().map(Server::is_local) != entry.server.as_ref().map(Server::is_local)
@@ -347,8 +370,8 @@ impl RuneMcpHub {
     }
 
     fn reconcile_locked(hub: &Arc<Self>, inner: &mut HubInner) -> Vec<ClientMcp> {
-        let mut wanted: HashMap<FolderKey, (Server, String)> = HashMap::new();
-        let mut remote_endpoints: HashSet<EndpointKey> = HashSet::new();
+        let mut wanted: FxHashMap<FolderKey, (Server, String)> = FxHashMap::default();
+        let mut remote_endpoints: FxHashSet<EndpointKey> = FxHashSet::default();
         for win in inner.windows.values() {
             let Some(srv) = &win.server else { continue };
             let ep = srv.endpoint_key();
@@ -365,9 +388,11 @@ impl RuneMcpHub {
         }
 
         let mut removed = Vec::new();
-        let generation = tools::generation();
-        let retool = std::mem::replace(&mut inner.tools_generation, generation) != generation;
-        let mut catalog = tools::LazyCatalog::default();
+        let tools_key = tools::catalog_key();
+        let retool = std::mem::replace(&mut inner.tools_key, tools_key) != tools_key;
+        if retool {
+            inner.catalog = tools::LazyCatalog::default();
+        }
         // Drop local-only `browser_*`, `knobs_*`, and `settings_*` tools from `tools/list` on
         // remote servers (same-machine security boundary). Keep `browser_*` listed on local servers
         // so unattached sessions (unopened tabs, subagents, failed attaches) can fall back to them,
@@ -385,7 +410,7 @@ impl RuneMcpHub {
             }
             let want_suppressed = suppress_for(&k.0);
             if retool || *was_suppressed != want_suppressed {
-                if conn.set_tools(catalog.get(want_suppressed)) {
+                if conn.set_tools(inner.catalog.get(want_suppressed)) {
                     *was_suppressed = want_suppressed;
                 } else {
                     stale.push(k.clone());
@@ -406,12 +431,11 @@ impl RuneMcpHub {
             if inner.connections.contains_key(&key) {
                 continue;
             }
-            let Some(call_tx) = inner.router.ensure_running(hub) else {
-                continue;
-            };
+            let call_tx = inner.router.ensure_running(hub);
 
             let suppress = suppress_for(&key.0);
-            let mut opts = ClientMcpOptions::new(MCP_NAME, dir, catalog.get(suppress)).with_instructions(MCP_INSTRUCTIONS);
+            let mut opts =
+                ClientMcpOptions::new(MCP_NAME, dir, inner.catalog.get(suppress)).with_instructions(MCP_INSTRUCTIONS);
             let fast_local = srv.is_local() && inner.reconnect_min == RECONNECT_MIN && inner.reconnect_max == RECONNECT_MAX;
             opts.reconnect_min = if fast_local { Duration::from_millis(150) } else { inner.reconnect_min };
             opts.reconnect_max = if fast_local { Duration::from_secs(2) } else { inner.reconnect_max };
@@ -471,27 +495,6 @@ impl Drop for WindowMcp {
     fn drop(&mut self) { self.remove_from_hub(); }
 }
 
-/// Explicit window-registration sync state machine (`Absent <-> Published`).
-#[derive(Clone, Copy, Default)]
-enum Registration { #[default] Absent, Published { routing: u64, sessions: (u64, u64) } }
-
-enum Publish { Keep, CheckParents, Remove, Update }
-
-impl Registration {
-    fn step(&mut self, next: Option<(u64, (u64, u64))>) -> Publish {
-        match (*self, next) {
-            (Self::Absent, None) => Publish::Keep,
-            (Self::Published { routing: wr, sessions: ws }, Some((nr, ns))) if wr == nr && ws == ns => Publish::Keep,
-            (Self::Published { routing: wr, .. }, Some((nr, ns))) if wr == nr => {
-                *self = Self::Published { routing: nr, sessions: ns };
-                Publish::CheckParents
-            }
-            (_, None) => { *self = Self::Absent; Publish::Remove }
-            (_, Some((routing, sessions))) => { *self = Self::Published { routing, sessions }; Publish::Update }
-        }
-    }
-}
-
 pub fn setup_rune_mcp(host: &mut dyn RuneMcpHost, waker: Waker) {
     host.rune_mcp_mut().waker = waker;
     close_rune_mcp(host);
@@ -509,155 +512,32 @@ pub fn poll(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
     poll_calls_only(host, tx)
 }
 
-/// Drains incoming routed MCP calls and expires timed-out plugin calls without re-running `sync_window`.
-pub fn poll_calls_only(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
+/// Non-blocking pop of one queued incoming routed MCP call, if any.
+pub fn try_recv_call(host: &dyn RuneMcpHost) -> Option<RoutedCall> {
+    host.rune_mcp().rx.try_recv().ok()
+}
+
+/// Executes an already-popped routed MCP call (`first`), drains any remaining queued calls, and
+/// expires timed-out plugin calls without re-running `sync_window`.
+pub fn finish_poll_calls(host: &mut dyn RuneMcpHost, first: Option<RoutedCall>, tx: &mut Tx) -> bool {
     let mut changed = false;
-    while let Ok(routed) = host.rune_mcp().rx.try_recv() {
+    if let Some(routed) = first {
         tools::execute(host, &routed.target_session, routed.call, tx);
         changed = true;
+        while let Ok(routed) = host.rune_mcp().rx.try_recv() {
+            tools::execute(host, &routed.target_session, routed.call, tx);
+        }
     }
     changed | host.expire_plugin_calls(tx)
 }
 
-fn mcp_active(host: &dyn RuneMcpHost) -> Option<&Server> {
-    if host.is_launch_waiting() || host.is_stage() {
-        return None;
-    }
-    let (server, allow_send) = host.live_server()?;
-    if host.rune_mcp().force_enabled {
-        return Some(server);
-    }
-    // Headless `--client-mcp` is strictly for local mock servers, never the default `:4096` server.
-    if host.is_headless() {
-        return (host.client_mcp_flag() && server.base != DEFAULT_SERVER).then_some(server);
-    }
-    allow_send.then_some(server)
+/// Drains incoming routed MCP calls and expires timed-out plugin calls without re-running `sync_window`.
+pub fn poll_calls_only(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
+    let first = try_recv_call(host);
+    finish_poll_calls(host, first, tx)
 }
 
-fn routing_stamp(host: &dyn RuneMcpHost, server: &Server) -> u64 {
-    let mut h = DefaultHasher::new();
-    let active = host.active_server();
-    (server.endpoint_key(), server.is_local(), active, tools::generation()).hash(&mut h);
-    let route = host.route();
-    route.hash(&mut h);
-    match route {
-        McpRoute::Draft(_) => host.draft_dir().hash(&mut h),
-        McpRoute::Session { server: route_srv, id: sid } if route_srv == active => {
-            (host.session(sid).map(|i| i.directory.as_str()), host.root_of(sid)).hash(&mut h);
-        }
-        McpRoute::Session { .. } | McpRoute::Home => {}
-    }
-    let tab_count = host.tab_count();
-    tab_count.hash(&mut h);
-    for i in 0..tab_count {
-        if let Some(t) = host.tab_at(i) {
-            (t.id, t.directory, t.server, t.busy).hash(&mut h);
-            if t.server == active && t.busy {
-                host.session(t.id).map(|i| i.directory.as_str()).hash(&mut h);
-            }
-        }
-    }
-    h.finish()
-}
-
-pub fn sync_window(host: &dyn RuneMcpHost) {
-    let active_srv = mcp_active(host);
-    let next = active_srv.map(|server| (routing_stamp(host, server), host.sessions_version()));
-    let mcp = host.rune_mcp();
-    let mut reg = mcp.registration.get();
-    let action = reg.step(next);
-    mcp.registration.set(reg);
-    match action {
-        Publish::Keep => return,
-        Publish::Remove => { mcp.remove_from_hub(); return; }
-        Publish::CheckParents => {
-            let Some(server) = active_srv else { return };
-            let ep = server.endpoint_key();
-            let mut retired = Vec::new();
-            let (known_parents, changed) = parents::resolve(host, host.active_server(), ep.clone(), None, &mut retired);
-            if !changed {
-                close_later(Vec::new(), std::iter::empty(), retired);
-                return;
-            }
-            if mcp.hub.update_parents(mcp.window_id, &ep, known_parents, retired) {
-                return;
-            }
-        }
-        Publish::Update => (),
-    }
-    let Some(server) = active_srv.cloned() else { return };
-
-    let active = host.active_server().clone();
-    let mut folders: BTreeMap<String, String> = BTreeMap::new();
-    let mut add = |raw: &str| {
-        let d = clean_dir(raw);
-        if !d.is_empty() {
-            folders.entry(folder_key(&d)).or_insert(d);
-        }
-    };
-    match host.route() {
-        McpRoute::Session { server: route_srv, id: sid } if route_srv == &active => {
-            if let Some(info) = host.session(sid) {
-                add(&info.directory);
-            }
-        }
-        McpRoute::Draft(_) => add(host.draft_dir()),
-        McpRoute::Session { .. } | McpRoute::Home => {}
-    }
-    let tab_count = host.tab_count();
-    // Attach only to actively busy background tabs (in addition to the routed session/draft
-    // above): idle background tabs do not invoke MCP tools, and holding a persistent WebSocket
-    // per idle tab boots every restored tab's server location (and its stdio MCP servers) at
-    // launch and re-boots evicted locations on reconnect.
-    let mut parked_busy: ParkedBusy = HashMap::new();
-    for i in 0..tab_count {
-        if let Some(t) = host.tab_at(i)
-            && t.busy
-        {
-            if t.server == &active {
-                add(host.session(t.id).map_or(t.directory, |info| info.directory.as_str()));
-            } else {
-                let d = clean_dir(t.directory);
-                if !d.is_empty() {
-                    parked_busy.entry(t.server.clone()).or_default().entry(folder_key(&d)).or_insert(d);
-                }
-            }
-        }
-    }
-
-    let mut open_roots: HashSet<String> = (0..tab_count)
-        .filter_map(|i| host.tab_at(i).filter(|t| t.server == &active).map(|t| t.id.to_owned()))
-        .collect();
-    let (routed_exact, routed_root) = match host.route() {
-        McpRoute::Session { server: route_srv, id: sid } if route_srv == &active => {
-            let root = host.root_of(sid).to_owned();
-            open_roots.insert(sid.to_owned());
-            open_roots.insert(root.clone());
-            (Some(sid.to_owned()), Some(root))
-        }
-        _ => (None, None),
-    };
-
-    // The servers the window has tabs on keep their entries (and connections) while it shows another.
-    let mut keep: HashSet<ServerKey> = (0..tab_count).filter_map(|i| host.tab_at(i).map(|t| t.server.clone())).collect();
-    keep.insert(active.clone());
-    let mut retired = Vec::new();
-    let (known_parents, _) = parents::resolve(host, &active, server.endpoint_key(), Some(&keep), &mut retired);
-    let entry = WindowEntry {
-        runtime: active,
-        server: Some(server),
-        folders,
-        routed_exact,
-        routed_root,
-        open_roots,
-        known_parents,
-        tx: mcp.tx.clone(),
-        waker: mcp.waker.clone(),
-    };
-    mcp.hub.update_window(mcp.window_id, entry, &keep, &parked_busy, retired);
-}
-
-fn take_windows(windows: &mut HashMap<(u64, EndpointKey), WindowEntry>, mut pred: impl FnMut(u64, &WindowEntry) -> bool) -> Vec<WindowEntry> {
+fn take_windows(windows: &mut FxHashMap<(u64, EndpointKey), WindowEntry>, mut pred: impl FnMut(u64, &WindowEntry) -> bool) -> Vec<WindowEntry> {
     let keys: Vec<_> = windows.iter().filter(|((w, _), win)| pred(*w, win)).map(|(k, _)| k.clone()).collect();
     keys.into_iter().filter_map(|k| windows.remove(&k)).collect()
 }

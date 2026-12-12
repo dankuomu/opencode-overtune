@@ -36,11 +36,15 @@ impl App {
     /// `QueueFirst`).
     pub fn submit_mode(&mut self, mode: SubmitMode, tx: &mut Tx) {
         let alternate = mode == SubmitMode::Alternate;
+        if !self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() && attachments::stage_incompatible_audio(self) {
+            crate::status_toast::say(self, opencode_i18n::t!("rune.send.uploading.title"), opencode_i18n::t!("rune.send.uploading.description"));
+            return;
+        }
         // An undo of a queued prompt holds the submit; a queued prompt open in the composer goes
         // back to the queue (Return / Alt+Return) or steers (Mod+Return) instead of a new send
         // (`composer/model.ts:540-560`).
         if let Route::Session { id, .. } = (*self.route).clone()
-            && let Some(q) = self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(&id)
+            && let Some(q) = crate::queue::QueueHost::queue_ops(self).get(&id)
         {
             if q.undoing() {
                 return;
@@ -88,6 +92,7 @@ impl App {
             && !self.composer_ext.attach.any()
             && self.composer_ext.attach.context.is_empty()
             && self.composer_ext.attach.uploads.is_empty()
+            && !self.has_pending_draft_blobs()
             && !self.kernel.slots.get(&crate::quote::QUOTE).any()
         {
             if self.opening.is_none()
@@ -98,7 +103,7 @@ impl App {
                 // The row `steer_first` will steer, from the key it shows under: none while a change
                 // is on its way or the first row is pending, so no flight launches for nothing.
                 if let Some(first) = crate::queue::first_steerable(self, &id) {
-                    let from = crate::queue::row_key(self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(&id), &first);
+                    let from = crate::queue::row_key(crate::queue::QueueHost::queue_ops(self).get(&id), &first);
                     crate::queue::launch_row_steer(self, &id, &from, &first.id, &first.steer_target_key(), tx);
                 } else {
                     tx.instant();
@@ -118,6 +123,10 @@ impl App {
     }
 
     fn send_prompt(&mut self, mode: SubmitMode, launch_from: Option<&str>, tx: &mut Tx) {
+        self.send_prompt_inner(mode, launch_from, true, tx);
+    }
+
+    fn send_prompt_inner(&mut self, mode: SubmitMode, launch_from: Option<&str>, clear_draft: bool, tx: &mut Tx) {
         let alternate = mode == SubmitMode::Alternate;
         // Held, not dropped, while the session still opens (`submit.rs`).
         if self.hold_submit(mode) { return; }
@@ -137,6 +146,18 @@ impl App {
             } else {
                 tx.instant();
             }
+            return;
+        }
+        let prev_key = crate::restore::draft_key(&self.route);
+        if clear_draft
+            && (self.has_pending_draft_blobs()
+                || prev_key.as_deref().is_some_and(|k| self.retry_unhydrated_draft_blobs(k, true)))
+        {
+            crate::status_toast::say(
+                self,
+                opencode_i18n::t!("rune.send.loadingAttachments.title"),
+                opencode_i18n::t!("rune.send.loadingAttachments.description"),
+            );
             return;
         }
         let wire = self.mention_wire();
@@ -166,6 +187,21 @@ impl App {
             return;
         }
         let command = self.slash_command(&wire.text);
+        // Match official `packages/app/src/composer/submit.ts`: block live non-slash, non-shell
+        // prompts when no available model is selected so the composer stays intact and no empty
+        // session starts.
+        if command.is_none() && matches!(*self.source, Source::Live { .. }) && self.fixture_run.stage.is_none() {
+            let resolved = self.picked_choice().1.unwrap_or_else(|| self.selection().model);
+            let loaded = self.composer_ext.pickers.models_loaded();
+            if resolved.id.is_empty() || (loaded && !self.composer_ext.pickers.is_model_available(&resolved)) {
+                crate::status_toast::say(
+                    self,
+                    opencode_i18n::t!("prompt.toast.modelAgentRequired.title"),
+                    opencode_i18n::t!("prompt.toast.modelAgentRequired.description"),
+                );
+                return;
+            }
+        }
         // Commands take no path attachments or quotes; they wait in the composer for the next prompt.
         let mut refs = if command.is_none() { std::mem::take(&mut self.composer_ext.attach.paths) } else { Vec::new() };
         for r in &mut refs {
@@ -223,6 +259,8 @@ impl App {
             crate::surfaces::browser::rpc::person_came(self, &id);
         }
         if prompt.command.is_some() {
+            // `send_command` moves `composer_ext.attach.files` into `PendingExec` on send so
+            // they never leak into the next prompt and restore cleanly if the command fails.
             return self.send_command(prompt, alternate, tx);
         }
         let quotes = prompt.comments.clone();
@@ -243,7 +281,10 @@ impl App {
             opencode_kit::mention::set_user_path_attachments(&local, prompt.attachments.clone());
             opencode_kit::model::set_user_secrets(&local, attached_secrets);
             crate::session::composer::secrets::clear_attached(self);
-            self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
+            let admitted = self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
+            if admitted && clear_draft {
+                self.cancel_pending_draft_blobs(&id);
+            }
             if queue {
                 // Sent in place, the reader stays where they are.
                 if session_view::TimelineHost::smooth_timeline(self)
@@ -368,14 +409,23 @@ impl App {
         {
             let t = self.transcripts.entry(id.clone()).or_insert_with(|| Transcript::new(id.clone(), vec![]));
             // As the server's copy will read, so a session mention's badge stays put when it lands.
-            t.messages.push(Message::User { id: local.clone(), text: wire.text });
+            t.messages.push(Message::User { id: local.clone(), text: wire.text.into() });
         }
         if stay_in_place {
             session_view::composer::land_in_place(self, &id, &local, &from, tx);
         } else {
             session_view::composer::land(self, &id, &local, &from, tx);
         }
+        if starting && !session_view::TimelineHost::smooth_timeline(self) {
+            tx.settle();
+        }
         self.composer.clear();
+        if clear_draft {
+            self.cancel_pending_draft_blobs(&id);
+            if let Some(prev) = prev_key.as_deref().filter(|p| *p != id) {
+                self.promote_draft_blobs(prev, &id);
+            }
+        }
         crate::plugin_host::services::composer_state::on_composer_edit(self);
         rune::marks::mark("send.landed");
     }
@@ -410,7 +460,7 @@ impl App {
         let saved_secrets = crate::session::composer::secrets::capture(self);
         crate::session::composer::secrets::clear_attached(self);
         let mode = if alternate { SubmitMode::Alternate } else { SubmitMode::Default };
-        self.send_prompt(mode, launch_from, tx);
+        self.send_prompt_inner(mode, launch_from, false, tx);
         if let Some((sid, list)) = saved_lc
             && let Some(session) = self.kernel.slots.get_mut(&crate::line_comments::LINE_COMMENTS).sessions.get_mut(&sid)
         {

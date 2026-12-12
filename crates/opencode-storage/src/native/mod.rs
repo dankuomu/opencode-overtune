@@ -5,6 +5,7 @@
 
 mod boot;
 mod dbfile;
+mod handoff_packet;
 pub(crate) mod lease;
 pub mod boot_record;
 pub mod import;
@@ -16,10 +17,14 @@ pub(crate) mod sql;
 mod writer;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+const CLAIM_PENDING: u8 = 0;
+const CLAIM_RUNNING: u8 = 1;
+const CLAIM_CANCELLED: u8 = 2;
 
 pub use boot::{BootReport, Opening};
 pub use import::{ImportConfig, ImportGroup};
@@ -181,12 +186,108 @@ impl Backend {
         backend
     }
 
-    pub(crate) fn evictable(&self) -> bool {
+    pub(crate) fn has_backing(&self) -> bool {
         self.backing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn evictable(&self) -> bool {
+        self.has_backing()
+    }
+
+    pub(crate) fn evictable_docs(&self) -> bool {
+        self.evictable()
+    }
+
+    pub(crate) fn evictable_state(&self) -> bool {
+        self.evictable()
     }
 
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
         self.evictable()
+    }
+
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.evictable()
+    }
+
+    /// Reads one cold state row synchronously through the storage thread (never call on the UI
+    /// thread). Returns [`crate::ColdRead::Unavailable`] when offline or on a 2 s timeout.
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> crate::ColdRead {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::GetState {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            done: Box::new(move |value| {
+                tx.send(value).ok();
+            }),
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(crate::ColdRead::Unavailable)
+    }
+
+    /// Runs an atomic SQLite compare-and-set claim on `state(name, key)` synchronously on the
+    /// storage thread (`BEGIN IMMEDIATE`). Returns `Unavailable` on writer re-entry, offline, or
+    /// 2 s queue timeout (atomically cancelling before SQLite runs; once the writer enters the
+    /// transaction, waits for its reply so an in-flight commit can never be orphaned).
+    pub(crate) fn claim_state_sync(
+        &self,
+        name: &str,
+        key: &str,
+        value: Arc<str>,
+        can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+    ) -> crate::StateClaim {
+        if std::thread::current().name() == Some(crate::WRITER_THREAD) {
+            return crate::StateClaim::Unavailable;
+        }
+        let gate = Arc::new(AtomicU8::new(CLAIM_PENDING));
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::ClaimState {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            value,
+            can_claim,
+            gate: gate.clone(),
+            done: Box::new(move |outcome| {
+                tx.send(outcome).ok();
+            }),
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Disconnected) => crate::StateClaim::Unavailable,
+            Err(RecvTimeoutError::Timeout) => {
+                if gate
+                    .compare_exchange(
+                        CLAIM_PENDING,
+                        CLAIM_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    crate::StateClaim::Unavailable
+                } else {
+                    rx.recv().unwrap_or(crate::StateClaim::Unavailable)
+                }
+            }
+        }
+    }
+
+    /// Runs an atomic conditional SQLite delete of `state(name, key)` synchronously on the
+    /// storage thread (`BEGIN IMMEDIATE`). Returns `false` on writer re-entry, mismatch, offline,
+    /// or 2 s timeout.
+    pub(crate) fn release_state_claim_sync(&self, name: &str, key: &str, expected: &str) -> bool {
+        if std::thread::current().name() == Some(crate::WRITER_THREAD) {
+            return false;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::ReleaseStateClaim {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            expected: expected.to_owned(),
+            done: Box::new(move |released| {
+                tx.send(released).ok();
+            }),
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
     }
 
     /// Asynchronously asks a running storage thread to release SQLite idle page-cache memory
@@ -221,7 +322,7 @@ impl Backend {
                 let queue = self.queue.clone();
                 let urgent = self.urgent.clone();
                 // Below normal: a commit the UI thread asked for (`commit_soon`) never preempts it.
-                let spawned = std::thread::Builder::new().name("opencode-storage".into()).spawn(move || {
+                let spawned = std::thread::Builder::new().name(crate::WRITER_THREAD.into()).spawn(move || {
                     boot::priority(-1);
                     parked.run(rx, queue, urgent)
                 });
@@ -315,8 +416,8 @@ impl Backend {
         }
     }
 
-    pub(crate) fn close(&self) -> FlushReport {
-        let report = self.flush(FlushReason::Quit, Duration::from_secs(2));
+    pub(crate) fn close_with(&self, reason: FlushReason) -> FlushReport {
+        let report = self.flush(reason, Duration::from_secs(2));
         // Before the writer stops (its repage may move pages): the journal is clean only once
         // every draft it holds is checkpointed into the database (or the database was clean).
         journal::finish(!report.timed_out && crate::write_trouble().is_none() && (report.clean || report.checkpointed));
@@ -324,10 +425,10 @@ impl Backend {
         self.backing.store(false, Ordering::Release);
         self.sqlite_bytes.store(0, Ordering::Relaxed);
         if let Writer::Running { tx, join } = w {
-            tx.send(writer::Msg::Stop).ok();
+            tx.send(writer::Msg::Stop { reason }).ok();
             join.join().ok();
         }
-        // The writer's last write and its repage are done: another process may have the profile.
+        // The writer's last write (and repage on normal quit) is done: another process may have the profile.
         lease::release();
         report
     }
@@ -339,6 +440,9 @@ fn answer_offline(cmd: Cmd) {
         Cmd::PluginRecord { done: Some(done), .. } => done(Ok(())),
         Cmd::Outbox { op, done } => crate::outbox::offline(op, done),
         Cmd::LoadState { done: Some(done), .. } | Cmd::LoadDocs { done: Some(done), .. } | Cmd::LoadOutbox { done: Some(done) } => done(),
+        Cmd::GetState { done, .. } => done(crate::ColdRead::Unavailable),
+        Cmd::ClaimState { done, .. } => done(crate::StateClaim::Unavailable),
+        Cmd::ReleaseStateClaim { done, .. } => done(false),
         Cmd::GetBlob { done, .. } => done(None),
         Cmd::GetPreview { done, .. } => done(None),
         Cmd::GetCache { done, .. } => done(None),

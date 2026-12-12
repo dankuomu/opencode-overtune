@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    AuthChallenge, DownloadFile, ExtensionActionSnapshot, PageContextMenu, PageDialog,
-    PermissionPrompt, PickedElement, PreviewKindTag, TabSnapshot, WireCookie,
+    AuthChallenge, CpuPixelFormat, DownloadFile, ExtensionActionSnapshot, PageContextMenu,
+    PageDialog, PermissionPrompt, PickedElement, PreviewKindTag, TabSnapshot, WireCookie,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,9 +91,30 @@ pub enum EngineMsg {
         /// Chromium's OS process sandbox (`no_sandbox: 0`) is active for this engine run.
         #[serde(default)]
         os_sandbox: bool,
+        /// The engine is actively producing CPU BGRA `CpuFrame`s (software OSR mode).
+        #[serde(default)]
+        software_frames: bool,
+        /// Negotiated damage-aware shared-memory CPU OSR protocol version (`0` when disabled).
+        #[serde(default)]
+        cpu_shm_version: u32,
     },
-    ProfileCookies { request_id: u64, cookies: Vec<WireCookie> },
-    ProfileCookiesImported { request_id: u64, imported: u32, failed: u32 },
+    ProfileCookies {
+        request_id: u64,
+        cookies: Vec<WireCookie>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    ProfileCookiesImported {
+        request_id: u64,
+        imported: u32,
+        failed: u32,
+        #[serde(default)]
+        skipped_existing: u32,
+        #[serde(default)]
+        aborted_nonempty: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     ProfileProbeReady { request_id: u64, written: bool, cache_dir: String },
     ProfileActionDone { request_id: u64, ok: bool },
     /// Requests bytes for a remote workspace or artifact preview from the app host.
@@ -168,7 +189,46 @@ pub enum EngineMsg {
     InspectState { tab_id: u64, active: bool, picked: Option<PickedElement> },
     CdpResponse { tab_id: u64, request_id: u64, ok: bool, result: Value },
     CdpEvent { tab_id: u64, method: String, params: Value, session_id: Option<String> },
-    CpuFrame { tab_id: u64, frame_id: u64, width: u32, height: u32, bgra_b64: String },
+    CpuFrame {
+        tab_id: u64,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        bgra_b64: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        downscaled: bool,
+    },
+    /// Engine requests host-allocated shared-memory slots for a tab's software OSR frames.
+    CpuShmRequest {
+        tab_id: u64,
+        request_id: u64,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        format: CpuPixelFormat,
+    },
+    /// Small JSON control message announcing a software OSR frame written into a granted SHM slot.
+    CpuShmFrame {
+        tab_id: u64,
+        generation: u64,
+        slot: u32,
+        seq: u64,
+        predecessor: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        #[serde(default)]
+        format: CpuPixelFormat,
+        #[serde(default)]
+        full: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dirty_rects: Vec<[u32; 4]>,
+    },
+    /// Engine released its shared-memory mappings for `(tab_id, generation)`.
+    CpuShmRelease {
+        tab_id: u64,
+        generation: u64,
+    },
     /// Windows: a finished BGRA frame in the named D3D11 shared texture. The app signals the
     /// named shared fence to `frame_id` once it has read it (`rune::native_surface::windows`).
     SharedFrame {

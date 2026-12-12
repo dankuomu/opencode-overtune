@@ -6,10 +6,7 @@ use opencode_kit::client::Server;
 use rune::Tx;
 use rune::time::Instant;
 
-use crate::data::{
-    fetch_live_dir, fetch_live_find, file_tab_key, load_fixture_workspace, parse_path_and_line,
-    rank_file_query,
-};
+use crate::data::{fetch_live_dir, fetch_live_find, file_tab_key, load_fixture_workspace};
 use crate::{
     DirBatch, FilesHost, FilesJob, FilesReply, TreeLoadEvent, TreeRefreshEffect, TreeRefreshEvent,
     code_paths, delimited, html, narrow, path_index, video, watch,
@@ -71,7 +68,9 @@ pub(crate) fn spawn_dir_batch(
     generation: u64,
 ) {
     let dir_key = Some(path_index::DirKey::live(&server.base, &directory));
-    let (sender, waker) = (host.files().dir_results.0.clone(), host.files().waker.clone());
+    let files = host.files();
+    let (sender, waker) = (files.dir_results.0.clone(), files.waker.clone());
+    files.pending_dir_batches.set(files.pending_dir_batches.get().saturating_add(1));
     let fallback = dirs.iter().map(|rel| (rel.clone(), None)).collect();
     let mut guard = DirBatchGuard {
         sender,
@@ -166,6 +165,7 @@ impl crate::FilesPane {
         init(&mut doc);
         let ws = self.sessions.entry(sid.to_owned()).or_default();
         ws.docs.insert(path.to_owned(), doc);
+        ws.docs_rev = ws.docs_rev.wrapping_add(1);
         after(ws, waker);
     }
 }
@@ -185,11 +185,23 @@ pub fn ensure_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
         let ws = pane.sessions.entry(session_id.to_owned()).or_default();
         ws.expanded_dirs.insert("src".into());
         ws.expanded_dirs.insert("src/net".into());
+        let mut loaded_any = false;
         for (path, text) in contents {
-            if !ws.docs.contains_key(&path) {
-                insert_derived_previews(ws, &path, &text);
-                ws.docs.insert(path.clone(), wrap.doc(&path, &text));
+            if let std::collections::hash_map::Entry::Vacant(v) = ws.docs.entry(path) {
+                let path = v.key();
+                if let Some(table) = delimited::Table::parse(path, &text) {
+                    ws.tables.insert(path.to_owned(), table.into());
+                }
+                if let Some(page) = html::Page::parse(path, &text) {
+                    ws.html.insert(path.to_owned(), page);
+                }
+                let doc = wrap.doc(path, &text);
+                v.insert(doc);
+                loaded_any = true;
             }
+        }
+        if loaded_any {
+            ws.docs_rev = ws.docs_rev.wrapping_add(1);
         }
         ws.tree_load.step(TreeLoadEvent::Loaded);
         ws.rebuild_tree();
@@ -286,6 +298,7 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
                 doc.set_missing();
             }
             ws.docs.insert(path.to_owned(), doc);
+            ws.docs_rev = ws.docs_rev.wrapping_add(1);
             ws.rebuild_tree();
             close_pdf
         };
@@ -325,8 +338,8 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
             // workspace directory (`packages/app/src/workspaces/files/model.tsx`), so fall back to
             // `directory` (matching `boot.rs`'s markdown image fetch); `video::source` still enforces
             // strict `browser_policy::verify_within_root` (`O_NOFOLLOW`/non-reparse, local fixed
-            // drive, existing regular file strictly inside `video_dir`), so refused symlink/junction,
-            // UNC/autofs, and missing paths remain rejected.
+            // drive) for relative paths and verifies absolute files directly. Symlink/junction,
+            // UNC/autofs and missing paths remain rejected.
             let video_dir = if server.is_local() {
                 host.session_physical_directory(session_id).unwrap_or_else(|| directory.clone())
             } else {
@@ -371,11 +384,37 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
         let wrap = pane.wrap;
         let ws = pane.sessions.entry(session_id.to_owned()).or_default();
         ws.evicted_docs.remove(path);
-        if !ws.docs.get(path).is_some_and(is_doc_loaded) {
-            ws.docs.insert(path.to_owned(), wrap.doc(path, ""));
+        match ws.docs.get_mut(path) {
+            Some(doc) if is_doc_loaded(doc) => {}
+            Some(doc) => *doc = wrap.doc(path, ""),
+            None => {
+                ws.docs.insert(path.to_owned(), wrap.doc(path, ""));
+            }
         }
     }
     read_file(host, session_id, path, false);
+}
+
+/// Reads `path` for an expanded patchless script file row and records it in `script_loaded`
+/// only when no document already exists in `ws.docs` (never adopting plugin-owned
+/// `Workspace.OpenDocument` handles or viewer tabs) so budgets and sweeps can evict it once
+/// unpinned.
+pub fn read_script_file(host: &mut dyn FilesHost, sid: &str, path: &str, force: bool) {
+    if !host.is_live() {
+        return;
+    }
+    {
+        let pane = host.files_mut();
+        let ws = pane.sessions.entry(sid.to_owned()).or_default();
+        if !ws.docs.contains_key(path)
+            && !ws.tab_opened.contains(path)
+            && !ws.evicted_docs.contains(path)
+        {
+            ws.script_loaded.insert(path.to_owned());
+        }
+        pane.pin_script_doc(sid, path);
+    }
+    read_file(host, sid, path, force);
 }
 
 /// Reads `path` for `sid` unless a read runs already (`content`); `force` reads even when it
@@ -393,20 +432,30 @@ pub fn read_file(host: &mut dyn FilesHost, sid: &str, path: &str, force: bool) {
 pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64) {
     let Some(server) = host.live_server().cloned() else { return };
     let Some(directory) = crate::data::read_directory(host, sid, path) else {
-        host.files_mut().reads.abandon(sid, path);
+        let pane = host.files_mut();
+        pane.reads.abandon(sid, path);
+        let ws = pane.sessions.entry(sid.to_owned()).or_default();
+        ws.docs_rev = ws.docs_rev.wrapping_add(1);
         return;
     };
     let (find, prior, need_image_cache) = {
         let ws = host.files().sessions.get(sid);
         let doc = ws.and_then(|w| w.docs.get(path));
         let find = doc.and_then(|d| d.find_query());
-        let prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
+        let mut prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
+        if let Some(&(start, end)) = ws.and_then(|w| w.pending_jump.get(path)) {
+            let lo = start.saturating_sub(opencode_code_view::CHUNK_LINES / 2).max(1);
+            let hi = end.max(start).saturating_add(opencode_code_view::CHUNK_LINES);
+            prior.mounted = (lo, hi);
+        }
         let forced_source = ws.is_some_and(|w| w.is_forced_source(path));
         let need_cache = crate::image::is_image(path) || (crate::image::is_svg(path) && !forced_source);
         (find, prior, need_cache)
     };
     let Some(local_pdf) = crate::pdf::prepare_pdf_read(host, &server, sid, &directory, path) else { return };
     let pane = host.files_mut();
+    let ws = pane.sessions.entry(sid.to_owned()).or_default();
+    ws.docs_rev = ws.docs_rev.wrapping_add(1);
     let image_cache = need_image_cache.then(|| pane.image_cache());
     pane.reads
         .start(&server, &directory, sid, path, attempt, find, prior, image_cache, local_pdf);
@@ -420,12 +469,22 @@ pub fn open_html_in_browser(host: &mut dyn FilesHost, sid: &str, path: &str, tx:
 /// Opens `path` from the Files sidebar tree/filter: routes workspace HTML files to the browser
 /// pane when [`FilesHost::opens_as_page`] is true (`packages/gui-plugins/src/file/renderer.tsx`),
 /// otherwise opens the file in the Files viewer.
+/// Where a file was opened from, which decides whether the tree beside it stays shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenOrigin {
+    /// The Files sidebar: its tree, or what its filter finds.
+    Sidebar,
+    /// Anywhere else: Open file, quick open, a link, the agent's `open_file`.
+    Elsewhere,
+}
+
+/// Opens `path` picked in the Files sidebar (its tree or its filter's results).
 pub fn open_workspace_file_or_page(host: &mut dyn FilesHost, path: &str, preview: bool, tx: &mut Tx) {
     let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
     if host.opens_as_page(path) {
         open_html_in_browser(host, &sid, path, tx);
     } else {
-        open_workspace_file_for_session(host, &sid, path, preview, None, true, tx);
+        open_workspace_file_from(host, &sid, path, preview, None, true, OpenOrigin::Sidebar, tx);
     }
 }
 
@@ -442,12 +501,19 @@ pub fn open_workspace_file_at(host: &mut dyn FilesHost, path: &str, preview: boo
 pub fn open_workspace_file_for_session(
     host: &mut dyn FilesHost, sid: &str, path: &str, preview: bool, lines: Option<(u32, u32)>, steal_focus: bool, tx: &mut Tx,
 ) {
+    open_workspace_file_from(host, sid, path, preview, lines, steal_focus, OpenOrigin::Elsewhere, tx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_workspace_file_from(
+    host: &mut dyn FilesHost, sid: &str, path: &str, preview: bool, lines: Option<(u32, u32)>, steal_focus: bool, origin: OpenOrigin, tx: &mut Tx,
+) {
     // A skill's or a machine's file is no file of the folder the browser pane can show.
     if lines.is_none() && !crate::data::is_virtual(path) && host.opens_as_page(path) {
         host.open_workspace_preview(sid, path, tx);
         return;
     }
-    open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, false, tx);
+    open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, false, origin, tx);
 }
 
 /// Opens `path` directly in the Files viewer (preserving Markdown/image/SVG/video/CSV/Office
@@ -456,7 +522,7 @@ pub fn open_workspace_file_for_session(
 pub fn open_workspace_file_viewer(
     host: &mut dyn FilesHost, sid: &str, path: &str, preview: bool, lines: Option<(u32, u32)>, steal_focus: bool, tx: &mut Tx,
 ) {
-    open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, false, tx);
+    open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, false, OpenOrigin::Elsewhere, tx);
 }
 
 /// Prepares `path` in `sid` for a fresh agent preview open, mirroring `watch::reload` for videos
@@ -497,7 +563,7 @@ pub fn prepare_preview_reload(host: &mut dyn FilesHost, sid: &str, path: &str) -
 pub fn open_workspace_file_source(
     host: &mut dyn FilesHost, sid: &str, path: &str, preview: bool, lines: Option<(u32, u32)>, steal_focus: bool, tx: &mut Tx,
 ) {
-    open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, true, tx);
+    open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, true, OpenOrigin::Elsewhere, tx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,6 +575,7 @@ fn open_workspace_file_in_viewer(
     lines: Option<(u32, u32)>,
     steal_focus: bool,
     force_source: bool,
+    origin: OpenOrigin,
     tx: &mut Tx,
 ) {
     // Snapshot existing concrete `file:` tabs (including restored-on-launch preview tabs) before
@@ -519,11 +586,19 @@ fn open_workspace_file_in_viewer(
         let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
         ws.tab_opened.extend(prior_tabs);
         ws.tab_opened.insert(path.to_owned());
+        ws.script_loaded.remove(path);
         // Apply forced source mode *before* `ensure_file_loaded` so `start_read` sees
         // `is_forced_source()` and skips eager 2x SVG rasterization.
         if force_source {
             ws.close_preview(path);
             ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
+        }
+        // Record `pending_jump` *before* `ensure_file_loaded` so `start_read` seeds
+        // `Prior::mounted` around the jump target and prewarms its highlight chunks on Frame 1.
+        if let Some((start, end)) = lines
+            && ws.docs.get(path).is_none_or(|d| d.content().is_loading())
+        {
+            ws.pending_jump.insert(path.to_owned(), (start, end));
         }
     }
     if host.files().sessions.get(sid).is_some_and(|w| w.tree_load.is_failed()) {
@@ -531,8 +606,7 @@ fn open_workspace_file_in_viewer(
     }
     ensure_file_loaded(host, sid, path);
     watch::watch(host, sid, path);
-    // A file outside the session's folder (`links::open_outside_file`), and a skill's virtual
-    // file, is not in its tree.
+    // Absolute paths and virtual files have no row in the session's tree.
     let outside = crate::data::is_outside(path);
     let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
     ws.narrow = ws.narrow.step(narrow::NarrowFilesEvent::Opened);
@@ -549,6 +623,7 @@ fn open_workspace_file_in_viewer(
         if let Some(doc) = ws.docs.get_mut(path)
             && !doc.content().is_loading()
         {
+            ws.pending_jump.remove(path);
             let scroll_key = format!("file-code-{sid}-{path}-scroll");
             doc.scroll_to_lines(&scroll_key, start, end, tx);
         } else {
@@ -558,6 +633,7 @@ fn open_workspace_file_in_viewer(
     // Last, after `scroll_to_lines`'s `tx.instant()`: a side region this opens flies on
     // `SIDE_SPRING` (`show_pane_tab`). Removes the transient `file:open` tab once a concrete
     // file is picked (`file/renderer.tsx:128`).
+    host.file_tab_opening(sid, origin);
     host.open_side_tab(sid, &file_tab_key(path), preview, steal_focus, true, tx);
     // Preview-tab replacement in `features/panels` overwrites the slot without firing
     // `on_side_tab_closing`, so drop displaced file buffers and server watches immediately.
@@ -579,7 +655,7 @@ pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: 
     {
         return;
     }
-    let open_paths: std::collections::HashSet<String> = open_file_tab_paths(host, sid).into_iter().collect();
+    let open_paths: rustc_hash::FxHashSet<String> = open_file_tab_paths(host, sid).into_iter().collect();
     let stale: Vec<String> = {
         let Some(ws) = host.files().sessions.get(sid) else { return };
         ws.tab_opened
@@ -601,6 +677,7 @@ pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: 
             pane.reads.clear(sid, path);
             pane.forget_video_auth(sid, path);
             pane.mounted_image_pins.retain(|(s, p)| !(s == sid && p == path));
+            pane.mounted_script_pins.borrow_mut().retain(|(s, p)| !(s == sid && p == path));
         }
         if let Some(ws) = pane.sessions.get_mut(sid) {
             for path in &stale {
@@ -622,22 +699,10 @@ pub fn filtered_sidebar_files(host: &dyn FilesHost, session_id: &str) -> Vec<Str
 /// The files of `session_id`'s workspace whose path holds `query`, best first: the server's
 /// finds, then the files the tree has listed.
 pub fn filtered_files(host: &dyn FilesHost, session_id: &str, query: &str) -> Vec<String> {
-    let q = query.trim();
     let Some(ws) = host.files().sessions.get(session_id) else {
         return Vec::new();
     };
-    let mut pool: Vec<String> = ws.search.found().to_vec();
-    let (clean, _) = parse_path_and_line(q);
-    let local = ws.local_files(clean.trim(), 100);
-    if pool.is_empty() {
-        return local;
-    }
-    for f in local {
-        if !pool.contains(&f) {
-            pool.push(f);
-        }
-    }
-    rank_file_query(&pool, q)
+    ws.filtered_files_cached(query).to_vec()
 }
 
 pub fn submit_files_filter(host: &mut dyn FilesHost, tx: &mut Tx) {

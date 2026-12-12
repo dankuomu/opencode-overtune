@@ -143,12 +143,10 @@ fn sync_cached_links(session_key: &str, messages: &[Message], opts: &Options<'_>
 }
 
 fn pick_title(detail: &str, candidates: &[Option<&str>]) -> String {
-    let norm_detail = detail.trim_end_matches('/').to_ascii_lowercase();
+    let norm_detail = detail.trim_end_matches('/');
     for cand in candidates.iter().flatten() {
         let trimmed = cand.trim();
-        if !trimmed.is_empty()
-            && bare(trimmed).trim_end_matches('/').to_ascii_lowercase() != norm_detail
-        {
+        if !trimmed.is_empty() && !bare(trimmed).trim_end_matches('/').eq_ignore_ascii_case(norm_detail) {
             return trimmed.to_owned();
         }
     }
@@ -287,7 +285,7 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
             let (gh, rest): (Vec<Cand>, Vec<Cand>) = newest.into_iter().partition(|c| c.base.kind == LinkKind::GitHub);
             let live = app.live();
             let waker = (*app.waker).clone();
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity((gh.len() + rest.len()).min(DEFAULT_LIMIT));
             for item in gh.into_iter().chain(rest).take(DEFAULT_LIMIT) {
                 let pr_info = if item.base.kind == LinkKind::GitHub {
                     if live {
@@ -318,7 +316,9 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
                     .or(item.tab_icon)
                     .or(origin_icon)
                     .unwrap_or_default();
-                let mut fields = vec![
+                // The seven row fields plus the two a pull request adds.
+                let mut fields = Vec::with_capacity(9);
+                fields.extend([
                     ("url", Data::String(item.base.url)),
                     ("key", Data::String(item.base.key)),
                     ("kind", Data::String(item.base.kind.as_str().into())),
@@ -326,7 +326,7 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
                     ("detail", Data::String(item.base.detail)),
                     ("icon", Data::String(icon)),
                     ("fallbackIcon", Data::String(item.base.fallback_icon.into())),
-                ];
+                ]);
                 if let Some(pr) = pr_info {
                     fields.push(("prStatus", Data::String(pr.status.as_str().into())));
                     if let Some(pr_title) = pr.title {

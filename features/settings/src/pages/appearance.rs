@@ -1,6 +1,6 @@
 //! Settings › Appearance (`settings/appearance/appearance.tsx`): Color scheme, Theme (with Learn
 //! more), the UI, Code and Terminal fonts as 220 pt fields in their own faces, Zoom, Reduce
-//! motion, Smooth timeline, and this app's Text rendering.
+//! motion, Smooth timeline, Text rendering, and Renderer.
 
 use opencode_i18n::{key, t};
 use opencode_ui::palette::Pal;
@@ -8,12 +8,12 @@ use opencode_ui::popup::PopupHost;
 use opencode_ui::terminal_font::{
     ResolveMode, TERMINAL_FALLBACK, is_live_resolvable, resolve_custom,
 };
-use rune::{El, Family, Link, LinkPaint, Span, TextEdit, TextStyle, Tx, text};
+use rune::{El, Family, Link, LinkPaint, Span, TextEdit, TextStyle, Tx, col, el, text};
 
 use super::{BODY, header, page, select, select_some, text_field, text_field_with_commit};
 use crate::host::SettingsHost;
 use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, map_options};
-use crate::types::{CODE_FONTS, Font, ReduceMotion, Scheme, TERMINAL_FONTS, TextRenderer, UI_FONTS, ZOOM_LEVELS};
+use crate::types::{CODE_FONTS, Font, ReduceMotion, Renderer, RendererOverride, Scheme, TERMINAL_FONTS, TextRenderer, UI_FONTS, ZOOM_LEVELS};
 use crate::{Settings, list, setting, setting_with};
 
 /// Desktop's defaults, shown as each field's placeholder (`sansDefault`, `monoDefault`,
@@ -231,12 +231,22 @@ const SMOOTH_TIMELINE: PreferenceRow = PreferenceRow::switch(
     Settings::smooth_timeline,
     |x, on| x.smooth_timeline = Some(on),
 )
+.read_host(|host| host.settings().effective_smooth_timeline(host.is_settled_software()))
 .keywords("motion animation pending working queue steer tray delivery");
 
 pub(crate) const PREFERENCES: &[PreferenceRow] = &[COLOR_SCHEME, REDUCE_MOTION, SMOOTH_TIMELINE];
 
 fn pick_text_renderer(s: &mut dyn SettingsHost, id: &str, _tx: &mut Tx) {
     s.set_text_renderer(TextRenderer::parse(Some(id)));
+}
+
+fn pick_renderer(s: &mut dyn SettingsHost, id: &str, _tx: &mut Tx) {
+    s.set_renderer(Renderer::parse(Some(id)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restart_to_apply(s: &mut dyn SettingsHost, tx: &mut Tx) {
+    s.relaunch(tx);
 }
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
@@ -255,7 +265,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .spans(vec![Span::new(more_start, more_start + more.len()).color(p.accent)])
         .link(Link::new(more_start..more_start + more.len(), "https://opencode.ai/docs/themes").role("link").label(more).hover(LinkPaint::new().color(p.accent_hover)))
         .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
-    let current_zoom = s.zoom();
+    let current_zoom = s.zoom_level();
     let zoom_pct = st.zoom_percent(current_zoom);
     let mut levels: Vec<(String, String)> = ZOOM_LEVELS
         .iter()
@@ -362,6 +372,25 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 ),
             ),
         ),
+        (
+            "settings-renderer",
+            setting_with(
+                p,
+                "settings-renderer",
+                t!("rune.renderer.title"),
+                renderer_about(s, p),
+                select(
+                    s,
+                    p,
+                    "settings-renderer-select",
+                    t!("rune.renderer.title"),
+                    Renderer::ALL.iter().map(|r| (r.name().to_owned(), r.label().to_owned())).collect(),
+                    st.renderer.name(),
+                    pick_renderer,
+                ),
+                false,
+            ),
+        ),
     ];
     let card = list(p, "appearance-list", super::rows(s, p, 20.0, rows));
     page(p, "settings-appearance-page", header(p, t!("settings.general.section.appearance"), t!("settings.appearance.description")), card)
@@ -373,4 +402,55 @@ fn text_rendering_note(s: &dyn SettingsHost) -> String {
         Some(reason) if !reason.is_empty() => format!("{} {reason}.", t!("rune.textRendering.description")),
         _ => t!("rune.textRendering.description").to_owned(),
     }
+}
+
+/// Renderer's description, live GPU/CPU status, optional override note, and inline `Restart to apply`
+/// button stacked below the status line so the right-hand select never shifts horizontally.
+fn renderer_about<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+    let desc = if cfg!(target_arch = "wasm32") {
+        t!("rune.renderer.description.web")
+    } else {
+        t!("rune.renderer.description")
+    };
+    let effective_launch = s.renderer_override().map_or_else(|| s.launch_renderer(), RendererOverride::renderer);
+    let active = if s.active_renderer().is_cpu() {
+        t!("rune.renderer.active.cpu")
+    } else if effective_launch == Renderer::Cpu {
+        t!("rune.renderer.active.gpuForEffect")
+    } else {
+        t!("rune.renderer.active.gpu")
+    };
+    let status = match s.renderer_override() {
+        Some(RendererOverride::Env(mode)) => format!("{active} {}", t!("rune.renderer.override.env", mode = mode.label())),
+        Some(RendererOverride::Flag(mode)) => format!("{active} {}", t!("rune.renderer.override.flag", mode = mode.label())),
+        None => active.to_owned(),
+    };
+    let mut block = col()
+        .gap(6.0)
+        .child(text(desc).font(BODY).color(p.muted).wrap())
+        .child(text(status).key("setting-settings-renderer-status").font(BODY).color(p.muted).wrap());
+    if let Some(restart) = renderer_restart_button::<H>(s, p) {
+        block = block.child(el().pt(2.0).self_start().child(restart));
+    }
+    block
+}
+
+/// Inline `Restart to apply` button shown beneath the status line on desktop when the chosen
+/// renderer differs from the launch mode and no external CLI/env override is active.
+#[cfg(not(target_arch = "wasm32"))]
+fn renderer_restart_button<H: SettingsHost + 'static>(s: &H, p: &Pal) -> Option<El> {
+    if s.renderer_override().is_some() || s.settings().renderer == s.launch_renderer() {
+        return None;
+    }
+    Some(
+        opencode_ui::widgets::button(t!("rune.renderer.restart"), rune_kit::ButtonVariant::Neutral)
+            .on_press(|s: &mut H, tx: &mut Tx| restart_to_apply(s, tx))
+            .build(&opencode_ui::palette::kit(p))
+            .key("settings-renderer-restart"),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn renderer_restart_button<H: SettingsHost + 'static>(_s: &H, _p: &Pal) -> Option<El> {
+    None
 }

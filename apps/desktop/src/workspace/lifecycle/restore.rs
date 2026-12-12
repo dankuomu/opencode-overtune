@@ -2,17 +2,21 @@
 
 pub use opencode_feature_restore::*;
 
+use std::cell::Cell;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use opencode_feature_panels::persist::SideSnapshot;
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 use opencode_kit::client::PathAttachment;
 use opencode_kit::model::{Attachment, PromptComment, Transcript};
-use opencode_servers::tabs::{ClosedTab, WindowDoc};
 use opencode_kit::servers::{ServerKey, TabKey};
-use opencode_storage::{FlushReason, Lookup, Storage};
 use opencode_runtime::composer_mode::Mode;
+use opencode_servers::tabs::{ClosedTab, WindowDoc};
+use opencode_storage::{FlushReason, Lookup, Storage};
 use opencode_ui::scroller::Place;
 use rune::Tx;
 use serde_json::{Map, Value};
@@ -21,13 +25,143 @@ use crate::{App, Route};
 
 pub(crate) static RESTORE: Slot<Restore> = Slot::new();
 static KEPT_PLACES: Slot<places::Kept> = Slot::new();
+static SIDE_PERSIST: Slot<SidePersistCache> = Slot::new();
+
+/// RAII guard for an off-UI `side` / `side.rest` job so dropped or panicking background
+/// spawns mark `aborted = seq` instead of silently leaving a stale committed stamp.
+struct SideWriteGuard {
+    seq: u64,
+    seq_arc: Arc<AtomicU64>,
+    committed: Arc<AtomicU64>,
+    aborted: Arc<AtomicU64>,
+    done: bool,
+}
+
+impl SideWriteGuard {
+    fn commit(mut self) {
+        self.done = true;
+        self.committed.store(self.seq, Ordering::Release);
+    }
+
+    fn superseded(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for SideWriteGuard {
+    fn drop(&mut self) {
+        if !self.done && self.seq_arc.load(Ordering::Acquire) == self.seq {
+            self.aborted.store(self.seq, Ordering::Release);
+        }
+    }
+}
+
+/// Per-key stamp, sequence, completion, and abort tracking for `"side"` or `"side.rest"`.
+#[derive(Default)]
+struct SideWriteTrack {
+    stamp: Cell<Option<(u64, u64)>>,
+    seq: Arc<AtomicU64>,
+    committed: Arc<AtomicU64>,
+    aborted: Arc<AtomicU64>,
+    commit_lock: Arc<Mutex<()>>,
+}
+
+impl SideWriteTrack {
+    fn is_pending(&self) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        seq > 0 && self.committed.load(Ordering::Acquire) != seq
+    }
+
+    fn is_aborted(&self) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        seq > 0 && self.aborted.load(Ordering::Acquire) == seq
+    }
+
+    fn next_seq(&self) -> u64 {
+        loop {
+            let cur = self.seq.load(Ordering::Acquire);
+            let next = cur.wrapping_add(1).max(1);
+            if self.seq.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return next;
+            }
+        }
+    }
+
+    fn write_sync(&self, ns: &str, key: &'static str, value: &Value) {
+        let seq = self.next_seq();
+        let _guard = self.commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::storage::set_json(ns, key, value);
+        self.committed.store(seq, Ordering::Release);
+    }
+
+    /// Dispatches off-UI JSON serialization; returns `false` if the background spawn failed and
+    /// dropped the job immediately so the caller can fall back synchronously.
+    fn dispatch_async(&self, host: &App, ns: String, key: &'static str, snap: SideSnapshot) -> bool {
+        let seq = self.next_seq();
+        let seq_arc = Arc::clone(&self.seq);
+        let committed = Arc::clone(&self.committed);
+        let aborted = Arc::clone(&self.aborted);
+        let commit_lock = Arc::clone(&self.commit_lock);
+        let guard = SideWriteGuard {
+            seq,
+            seq_arc: Arc::clone(&seq_arc),
+            committed,
+            aborted: Arc::clone(&aborted),
+            done: false,
+        };
+        host.run_background(Box::new(move || {
+            if seq_arc.load(Ordering::Acquire) != seq {
+                guard.superseded();
+                return;
+            }
+            let text = snap.to_json_string();
+            let _lock = commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if seq_arc.load(Ordering::Acquire) != seq {
+                guard.superseded();
+                return;
+            }
+            crate::storage::set(&ns, key, text);
+            guard.commit();
+        }));
+        aborted.load(Ordering::Acquire) != seq
+    }
+
+    fn cancel(&self) -> bool {
+        let had = self.seq.load(Ordering::Acquire) > 0;
+        if had {
+            let seq = self.next_seq();
+            let _guard = self.commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.committed.store(seq, Ordering::Release);
+        }
+        self.stamp.set(None);
+        had
+    }
+}
+
+/// Per-window untracked caches (`Cell`/`Arc` — zero slot bumps) for native `SideState` stamping,
+/// off-UI `SideSnapshot` serialization barriers, and `compute_preview_poll_stamp` liveness.
+#[derive(Default)]
+struct SidePersistCache {
+    hot: SideWriteTrack,
+    rest: SideWriteTrack,
+    preview_liveness: Cell<Option<[u64; 9]>>,
+}
+
+impl SidePersistCache {
+    /// Cancels any in-flight off-UI `side` / `side.rest` serialization jobs and waits for any
+    /// worker currently inside `storage::set` so synchronous shutdown flushes (`save_on_close`,
+    /// `save_on_quit`) can never be clobbered by an older background snapshot.
+    fn cancel_async_writes(&self) -> (bool, bool) {
+        let had_side = self.hot.cancel();
+        let had_rest = self.rest.cancel();
+        self.preview_liveness.set(None);
+        (had_side, had_rest)
+    }
+}
 
 /// The draft key for a desktop [`Route`]: a session's id, or a draft tab's.
 pub fn draft_key(route: &Route) -> Option<String> {
-    match route {
-        Route::Session { id, .. } | Route::Draft(id) => Some(id.clone()),
-        Route::Home | Route::Automations => None,
-    }
+    match route { Route::Session { id, .. } | Route::Draft(id) => Some(id.clone()), Route::Home | Route::Automations => None }
 }
 
 fn to_restore_route(route: &Route) -> RestoreRoute {
@@ -68,6 +202,7 @@ impl RestoreHost for App {
         fn storage_is_ready(&self) -> bool = is_ready;
         fn storage_json(&self, namespace: &str, key: &str) -> Option<Value> = json;
         fn storage_set_json(&mut self, namespace: &str, key: &str, value: &Value) = set_json;
+        fn storage_set_json_owned(&mut self, namespace: &str, key: &str, value: Value) = set_json_owned;
         fn storage_delete(&mut self, namespace: &str, key: &str) = delete;
         fn storage_update_json(&mut self, namespace: &str, key: &str, edit: &mut dyn FnMut(&mut Map<String, Value>)) = update;
         fn storage_window_rows(&self, window_id: &str) -> BTreeMap<String, Arc<str>> = window_rows;
@@ -87,6 +222,9 @@ impl RestoreHost for App {
 
     fn restore_versions(&self) -> Option<RestoreVersions> {
         let slots = &self.kernel.slots;
+        // `RestoreVersions.sessions` only guards `tabs.recent` (`routed_child()` parent lineage);
+        // metadata-only (`updated`, `title`, `viewed`, `busy`) and `.cost` ticks keep lineage intact.
+        let (sessions_id, sessions_ver) = crate::session_cost::sessions_lineage_version(self);
         Some(RestoreVersions {
             route: rune::Tracked::version(&self.route),
             tabs: rune::Tracked::version(&self.tabs),
@@ -104,238 +242,98 @@ impl RestoreHost for App {
             home_state: slots.version(&crate::projects::HOME_STATE),
             settings_screen: slots.version(&crate::settings::SETTINGS_SCREEN),
             settings_pages: slots.version(&crate::settings::SETTINGS_PAGES),
-            sessions: rune::Tracked::version(&self.sessions),
+            sessions: sessions_id ^ sessions_ver.rotate_left(17),
             checkout: self.checkout.version(),
             launch: rune::Tracked::version(&self.launch),
             hydrated: slots.untracked(&RESTORE).hydrated(),
         })
     }
 
-    fn run_background(&self, job: Box<dyn FnOnce() + Send>) {
-        crate::plugin_host::tasks::run(job);
-    }
-
-    fn route(&self) -> RestoreRoute {
-        to_restore_route(&self.route)
-    }
-
-    fn set_route(&mut self, route: RestoreRoute) {
-        *self.route = from_restore_route(route);
-    }
+    fn run_background(&self, job: Box<dyn FnOnce() + Send>) { crate::plugin_host::tasks::run(job); }
+    fn route(&self) -> RestoreRoute { to_restore_route(&self.route) }
+    fn set_route(&mut self, route: RestoreRoute) { *self.route = from_restore_route(route); }
 
     fn tabs(&self) -> Vec<RestoreTab> {
-        self.tabs
-            .iter()
-            .map(|t| RestoreTab {
-                uid: t.uid(),
-                id: t.id.clone(),
-                server: t.server.clone(),
-                title: t.title.clone(),
-                is_draft: t.is_draft(),
-            })
-            .collect()
+        self.tabs.iter().map(|t| RestoreTab { uid: t.uid(), id: t.id.clone(), server: t.server.clone(), title: t.title.clone(), is_draft: t.is_draft() }).collect()
     }
 
-    fn current_tab_uid(&self) -> Option<String> {
-        App::current_tab(self)
-    }
-
-    fn home_return_tab(&self) -> Option<&str> {
-        self.gestures.home_return_tab.as_deref()
-    }
-
-    fn set_home_return_tab(&mut self, uid: Option<String>) {
-        *self.gestures.home_return_tab = uid;
-    }
-
-    fn routed_child(&self) -> Option<(String, String)> {
-        crate::launch::saved::page_tab::routed_child(self)
-    }
-
-    fn set_saved_routed_child(&mut self, session: Option<String>) {
-        crate::launch::saved::page_tab::said(self, session);
-    }
-
-    fn tab_key_by_uid(&self, uid: &str) -> Option<TabKey> {
-        self.tab(uid).map(crate::tabs::Tab::key)
-    }
-
-    fn tab_key_by_id(&self, id: &str) -> Option<TabKey> {
-        self.tabs.iter().find(|t| t.id == id).map(crate::tabs::Tab::key)
-    }
-
-    fn session_tab_ids(&self) -> Vec<String> {
-        self.tabs.iter().filter(|t| !t.is_draft()).map(|t| t.id.clone()).collect()
-    }
-
-    fn restore_closed_tabs(&mut self, closed: &[ClosedTab]) {
-        *self.gestures.closed = crate::tabs::Closed::from_doc(closed);
-    }
+    fn current_tab_uid(&self) -> Option<String> { App::current_tab(self) }
+    fn home_return_tab(&self) -> Option<&str> { self.gestures.home_return_tab.as_deref() }
+    fn set_home_return_tab(&mut self, uid: Option<String>) { *self.gestures.home_return_tab = uid; }
+    fn routed_child(&self) -> Option<(String, String)> { crate::launch::saved::page_tab::routed_child(self) }
+    fn set_saved_routed_child(&mut self, session: Option<String>) { crate::launch::saved::page_tab::said(self, session); }
+    fn tab_key_by_uid(&self, uid: &str) -> Option<TabKey> { self.tab(uid).map(crate::tabs::Tab::key) }
+    fn tab_key_by_id(&self, id: &str) -> Option<TabKey> { self.tabs.iter().find(|t| t.id == id).map(crate::tabs::Tab::key) }
+    fn session_tab_ids(&self) -> Vec<String> { self.tabs.iter().filter(|t| !t.is_draft()).map(|t| t.id.clone()).collect() }
+    fn restore_closed_tabs(&mut self, closed: &[ClosedTab]) { *self.gestures.closed = crate::tabs::Closed::from_doc(closed); }
 
     fn hydrate_closed_tabs(&mut self, closed_doc: &[ClosedTab], closed_drafts: &Value, now_ms: i64) -> Vec<String> {
         let mut closed = crate::tabs::Closed::from_doc(closed_doc);
         let expired = closed.take_drafts_json(closed_drafts, now_ms);
         for e in self.gestures.closed.entries().cloned().collect::<Vec<_>>() {
-            if e.tab.is_draft() {
-                closed.push_draft(e, now_ms);
-            } else {
-                closed.push(e);
-            }
+            if e.tab.is_draft() { closed.push_draft(e, now_ms); } else { closed.push(e); }
         }
         *self.gestures.closed = closed;
         expired
     }
 
-    fn closed_tabs_doc(&self) -> Vec<ClosedTab> {
-        self.gestures.closed.to_doc()
-    }
-
-    fn closed_drafts_json(&self) -> Value {
-        self.gestures.closed.drafts_json()
-    }
-
+    fn closed_tabs_doc(&self) -> Vec<ClosedTab> { self.gestures.closed.to_doc() }
+    fn closed_drafts_json(&self) -> Value { self.gestures.closed.drafts_json() }
     fn closed_tabs_stamp(&self) -> u64 { rune::Tracked::version(&self.gestures.closed) }
+    fn composer_version(&self) -> u64 { rune::Tracked::version(&self.composer) }
+    fn composer_mode(&self) -> Mode { self.kernel.slots.get(&crate::add_menu::ADD_MENU).mode }
+    fn park_composer_mode(&mut self, key: String, mode: Mode) { self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(key, mode); }
+    fn swap_composer_mode_draft(&mut self, from: Option<&str>, to: Option<&str>) { self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).swap_draft(from, to); }
+    fn parked_composer_modes(&self) -> Vec<(String, Mode)> { self.kernel.slots.get(&crate::add_menu::ADD_MENU).parked().map(|(k, m)| (k.to_owned(), m)).collect() }
 
-    fn composer_version(&self) -> u64 {
-        rune::Tracked::version(&self.composer)
+    fn attach_files(&self) -> &[Attachment] { &self.composer_ext.attach.files }
+    fn attach_paths(&self) -> &[PathAttachment] { &self.composer_ext.attach.paths }
+    fn attach_context(&self) -> &[ContextFile] { &self.composer_ext.attach.context }
+    fn push_attach_file(&mut self, file: Attachment) { self.composer_ext.attach.files.push(file); }
+    fn insert_attach_file_at(&mut self, index: usize, file: Attachment) {
+        let idx = index.min(self.composer_ext.attach.files.len());
+        self.composer_ext.attach.files.insert(idx, file);
     }
+    fn add_attach_path(&mut self, path: PathAttachment) { self.composer_ext.attach.add_path(path); }
+    fn take_attach_files(&mut self) -> Vec<Attachment> { std::mem::take(&mut self.composer_ext.attach.files) }
+    fn take_attach_paths(&mut self) -> Vec<PathAttachment> { std::mem::take(&mut self.composer_ext.attach.paths) }
+    fn take_attach_context(&mut self) -> Vec<ContextFile> { std::mem::take(&mut self.composer_ext.attach.context) }
+    fn set_attach_files(&mut self, files: Vec<Attachment>) { self.composer_ext.attach.files = files; }
+    fn set_attach_paths(&mut self, paths: Vec<PathAttachment>) { self.composer_ext.attach.paths = paths; }
+    fn set_attach_context(&mut self, context: Vec<ContextFile>) { self.composer_ext.attach.context = context; }
 
-    fn composer_mode(&self) -> Mode {
-        self.kernel.slots.get(&crate::add_menu::ADD_MENU).mode
-    }
-
-    fn park_composer_mode(&mut self, key: String, mode: Mode) {
-        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(key, mode);
-    }
-
-    fn swap_composer_mode_draft(&mut self, from: Option<&str>, to: Option<&str>) {
-        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).swap_draft(from, to);
-    }
-
-    fn parked_composer_modes(&self) -> Vec<(String, Mode)> {
-        self.kernel.slots.get(&crate::add_menu::ADD_MENU).parked().map(|(k, m)| (k.to_owned(), m)).collect()
-    }
-
-    fn attach_files(&self) -> &[Attachment] {
-        &self.composer_ext.attach.files
-    }
-
-    fn attach_paths(&self) -> &[PathAttachment] {
-        &self.composer_ext.attach.paths
-    }
-
-    fn attach_context(&self) -> &[ContextFile] {
-        &self.composer_ext.attach.context
-    }
-
-    fn push_attach_file(&mut self, file: Attachment) {
-        self.composer_ext.attach.files.push(file);
-    }
-
-    fn add_attach_path(&mut self, path: PathAttachment) {
-        self.composer_ext.attach.add_path(path);
-    }
-
-    fn take_attach_files(&mut self) -> Vec<Attachment> {
-        std::mem::take(&mut self.composer_ext.attach.files)
-    }
-
-    fn take_attach_paths(&mut self) -> Vec<PathAttachment> {
-        std::mem::take(&mut self.composer_ext.attach.paths)
-    }
-
-    fn take_attach_context(&mut self) -> Vec<ContextFile> {
-        std::mem::take(&mut self.composer_ext.attach.context)
-    }
-
-    fn set_attach_files(&mut self, files: Vec<Attachment>) {
-        self.composer_ext.attach.files = files;
-    }
-
-    fn set_attach_paths(&mut self, paths: Vec<PathAttachment>) {
-        self.composer_ext.attach.paths = paths;
-    }
-
-    fn set_attach_context(&mut self, context: Vec<ContextFile>) {
-        self.composer_ext.attach.context = context;
-    }
-
-    fn quote_any(&self) -> bool {
-        self.kernel.slots.get(&crate::quote::QUOTE).any()
-    }
-
+    fn quote_any(&self) -> bool { self.kernel.slots.get(&crate::quote::QUOTE).any() }
     fn quote_revision(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.kernel.slots.get(&crate::quote::QUOTE).revision().hash(&mut h);
         h.finish()
     }
-
-    fn quote_comments(&self) -> Vec<&PromptComment> {
-        self.kernel.slots.get(&crate::quote::QUOTE).items.iter().map(|q| &q.comment).collect()
-    }
-
+    fn quote_comments(&self) -> Vec<&PromptComment> { self.kernel.slots.get(&crate::quote::QUOTE).items.iter().map(|q| &q.comment).collect() }
     fn take_quotes(&mut self) -> Vec<PromptComment> { self.kernel.slots.get_mut(&crate::quote::QUOTE).take() }
     fn push_quote(&mut self, comment: PromptComment) { self.kernel.slots.get_mut(&crate::quote::QUOTE).push(comment); }
 
-    fn last_project(&self) -> Option<(&ServerKey, &str)> {
-        self.kernel.slots.get(&crate::projects::HOME_STATE).last_project.as_ref().map(|(s, d)| (s, d.as_str()))
-    }
-
-    fn set_last_project(&mut self, project: Option<(ServerKey, String)>) {
-        self.kernel.slots.get_mut(&crate::projects::HOME_STATE).last_project = project;
-    }
-
-    fn sidebar_open(&self) -> bool {
-        *self.sidebar_open
-    }
-
-    fn set_sidebar_open(&mut self, open: bool) {
-        *self.sidebar_open = open;
-    }
-
-    fn sidebar_width(&self) -> f32 {
-        *self.sidebar_w
-    }
-
-    fn set_sidebar_width(&mut self, width: f32) {
-        *self.sidebar_w = width;
-    }
-
-    fn organize_collapsed(&self) -> bool {
-        self.project_state.organize_collapsed
-    }
-
-    fn organize_expanded(&self) -> Option<&HashSet<String>> {
-        Some(&self.project_state.organize_expanded)
-    }
-
-    fn organize_order(&self) -> Option<&BTreeMap<String, Vec<String>>> {
-        Some(&self.project_state.organize_order)
-    }
+    fn last_project(&self) -> Option<(&ServerKey, &str)> { self.kernel.slots.get(&crate::projects::HOME_STATE).last_project.as_ref().map(|(s, d)| (s, d.as_str())) }
+    fn set_last_project(&mut self, project: Option<(ServerKey, String)>) { self.kernel.slots.get_mut(&crate::projects::HOME_STATE).last_project = project; }
+    fn sidebar_open(&self) -> bool { *self.sidebar_open }
+    fn set_sidebar_open(&mut self, open: bool) { *self.sidebar_open = open; }
+    fn sidebar_width(&self) -> f32 { *self.sidebar_w }
+    fn set_sidebar_width(&mut self, width: f32) { *self.sidebar_w = width; }
+    fn organize_collapsed(&self) -> bool { self.project_state.organize_collapsed }
+    fn organize_expanded(&self) -> Option<&HashSet<String>> { Some(&self.project_state.organize_expanded) }
+    fn organize_order(&self) -> Option<&BTreeMap<String, Vec<String>>> { Some(&self.project_state.organize_order) }
 
     fn apply_organize(&mut self, state: OrganizeState) {
         let st = &mut *self.project_state;
-        st.organize_collapsed = state.collapsed;
-        st.organize_expanded = state.expanded;
-        st.organize_order = state.order;
+        (st.organize_collapsed, st.organize_expanded, st.organize_order) = (state.collapsed, state.expanded, state.order);
     }
 
-    fn restore_sidebar_view(&mut self, value: &Value) {
-        self.project_state.customize.restore(value);
-    }
-
-    fn sidebar_view_json(&self) -> Value {
-        self.project_state.customize.to_json()
-    }
-
+    fn restore_sidebar_view(&mut self, value: &Value) { self.project_state.customize.restore(value); }
+    fn sidebar_view_json(&self) -> Value { self.project_state.customize.to_json() }
     fn sidebar_view_stamp(&self) -> u64 { self.project_state.state_version() }
     fn restore_sidebar_recent(&mut self, value: &Value) { self.project_state.recent.restore(value); }
     fn sidebar_recent_json(&self) -> Value { self.project_state.recent.to_json() }
     fn sidebar_recent_pins_stamp(&self) -> u64 { self.project_state.state_version() }
-
-    fn settings_page_id(&self) -> &str {
-        self.kernel.slots.get(&crate::settings::SETTINGS_PAGES).page.id()
-    }
+    fn settings_page_id(&self) -> &str { self.kernel.slots.get(&crate::settings::SETTINGS_PAGES).page.id() }
 
     fn open_restored_settings(&mut self, tab: &str) {
         self.set_settings_open(true);
@@ -349,146 +347,64 @@ impl RestoreHost for App {
         self.open_settings_page(page, tx);
     }
 
-    fn current_server(&self) -> ServerKey {
-        crate::servers::runtime::current()
-    }
+    fn current_server(&self) -> ServerKey { crate::servers::runtime::current() }
+    fn sidecar_launch_waiting(&self) -> bool { self.launch.phase(ServerKey::SIDECAR).is_some_and(crate::launch::Phase::waiting) }
+    fn is_cold_transcript(&self, id: &str) -> bool { self.launch.cold_transcripts.contains_key(id) }
+    fn is_session_busy(&self, id: &str) -> bool { self.session_busy(id) }
+    fn set_cold_transcript(&mut self, cold: ColdTranscript) { self.launch.cold_transcripts.insert(cold.id, cold.older); }
+    fn more_above(&self, id: &str) -> bool { self.pages.more_above(id) || self.transcripts.get(id).is_some_and(Transcript::has_cold) }
+    fn has_session(&self, id: &str) -> bool { self.sessions.iter().any(|s| s.id == id) }
+    fn session_title(&self, id: &str) -> Option<&str> { self.sessions.iter().find(|s| s.id == id).map(|s| &*s.title) }
+    fn session_updated(&self, id: &str) -> Option<i64> { self.session(id).map(|s| s.updated) }
+    fn transcript_version(&self, id: &str) -> Option<u64> { self.has_transcript(id).then(|| self.own_transcript_version(id)) }
+    fn insert_transcript(&mut self, id: String, transcript: Transcript) { self.transcript_edits.edit_or_insert(&mut self.transcripts, &id, |t, _| { *t = transcript; (Some(0), ()) }); }
 
-    fn sidecar_launch_waiting(&self) -> bool {
-        self.launch.phase(ServerKey::SIDECAR).is_some_and(crate::launch::Phase::waiting)
-    }
-
-    fn is_cold_transcript(&self, id: &str) -> bool {
-        self.launch.cold_transcripts.contains_key(id)
-    }
-
-    fn is_session_busy(&self, id: &str) -> bool {
-        self.session_busy(id)
-    }
-
-    fn set_cold_transcript(&mut self, cold: ColdTranscript) {
-        self.launch.cold_transcripts.insert(cold.id, cold.older);
-    }
-
-    fn more_above(&self, id: &str) -> bool {
-        self.pages.more_above(id) || self.transcripts.get(id).is_some_and(Transcript::has_cold)
-    }
-
-    fn has_session(&self, id: &str) -> bool {
-        self.sessions.iter().any(|s| s.id == id)
-    }
-
-    fn session_title(&self, id: &str) -> Option<&str> {
-        self.sessions.iter().find(|s| s.id == id).map(|s| &*s.title)
-    }
-
-    fn session_updated(&self, id: &str) -> Option<i64> {
-        self.session(id).map(|s| s.updated)
-    }
-
-    fn transcript_version(&self, id: &str) -> Option<u64> {
-        self.has_transcript(id).then(|| self.own_transcript_version(id))
-    }
-
-    fn insert_transcript(&mut self, id: String, transcript: Transcript) {
-        self.transcript_edits.edit_or_insert(&mut self.transcripts, &id, |t, _| { *t = transcript; (Some(0), ()) });
-    }
-
-    fn restore_expanded(&mut self, touched: Vec<(String, bool)>) {
-        self.timeline_fx.expanded.restore(touched);
-    }
-
-    fn touched_expanded(&self) -> Vec<(String, bool)> {
-        self.timeline_fx.expanded.touched().map(|(k, v)| (k.clone(), v)).collect()
-    }
-
-    fn restore_places(&mut self, places: Vec<Place>) {
-        self.timeline_fx.ends.restore(places);
-    }
-
-    fn reopen_place(&mut self, id: &str) {
-        self.timeline_fx.ends.reopen(id);
-    }
-
-    fn place_due(&self, id: &str) -> bool {
-        self.timeline_fx.ends.due(id)
-    }
-
-    fn place_due_row(&self, id: &str) -> Option<&str> {
-        self.timeline_fx.ends.due_row(id)
-    }
-
-    fn land_place(&mut self, id: &str, tx: &mut Tx) {
-        self.timeline_fx.ends.land(id, tx);
-    }
-
-    fn wait_place(&mut self, id: &str, now: f64) -> bool {
-        self.timeline_fx.ends.wait(id, now)
-    }
-
-    fn timeline_place(&self, id: &str) -> Option<(String, f32)> {
-        self.timeline_fx.ends.place(id)
-    }
-
-    fn timeline_places(&self, sessions: &[&str]) -> Vec<Place> {
-        self.timeline_fx.ends.places(sessions.iter().copied())
-    }
+    fn restore_expanded(&mut self, touched: Vec<(String, bool)>) { self.timeline_fx.expanded.restore(touched); }
+    fn touched_expanded(&self) -> Vec<(String, bool)> { self.timeline_fx.expanded.touched().map(|(k, v)| (k.clone(), v)).collect() }
+    fn restore_places(&mut self, places: Vec<Place>) { self.timeline_fx.ends.restore(places); }
+    fn reopen_place(&mut self, id: &str) { self.timeline_fx.ends.reopen(id); }
+    fn place_due(&self, id: &str) -> bool { self.timeline_fx.ends.due(id) }
+    fn place_due_row(&self, id: &str) -> Option<&str> { self.timeline_fx.ends.due_row(id) }
+    fn land_place(&mut self, id: &str, tx: &mut Tx) { self.timeline_fx.ends.land(id, tx); }
+    fn wait_place(&mut self, id: &str, now: f64) -> bool { self.timeline_fx.ends.wait(id, now) }
+    fn timeline_place(&self, id: &str) -> Option<(String, f32)> { self.timeline_fx.ends.place(id) }
+    fn timeline_places(&self, sessions: &[&str]) -> Vec<Place> { self.timeline_fx.ends.places(sessions.iter().copied()) }
 
     fn places_stamp(&self) -> Option<(u64, u64, u64, u64, bool)> {
         let ends = rune::Tracked::untracked(&self.timeline_fx.ends);
         let shown = match rune::Tracked::untracked(&self.route) { Route::Session { id, .. } => Some(id.as_str()), _ => None };
-        let shown_detached = shown.is_some_and(|id| !ends.at_end(id));
         Some((
             rune::Tracked::version(&self.route),
             rune::Tracked::version(&self.tabs),
             rune::Tracked::version(&self.timeline_fx.ends),
             rune::Tracked::version(&self.timeline_fx.expanded),
-            shown_detached,
+            shown.is_some_and(|id| !ends.at_end(id)),
         ))
     }
 
-    fn timeline_has_row(&self, id: &str, row: &str) -> bool {
-        self.transcripts.get(id).is_some_and(|t| session_view::timeline::has_row(self, t, row))
-    }
-
-    fn timeline_row_message(&self, id: &str, row: &str) -> Option<usize> {
-        let t = self.transcripts.get(id)?;
-        session_view::timeline::row_message(self, t, row)
-    }
-
-    fn settle_timeline_jump(&mut self, tx: &mut Tx) {
-        session_view::jump::settle(self, tx);
-    }
-
-    fn has_pages_gap(&self, id: &str) -> bool {
-        self.pages.gap(id)
-    }
+    fn timeline_has_row(&self, id: &str, row: &str) -> bool { self.transcripts.get(id).is_some_and(|t| session_view::timeline::has_row(self, t, row)) }
+    fn timeline_row_message(&self, id: &str, row: &str) -> Option<usize> { session_view::timeline::row_message(self, self.transcripts.get(id)?, row) }
+    fn settle_timeline_jump(&mut self, tx: &mut Tx) { session_view::jump::settle(self, tx); }
+    fn has_pages_gap(&self, id: &str) -> bool { self.pages.gap(id) }
 
     fn on_copy_received(&mut self, id: &str) {
         self.pages.sync.preview(id);
-        if let Some(o) = &mut *self.opening
-            && o.id == id
-        {
-            o.step(crate::session_pages::OpenEvent::Received);
-        }
+        if let Some(o) = &mut *self.opening && o.id == id { o.step(crate::session_pages::OpenEvent::Received); }
     }
 
     fn restore_side_json(&mut self, value: &Value) {
+        self.kernel.slots.untracked(&SIDE_PERSIST).hot.stamp.set(None);
         self.kernel.slots.get_mut(&crate::panels::SIDE).restore_json(value);
     }
-
     fn restore_side_rest(&mut self, value: &Value) {
+        self.kernel.slots.untracked(&SIDE_PERSIST).rest.stamp.set(None);
         self.kernel.slots.get_mut(&crate::panels::SIDE).restore_rest(value);
     }
-
-    fn side_json_where(&self, pred: &dyn Fn(&str) -> bool) -> Value {
-        self.kernel.slots.get(&crate::panels::SIDE).to_json_where(pred)
-    }
-    fn side_stamp_where(&self, pred: &dyn Fn(&str) -> bool) -> Option<(u64, u64)> {
-        Some(self.kernel.slots.untracked(&crate::panels::SIDE).stamp_hash_where(pred))
-    }
-
+    fn side_json_where(&self, pred: &dyn Fn(&str) -> bool) -> Value { self.kernel.slots.get(&crate::panels::SIDE).to_json_where(pred) }
+    fn side_stamp_where(&self, pred: &dyn Fn(&str) -> bool) -> Option<(u64, u64)> { Some(self.kernel.slots.untracked(&crate::panels::SIDE).stamp_hash_where(pred)) }
     fn side_stamp(&self) -> u64 { self.kernel.slots.version(&crate::panels::SIDE) }
     fn side_resizing(&self) -> bool { crate::tick::is_resize_dragging(self) }
+    fn persist_frame_busy(&self) -> bool { crate::tick::can_throttle(self) && crate::tick::is_persist_frame_busy() }
     fn take_side_resize_only(&self, is_hot: &dyn Fn(&str) -> bool) -> Option<(u64, u64, bool)> {
         let (bumps, ok) = self.kernel.slots.untracked(&crate::panels::SIDE).take_resize_only(is_hot);
         Some((self.kernel.slots.version(&crate::panels::SIDE), bumps, ok))
@@ -499,9 +415,7 @@ impl RestoreHost for App {
         crate::terminal::persist::flush();
     }
 
-    fn with_storage(&self, op: Box<dyn FnOnce(&Storage) + Send>) {
-        crate::storage::with_storage(move |s| op(s));
-    }
+    fn with_storage(&self, op: Box<dyn FnOnce(&Storage) + Send>) { crate::storage::with_storage(move |s| op(s)); }
 
     fn take_storage_notice(&mut self) -> Option<StorageNotice> {
         use crate::storage::Notice;
@@ -515,21 +429,15 @@ impl RestoreHost for App {
             Notice::Saving => StorageNotice::Saving,
             Notice::NotSaving { full, why } => StorageNotice::NotSaving { full, why },
             Notice::SeedDroppedDrafts { count, official_dir } => StorageNotice::SeedDroppedDrafts { count, official_dir },
+            Notice::SeedFailed { why, settled } => StorageNotice::SeedFailed { why, settled },
         })
     }
 
     fn note_skipped_restore(&mut self, server: ServerKey, session_id: String, title: String) {
-        crate::crash_notice::note_skipped(
-            self.kernel.slots.get_mut(&crate::crash_notice::CRASH_NOTICE),
-            server,
-            session_id,
-            title,
-        );
+        crate::crash_notice::note_skipped(self.kernel.slots.get_mut(&crate::crash_notice::CRASH_NOTICE), server, session_id, title);
     }
 
-    fn commit_pending_undos(&mut self) {
-        crate::undo::commit_all(self);
-    }
+    fn commit_pending_undos(&mut self) { crate::undo::commit_all(self); }
 
     fn before_close(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -543,9 +451,7 @@ impl RestoreHost for App {
         crate::servers::runtime::leave_all(self);
     }
 
-    fn notify_quitting(&mut self) {
-        crate::notifications::quitting(self);
-    }
+    fn notify_quitting(&mut self) { crate::notifications::quitting(self); }
 
     fn after_quit(&mut self) {
         self.window_quitting();
@@ -553,25 +459,189 @@ impl RestoreHost for App {
     }
 }
 
-impl App {
-    pub fn restore_ui(&mut self, doc: &WindowDoc, server: &str) {
-        restore_ui(self, doc, server);
-    }
+impl persist::RestoreSideHost for App {
+    fn as_restore_host(&self) -> &dyn RestoreHost { self }
+    fn as_restore_host_mut(&mut self) -> &mut dyn RestoreHost { self }
 
-    pub fn tell_storage_notice(&mut self) -> bool {
-        tell_storage_notice(self)
-    }
-
-    pub fn hydrate_restore(&mut self) -> bool {
-        if self.window.is_settings() {
+    fn persist_hot_side(&mut self, is_hot: &dyn Fn(&str) -> bool, sync: bool) -> bool {
+        if self.window.id.is_empty() {
             return false;
         }
-        hydrate_restore(self)
+        let side = self.kernel.slots.untracked(&crate::panels::SIDE);
+        let stamp = side.stamp_hash_where(is_hot);
+        let track = &self.kernel.slots.untracked(&SIDE_PERSIST).hot;
+        if !sync && !track.is_aborted() && track.stamp.get() == Some(stamp) {
+            return false;
+        }
+        let ns = opencode_storage::window_namespace(&self.window.id);
+        // Browser builds have no OS worker threads and `pagehide` cannot drain JSPI fibers, so
+        // keep dirty writes synchronous on `wasm32` while unchanged ticks still short-circuit above.
+        if sync || cfg!(target_arch = "wasm32") {
+            let value = side.to_json_where(is_hot);
+            track.write_sync(&ns, "side", &value);
+        } else {
+            let snap = side.snapshot_where(is_hot);
+            if !track.dispatch_async(self, ns.clone(), "side", snap) {
+                let value = side.to_json_where(is_hot);
+                track.write_sync(&ns, "side", &value);
+            }
+        }
+        track.stamp.set(Some(stamp));
+        true
     }
 
-    pub fn resume_settings_page(&mut self) {
-        resume_settings_page(self);
+    fn persist_rest_side(
+        &mut self,
+        is_rest: &dyn Fn(&str) -> bool,
+        sync: bool,
+    ) -> (Option<(u64, u64)>, bool) {
+        if self.window.id.is_empty() {
+            return (None, false);
+        }
+        let side = self.kernel.slots.untracked(&crate::panels::SIDE);
+        let selected = self.select_side_rest_keys(side, is_rest);
+        let stamp = side.stamp_hash_keys(&selected);
+        let track = &self.kernel.slots.untracked(&SIDE_PERSIST).rest;
+        if !sync && !track.is_aborted() && track.stamp.get() == Some(stamp) {
+            return (Some(stamp), false);
+        }
+        let ns = opencode_storage::window_namespace(&self.window.id);
+        if sync || cfg!(target_arch = "wasm32") {
+            let value = side.to_json_sorted_keys(&selected);
+            track.write_sync(&ns, "side.rest", &value);
+        } else {
+            let snap = side.snapshot_sorted_keys(&selected);
+            if !track.dispatch_async(self, ns.clone(), "side.rest", snap) {
+                let value = side.to_json_sorted_keys(&selected);
+                track.write_sync(&ns, "side.rest", &value);
+            }
+        }
+        track.stamp.set(Some(stamp));
+        (Some(stamp), true)
     }
+
+    fn clear_side_persist_rest_cache(&self) {
+        self.kernel.slots.untracked(&SIDE_PERSIST).rest.stamp.set(None);
+    }
+
+    fn has_pending_side_writes(&self) -> bool {
+        let cache = self.kernel.slots.untracked(&SIDE_PERSIST);
+        cache.hot.is_pending() || cache.rest.is_pending()
+    }
+
+    fn has_aborted_side_writes(&self) -> bool {
+        let cache = self.kernel.slots.untracked(&SIDE_PERSIST);
+        cache.hot.is_aborted() || cache.rest.is_aborted()
+    }
+
+    fn preview_liveness_ver(&self) -> Option<[u64; 9]> {
+        Some([
+            rune::Tracked::version(&self.running),
+            rune::Tracked::version(&self.inboxes),
+            rune::Tracked::version(&self.pending),
+            rune::Tracked::version(&self.stops),
+            rune::Tracked::version(&self.queue.starts),
+            rune::Tracked::version(&self.source),
+            rune::Tracked::version(&self.unsent),
+            rune::Tracked::version(&self.launch),
+            rune::Tracked::version(&self.pages),
+        ])
+    }
+
+    fn cached_preview_liveness_ver(&self) -> Option<[u64; 9]> {
+        self.kernel.slots.untracked(&SIDE_PERSIST).preview_liveness.get()
+    }
+
+    fn set_cached_preview_liveness_ver(&self, ver: Option<[u64; 9]>) {
+        self.kernel.slots.untracked(&SIDE_PERSIST).preview_liveness.set(ver);
+    }
+}
+
+impl App {
+    /// Selects up to `SIDE_REST_MAX_SESSIONS` cold session keys directly over `&SideState` using
+    /// the exact ranking tiers of `bound_side_rest`, with zero `serde_json::Value` DOM builds.
+    fn select_side_rest_keys<'a>(
+        &self,
+        side: &'a opencode_feature_panels::SideState,
+        is_rest: &dyn Fn(&str) -> bool,
+    ) -> Vec<&'a str> {
+        let max = persist::SIDE_REST_MAX_SESSIONS;
+        if side.count_where(is_rest) <= max {
+            return side.select_keys_where(is_rest, max, |_, _| ());
+        }
+        let closed = rune::Tracked::untracked(&self.gestures.closed);
+        let closed_sessions: Vec<&str> = closed
+            .entries()
+            .filter(|e| !e.tab.is_draft())
+            .map(|e| e.tab.id.as_str())
+            .collect();
+        let mut closed_rank: HashMap<&str, usize> = HashMap::new();
+        for (rank, &id) in closed_sessions.iter().rev().enumerate() {
+            closed_rank.entry(id).or_insert(rank);
+        }
+        let mut closed_draft_at: HashMap<String, i64> = HashMap::new();
+        if closed.entries().any(|e| e.tab.is_draft()) {
+            for item in closed.drafts_json().as_array().into_iter().flatten() {
+                if let (Some(id), Some(at)) = (item["draftID"].as_str(), item["closedAt"].as_i64()) {
+                    closed_draft_at
+                        .entry(id.to_owned())
+                        .and_modify(|cur| *cur = (*cur).max(at))
+                        .or_insert(at);
+                }
+            }
+        }
+        let pinned: HashSet<&str> = self
+            .project_state
+            .recent
+            .pins
+            .iter()
+            .filter_map(|p| p.split_once('\0').and_then(|(_, id)| (!id.is_empty()).then_some(id)))
+            .collect();
+        let routed_child = self.routed_child().map(|(_, sid)| sid);
+        let r = self.kernel.slots.untracked(&RESTORE);
+        let transcripts = rune::Tracked::untracked(&self.transcripts);
+        side.select_keys_where(is_rest, max, |key, st| {
+            let draft_at = closed_draft_at.get(key).copied();
+            let tier = if routed_child.as_deref() == Some(key)
+                || r.shown.as_deref() == Some(key)
+                || r.drafts.contains_key(key)
+                || r.parked.contains_key(key)
+                || self.session_busy(key)
+            {
+                (0u8, 0usize)
+            } else if let Some(&rank) = closed_rank.get(key) {
+                (1, rank)
+            } else if draft_at.is_some() {
+                (2, 0)
+            } else if pinned.contains(key) || transcripts.contains_key(key) {
+                (3, 0)
+            } else {
+                (4, 0)
+            };
+            let recency = [self.session_updated(key), st.latest_closed_ms(), draft_at]
+                .into_iter()
+                .flatten()
+                .max();
+            (tier, Reverse(recency))
+        })
+    }
+
+    fn flush_launch_saved(&mut self) {
+        crate::launch::save_first_screen(self);
+        let (had_side, had_rest) = self.kernel.slots.untracked(&SIDE_PERSIST).cancel_async_writes();
+        if had_side {
+            persist::clear_written_window_key(self, "side");
+        }
+        if had_rest {
+            persist::clear_written_window_key(self, "side.rest");
+        }
+        self.kernel.slots.untracked(&RESTORE).invalidate_cached_stamps();
+    }
+
+    pub fn restore_ui(&mut self, doc: &WindowDoc, server: &str) { restore_ui(self, doc, server); }
+    pub fn tell_storage_notice(&mut self) -> bool { tell_storage_notice(self) }
+    pub fn hydrate_restore(&mut self) -> bool { !self.window.is_settings() && hydrate_restore(self) }
+    pub fn resume_settings_page(&mut self) { resume_settings_page(self); }
 
     pub fn save_on_close(&mut self) {
         if self.window.is_settings() {
@@ -580,130 +650,89 @@ impl App {
             self.storage_flush(FlushReason::Close, false);
             return;
         }
-        crate::launch::saved_list::save(self);
-        crate::launch::saved_catalog::save(self);
-        crate::launch::saved_gutters::save(self);
-        self.kernel.slots.untracked(&RESTORE).invalidate_cached_stamps();
+        self.flush_launch_saved();
         save_on_close(self);
     }
 
     pub fn save_on_quit(&mut self) {
-        if self.window.is_settings() {
-            self.after_quit();
-            return;
-        }
-        crate::launch::saved_list::save(self);
-        crate::launch::saved_catalog::save(self);
-        crate::launch::saved_gutters::save(self);
-        self.kernel.slots.untracked(&RESTORE).invalidate_cached_stamps();
+        if self.window.is_settings() { self.after_quit(); return; }
+        self.flush_launch_saved();
         save_on_quit(self);
     }
 
-    pub(crate) fn show_draft(&mut self) -> bool {
-        show_draft(self)
+    pub(crate) fn show_draft(&mut self) -> bool { show_draft(self) }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn draft_documents(&self) -> HashMap<String, String> { draft_documents(self) }
+    pub(crate) fn draft_document_of(&self, k: &str) -> Option<String> { draft_document_of(self, k) }
+    pub fn poll_restore(&mut self, now: bool) { if !self.window.is_settings() { persist::poll_restore_side(self, now); } }
+    pub(crate) fn composer_holds(&self, key: &str) -> bool { composer_holds(self, key) }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn draft_parked(&self, key: &str) -> Option<Parked> { draft_parked(self, key) }
+    pub(crate) fn park_draft(&mut self, key: String, text: String, parked: Parked) { park_draft(self, key, text, parked); }
+    pub(crate) fn draft_has_content(&self, key: &str) -> bool { draft_has_content(self, key) }
+    pub(crate) fn has_pending_draft_blobs(&self) -> bool {
+        let Some(key) = draft_key(&self.route) else { return false };
+        self.kernel.slots.untracked(&RESTORE).has_pending_draft_blobs(&key)
     }
-
-    pub(crate) fn draft_documents(&self) -> HashMap<String, String> {
-        draft_documents(self)
+    pub(crate) fn has_any_draft_blobs(&self) -> bool {
+        let Some(key) = draft_key(&self.route) else { return false };
+        self.kernel.slots.untracked(&RESTORE).has_any_draft_blobs(&key)
     }
-
-    pub(crate) fn draft_document_of(&self, k: &str) -> Option<String> {
-        draft_document_of(self, k)
+    pub(crate) fn cancel_draft_blobs(&mut self, key: &str) {
+        if self.kernel.slots.untracked(&RESTORE).has_any_draft_blobs(key) {
+            self.kernel.slots.get_mut(&RESTORE).cancel_draft_blobs(key);
+        }
     }
-
-    pub fn poll_restore(&mut self, now: bool) {
-        if !self.window.is_settings() { if now { poll_restore_now(self); } else { poll_restore(self); } }
+    pub(crate) fn cancel_pending_draft_blobs(&mut self, key: &str) {
+        if self.kernel.slots.untracked(&RESTORE).has_pending_draft_blobs(key) {
+            self.kernel.slots.get_mut(&RESTORE).cancel_pending_draft_blobs(key);
+        }
     }
-
-    pub(crate) fn composer_holds(&self, key: &str) -> bool {
-        composer_holds(self, key)
+    pub(crate) fn promote_draft_blobs(&mut self, from: &str, to: &str) {
+        if self.kernel.slots.untracked(&RESTORE).has_any_draft_blobs(from) {
+            self.kernel.slots.get_mut(&RESTORE).promote_draft_blobs(from, to);
+        }
     }
-
-    pub(crate) fn draft_parked(&self, key: &str) -> Option<Parked> {
-        draft_parked(self, key)
+    pub(crate) fn retry_unhydrated_draft_blobs(&mut self, key: &str, mark_retried: bool) -> bool {
+        if !self.kernel.slots.untracked(&RESTORE).has_retryable_unhydrated_blobs(key) {
+            return false;
+        }
+        retry_unhydrated_draft_files(self, key, mark_retried)
     }
-
-    pub(crate) fn park_draft(&mut self, key: String, text: String, parked: Parked) {
-        park_draft(self, key, text, parked);
-    }
-
-    pub(crate) fn draft_has_content(&self, key: &str) -> bool {
-        draft_has_content(self, key)
-    }
-
-    pub(crate) fn park_shown_draft(&mut self) {
-        park_shown_draft(self);
-    }
-
-    pub(crate) fn drop_shown_draft(&mut self) {
-        drop_shown_draft(self);
-    }
-
-    pub(crate) fn land_upload(&mut self, key: Option<&str>, r: PathAttachment) {
-        land_upload(self, key, r);
-    }
-
-    pub(crate) fn land_place(&mut self, id: &str, tx: &mut Tx) -> bool {
-        land_place(self, id, tx)
-    }
-
-    pub(crate) fn poll_places(&mut self, now: f64, tx: &mut Tx) -> bool {
-        poll_places(self, now, tx)
-    }
-
-    pub(crate) fn poll_copies(&mut self, tx: &mut Tx) -> bool {
-        poll_copies(self, tx)
-    }
-
-    pub(crate) fn poll_preview(&mut self, now: bool) {
-        poll_preview(self, now);
-    }
-
-    pub(crate) fn poll_undo(&mut self, now: f64, tx: &mut Tx) {
-        poll_undo(self, now, tx);
-    }
+    pub(crate) fn park_shown_draft(&mut self) { park_shown_draft(self); }
+    pub(crate) fn drop_shown_draft(&mut self) { drop_shown_draft(self); }
+    pub(crate) fn land_upload(&mut self, server: &ServerKey, key: Option<&str>, r: PathAttachment) { land_upload(self, server, key, r); }
+    pub(crate) fn land_place(&mut self, id: &str, tx: &mut Tx) -> bool { land_place(self, id, tx) }
+    pub(crate) fn poll_places(&mut self, now: f64, tx: &mut Tx) -> bool { poll_places(self, now, tx) }
+    pub(crate) fn poll_preview(&mut self, now: bool) { preview::poll_preview_side(self, now); }
+    pub(crate) fn poll_undo(&mut self, now: f64, tx: &mut Tx) { poll_undo(self, now, tx); }
 }
 
 /// Kernel feature registration for window state restoration, drafts, places, previews, and copies.
 pub struct RestoreFeature;
 
 impl Feature<App> for RestoreFeature {
-    fn id(&self) -> &'static str {
-        "feature.restore"
-    }
+    fn id(&self) -> &'static str { "feature.restore" }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         use crate::tick::stage;
-        builder
-            .register_slot(&RESTORE)
-            .register_slot(&KEPT_PLACES);
-        builder.schedule(stage::INGEST_HYDRATE, "restore.places", |s, now, tx| {
-            s.poll_places(now, tx)
-        });
+        builder.register_slot(&RESTORE).register_slot(&KEPT_PLACES).register_slot(&SIDE_PERSIST);
+        builder.schedule(stage::INGEST_HYDRATE, "restore.places", |s, now, tx| s.poll_places(now, tx));
         // Precaution: both `restore.places` and `restore.undo` write to restore state and storage.
-        builder
-            .schedule(stage::INGEST_HYDRATE, "restore.undo", |s, now, tx| {
-                s.poll_undo(now, tx);
-                false
-            })
-            .after("restore.places");
+        builder.schedule(stage::INGEST_HYDRATE, "restore.undo", |s, now, tx| { s.poll_undo(now, tx); false }).after("restore.places");
         // Each draft keeps its own composer in any window, saved or not (`restore::show_draft`).
         // Known: runs after `status_toast.poll` (`REACT_STATUS`) and `narrow.poll` settle `route`,
         // and after `composer_input.attach` (`REACT_PANELS`).
-        builder
-            .schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, _| s.show_draft())
-            .after("narrow.poll");
+        builder.schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, _| s.show_draft()).after("narrow.poll");
         builder.schedule(stage::PERSIST_FLUSH, "restore.persist", |s, now, tx| {
-            if !s.persists() {
-                return false;
+            if !s.persists() { return false; }
+            let is_settings = s.window.is_settings();
+            let mut changed = s.tell_storage_notice();
+            if !is_settings && !s.kernel.slots.untracked(&RESTORE).hydrated() {
+                changed |= s.hydrate_restore();
             }
-            let mut changed = false;
-            changed |= s.tell_storage_notice();
-            changed |= s.hydrate_restore();
             changed |= crate::crash_notice::poll(s);
-            if !s.window.is_settings() { poll_restore_debounced(s, now, tx); }
-            s.poll_preview(false);
-            changed |= s.poll_copies(tx);
+            changed |= persist::poll_persist_tick_side(s, now, tx, is_settings);
             changed
         });
     }

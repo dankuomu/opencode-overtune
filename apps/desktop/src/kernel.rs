@@ -132,7 +132,7 @@ macro_rules! delegate_app_host_methods {
     (@one sessions) => { fn sessions(&self) -> &[opencode_kit::model::SessionInfo] { &self.sessions } };
     (@one sessions_mut_opt) => { fn sessions_mut(&mut self) -> Option<&mut Vec<opencode_kit::model::SessionInfo>> { Some(&mut self.sessions) } };
     (@one session) => { fn session(&self, id: &str) -> Option<&opencode_kit::model::SessionInfo> { crate::App::session(self, id) } };
-    (@one session_directory) => { fn session_directory(&self, sid: &str) -> Option<&str> { crate::App::session(self, sid).map(|s| s.directory.as_str()) } };
+    (@one session_directory) => { fn session_directory(&self, sid: &str) -> Option<&str> { crate::App::session_untracked(self, sid).map(|s| s.directory.as_str()) } };
     (@one session_active_ms) => { fn session_active_ms(&self, session: &opencode_kit::model::SessionInfo) -> i64 { self.recent_page.active_ms(session) } };
     (@one push_session) => { fn push_session(&mut self, session: opencode_kit::model::SessionInfo) { self.sessions.push(session); } };
     (@one prefetch_session) => { fn prefetch_session(&self, id: &str) { crate::App::prefetch_session(self, id); } };
@@ -148,7 +148,7 @@ macro_rules! delegate_app_host_methods {
         fn composer(&self) -> &rune::TextEdit { &self.composer }
         fn composer_mut(&mut self) -> &mut rune::TextEdit { &mut self.composer }
     };
-    (@one is_composer_focused) => { fn is_composer_focused(&self) -> bool { self.composer.focused } };
+    (@one is_composer_focused) => { fn is_composer_focused(&self) -> bool { rune::Tracked::untracked(&self.composer).focused } };
     (@one composer_focused) => { fn composer_focused(&self) -> bool { self.composer.focused } };
     (@one set_composer_focused) => { fn set_composer_focused(&mut self, focused: bool) { self.composer.focused = focused; } };
     (@one is_side_focused) => { fn is_side_focused(&self) -> bool { self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused() } };
@@ -179,7 +179,7 @@ impl AppEnv for App {
     fn now_ms(&self) -> i64 { *self.now_ms }
     fn now_minute_ms(&self) -> i64 { App::now_minute_ms(self) }
     fn now_second_ms(&self) -> i64 { App::now_second_ms(self) }
-    fn zoom(&self) -> f32 { *self.zoom }
+    fn zoom(&self) -> f32 { self.effective_zoom() }
     fn spellcheck(&self) -> bool { self.settings.spellcheck }
     fn reduced_motion(&self) -> bool { *self.appearance_state.reduced_motion }
     fn is_live(&self) -> bool { self.live() }
@@ -328,6 +328,11 @@ pub fn build() -> Kernel<App> {
             .above("plugin.dialog")
             .with_dismiss(crate::servers::dialog::close),
     );
+    b.register_overlay(
+        pal_overlay!(crate::servers::remove::OVERLAY_ID, layer::ELEVATED_DIALOG, |s, p, cx| crate::servers::remove::view(s, &p, cx))
+            .above(crate::servers::dialog::OVERLAY_ID)
+            .with_dismiss(crate::servers::remove::cancel),
+    );
     b.register_escape_layer(
         EscapeLayer::<App>::new("escape.tool_step", escape_band::FALLBACK, |s| s.tool_view_open(), |s, _, tx| { s.dismiss_tool_step(tx); })
             .after("escape.toast"),
@@ -349,24 +354,31 @@ pub fn build() -> Kernel<App> {
     macro_rules! reg_slots { ($($s:path),+ $(,)?) => { $(b.register_slot(&$s);)+ }; }
     reg_slots!(
         crate::layout_state::PEEK, crate::layout_state::PEEK_INPUT,
-        crate::app::VIEW_RUNS, crate::app::DISPLAY_HZ, crate::app::OUTPUT_ERRORS,
+        crate::app::VIEW_RUNS, crate::app::DISPLAY_HZ, crate::app::ACTIVE_RENDERER, crate::app::OUTPUT_ERRORS,
         crate::app::CODE_WRAP, crate::app::MATH, crate::app::FRAMED,
         crate::app::FIXTURE_SENDS, crate::app::AGENT_HOVER,
-        crate::open_story::OPEN_DEMO, crate::session_catalog::CATALOG,
+        crate::session_catalog::CATALOG,
         crate::session::meta::flags::FLAGS, crate::session::composer::secrets::COMPOSER_SECRETS,
         crate::shell::view::sidebar::SIDEBAR_LIVE, crate::shell::view::sidebar::recent::HOVERED_HEADER,
         crate::events::TAIL_CHANGE, crate::events::STREAM_GAPS,
         crate::speech::SPEECH, crate::crash_notice::CRASH_NOTICE, crate::deep_links::LOOKUPS,
-        crate::diag_capture::DIAG_CAPTURE, crate::export_logs::EXPORT_LOGS,
-        crate::key_sequence::SEQUENCE, crate::servers::dialog::DIALOG,
+        crate::diag_capture::DIAG_CAPTURE, crate::export_logs::EXPORT_LOGS, crate::install_cli::INSTALL_CLI,
+        crate::key_sequence::SEQUENCE, crate::servers::dialog::DIALOG, crate::servers::remove::REMOVE,
         crate::shell::memory_reclaim::SWEEP, crate::shell::tab_hibernate::HIBERNATE,
         crate::servers::health::HEALTH_WAKE, crate::plugin_host::native::embeds::EMBEDS,
         crate::plugin_host::aux_windows::AUX_MANAGER, crate::plugin_host::aux_windows::AUX_HOST,
         crate::popup::FALLBACK_SEQ, crate::tick::NOW_MINUTE, crate::tick::NOW_SECOND,
         crate::session::pages::HOVER_PREFETCH, crate::view::home::list::HOME_HOVER,
         crate::plugin_host::WINDOW_SLOT_REGIONS, crate::knobs::SAVED_KNOBS,
+        crate::view::splash::SPLASH, crate::view::HEADER_FIT,
     );
-    #[cfg(feature = "stories")]
+    #[cfg(not(target_arch = "wasm32"))]
+    b.register_slot(&crate::servers::sidecar::VERSION_NOTICE);
+    #[cfg(not(target_arch = "wasm32"))]
+    b.register_slot(&crate::open_story::OPEN_DEMO);
+    #[cfg(not(target_arch = "wasm32"))]
+    b.register_slot(&crate::session::pages::cold_pack::NATIVE_PACK_GATE);
+    #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
     b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
     crate::shortcuts::validate(&kernel.commands);
@@ -385,12 +397,17 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::session_viewed::VIEWING);
     b.register_slot(&crate::tabs::navigation_switch::NAV_SWITCH);
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
+    b.register_slot(&crate::view::sidebar::rows::SIDEBAR_TOP_ANCHORS);
+    b.register_slot(&crate::view::home::first_run::GO_FIRST_RUN);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
     b.register_slot(&crate::shell::perf::PERF);
     b.register_slot(&WORKING_STAMP);
+    b.register_slot(&DOCK_MORPH_STAMP);
+    b.register_slot(&crate::keep_awake::KEEP_AWAKE);
     b.add_visibility("perf.visibility", |s, shown, tx| crate::shell::perf::on_visibility(s, shown, tx));
     b.add_close("perf.closing", |s| crate::shell::perf::on_close(s));
     b.add_close("diag_capture.closing", |s| crate::diag_capture::on_close(s));
+    b.add_close("keep_awake.closing", crate::keep_awake::on_close);
     b.add_visibility("status_toast.visibility", |s, shown, tx| crate::status_toast::visibility(s, shown, tx));
     b.add_visibility("tab_hints.visibility", |s, shown, tx| {
         if !shown {
@@ -429,7 +446,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.schedule(stage::INGEST_LOCAL, "knobs.sync", |s, _, tx| crate::knobs::sync(s, tx));
     b.schedule(stage::INGEST_LOCAL, "glitch.poll", |s, _, tx| crate::glitch::poll(s, tx)).after("knobs.sync");
     // Precaution: `egg.poll` reads `reduced_motion`, which `appearance.poll` updates.
-    b.schedule(stage::INGEST_LOCAL, "appearance.poll", |s, _, _| crate::appearance::poll(s)).after("egg.poll");
+    let appearance_poll = b.schedule(stage::INGEST_LOCAL, "appearance.poll", |s, _, tx| crate::appearance::poll(s, tx));
+    #[cfg(not(target_arch = "wasm32"))]
+    appearance_poll.after("egg.poll");
+    #[cfg(target_arch = "wasm32")]
+    let _ = appearance_poll;
     b.schedule(stage::INGEST_LOCAL, "text_rendering.poll", |s, _, tx| { crate::text_rendering::poll(s, tx); false });
     // Precaution: `updater.poll` reads `I18N` via `t!("common.requestFailed")` before locale changes.
     let language_poll = b.schedule(stage::INGEST_LOCAL, "language.poll", |s, _, tx| crate::language::poll(s, tx));
@@ -437,8 +458,9 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     language_poll.after("updater.poll");
     #[cfg(target_arch = "wasm32")]
     let _ = language_poll;
-    // Precaution: `export_logs.poll` and `diag_capture.poll` format toasts via `I18N`.
+    // Precaution: `export_logs.poll`, `install_cli.poll`, and `diag_capture.poll` format toasts via `I18N`.
     b.schedule(stage::INGEST_LOCAL, "export_logs.poll", |s, _, _| crate::export_logs::poll(s)).after("language.poll");
+    b.schedule(stage::INGEST_LOCAL, "install_cli.poll", |s, _, _| crate::install_cli::poll(s)).after("language.poll");
     b.schedule(stage::INGEST_LOCAL, "diag_capture.poll", |s, _, tx| crate::diag_capture::poll(s, tx)).after("language.poll");
 
     // Precaution: `notifications.poll` can change `route` or answer `pending`/`requests` read by `speech.poll`.
@@ -496,26 +518,27 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         .per_server(|s, _, tx| { s.poll_server_jobs(tx); false });
 
     b.schedule(stage::INGEST_STREAM, "tick.stream", crate::tick::poll_stream).per_server(|s, now, tx| {
-        crate::incoming::poll(s, tx);
+        crate::incoming::poll_background(s, tx);
         crate::stop::poll(s, now, tx);
         false
     });
+    // Active server drains first in `tick.stream`; parked servers share remaining frame slice in round-robin order.
+    b.schedule(stage::INGEST_STREAM, "servers.background", |s, _, tx| crate::servers::runtime::poll_background(s, tx))
+        .after("tick.stream");
     // Known: `tick.submit` commits staged reverts and mutates `composer`/`inboxes`/`transcripts`/`route`.
-    b.schedule(stage::INGEST_STREAM, "tick.submit", |s, _, tx| crate::tick::poll_submit(s, tx)).after("history.jump");
+    b.schedule(stage::INGEST_STREAM, "tick.submit", |s, _, tx| crate::tick::poll_submit(s, tx))
+        .after("history.jump")
+        .per_server(|s, _, tx| {
+            s.queue_timers_parked(tx);
+            false
+        });
     // Known: reads the idle marks `tick.stream` brings and the `route` `tick.submit` may change.
     b.schedule(stage::INGEST_STREAM, "session_viewed.poll", |s, _, tx| crate::session_viewed::poll(s, tx))
         .after_all(&["tick.stream", "tick.submit"])
         .per_server(|s, _, tx| { crate::session_viewed::poll_retries(s, tx); false });
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
-    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx));
-    b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
-        session_view::dock::permission::sync(s);
-        if s.dock_face_changed_since_stream() {
-            s.morph(tx);
-        }
-        false
-    });
+    b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| poll_dock_morph(s, tx));
     // Known: `subagents.shells::followed` reads `expanded` before `disclosure.poll` drops closed folds.
     b.schedule(stage::DERIVE_TIMELINE, "disclosure.poll", crate::disclosure::poll).after("subagents.shells");
     // Known: `projection.rs` reads `expanded` updated by `disclosure.poll`.
@@ -527,12 +550,18 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
             && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned)
         {
             s.tail_moves(&sid);
-            if session_view::TimelineHost::smooth_timeline(s) {
+            if session_view::TimelineHost::smooth_timeline(s)
+                && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
+            {
                 tx.animated();
             }
         }
+        crate::tick::record_line_reveal_poll_stamp(s, tx);
         outcome.changed()
     });
+    // Known: reads `line_hold` drained by `line_reveal.poll` so final drip steps enter `Handoff::Settling` immediately.
+    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx))
+        .after("line_reveal.poll");
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);
     b.schedule(stage::DERIVE_TIMELINE, "timeline.images", |s, now, tx| session_view::images::poll(s, now, tx));
@@ -569,6 +598,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         .after_all(&["session_state.poll", "tips.poll"]);
 
     b.schedule(stage::REACT_SHELL, "layout_state.poll", |s, now, tx| crate::layout_state::poll(s, now, tx));
+    b.schedule(stage::REACT_SHELL, "splash.poll", |s, _, tx| crate::view::splash::poll(s, tx));
     // Known/precaution: reads `tab_layout()` and `narrow` settled by `layout_state.poll` -> `narrow.poll`.
     b.schedule(stage::REACT_SHELL, "inbox_model.poll", |s, now, tx| crate::inbox_model::poll(s, now, tx))
         .after("narrow.poll")
@@ -585,29 +615,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     // ── Phase 4: Persist ─────────────────────────────────────────────────────────────────────────
     // Known: `restore.persist` runs `hydrate_restore` mutating `tabs`/`route`/`window` before
     // window, taskbar, and jump-list persistence.
-    b.schedule(stage::PERSIST_FLUSH, "windows.persist", |s, now, tx| {
-        if !s.persists() {
-            return false;
-        }
-        crate::windows::reopen::poll(s);
-        crate::windows::reopen::poll_asked(s);
-        if s.kernel.slots.untracked(&crate::prompt_history::PROMPTS).needs_hydrate() {
-            s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
-        }
-        crate::knobs::persist(s);
-        s.poll_window(now, tx);
-        s.poll_taskbar();
-        crate::jump_list::poll(s);
-        // A window with its own id saves its frame itself (`windows`), as AppKit's one autosave
-        // name can't tell windows apart.
-        #[cfg(not(target_arch = "wasm32"))]
-        if !*s.kernel.slots.untracked(&crate::app::FRAMED) && s.window.id.is_empty() {
-            *s.kernel.slots.get_mut(&crate::app::FRAMED) = rune_mac::remember_frame("OpenCodeRuneMain");
-        }
-        false
-    })
-    .after("restore.persist");
+    b.schedule(stage::PERSIST_FLUSH, "windows.persist", crate::windows::persist_poll::poll)
+        .after("restore.persist");
     b.schedule(stage::PERSIST_FLUSH, "tab_hibernate.poll", crate::shell::tab_hibernate::poll)
+        .after("windows.persist");
+    b.schedule(stage::PERSIST_FLUSH, "keep_awake.poll", |s, _, _| crate::keep_awake::poll(s))
         .after("windows.persist");
 }
 
@@ -622,6 +634,7 @@ struct WorkingLivenessStamp {
 struct WorkingActiveStamp {
     other: [u64; 7],
     working: u64,
+    software_decorative_reduced: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -646,7 +659,7 @@ fn working_stamp(s: &App) -> WorkingStamp {
     WorkingStamp {
         liveness: WorkingLivenessStamp {
             cells: [
-                cell_tv(&s.running), cell_tv(&s.inboxes), cell_tv(&s.pending), cell_tv(&s.sessions),
+                cell_tv(&s.running), cell_tv(&s.inboxes), cell_tv(&s.pending), crate::session_cost::sessions_structural_version(s),
                 cell_tv(&s.stops), cell_tv(&s.queue.starts), cell_tv(&s.unsent), cell_tv(&s.source),
             ],
             transcripts_cell: Tracked::id(&s.transcripts),
@@ -660,15 +673,71 @@ fn working_stamp(s: &App) -> WorkingStamp {
                 s.kernel.slots.version(&crate::subagents::SHELLS),
             ],
             working: Tracked::version(&s.timeline_fx.working),
+            software_decorative_reduced: session_view::TimelineHost::software_decorative_reduced(s),
         },
         transcripts_ver: Tracked::version(&s.transcripts),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DockMorphStamp {
+    route: u64,
+    pending: (u64, u64),
+    requests: (u64, u64),
+    permission_sent: (u64, u64),
+    composer_secrets: (u64, u64),
+    settings: u64,
+    dock: (u64, u64),
+    source: (u64, u64),
+}
+
+#[derive(Default)]
+struct DockMorphStampCell(std::cell::Cell<Option<DockMorphStamp>>);
+
+static DOCK_MORPH_STAMP: opencode_kernel::Slot<DockMorphStampCell> = opencode_kernel::Slot::new();
+
+fn dock_morph_stamp(s: &App) -> DockMorphStamp {
+    use rune::Tracked;
+    let sl = &s.kernel.slots;
+    DockMorphStamp {
+        route: Tracked::version(&s.route),
+        pending: cell_tv(&s.pending),
+        requests: cell_tv(&s.requests),
+        permission_sent: (sl.cell_id(&crate::permission::PERMISSION_SENT), sl.version(&crate::permission::PERMISSION_SENT)),
+        composer_secrets: (sl.cell_id(&crate::session::composer::secrets::COMPOSER_SECRETS), sl.version(&crate::session::composer::secrets::COMPOSER_SECRETS)),
+        settings: Tracked::version(&s.settings),
+        dock: (sl.cell_id(&crate::question::QUESTION), sl.version(&crate::question::QUESTION)),
+        source: cell_tv(&s.source),
+    }
+}
+
+/// Stamp-gates `permission::sync` + `dock_face_changed_since_stream` when `pending` is empty
+/// so steady frames skip redundant `dock_face_str()` evaluations while non-empty pending queues
+/// always reconcile `auto_accepts()` eligibility.
+fn poll_dock_morph(s: &mut App, tx: &mut rune::Tx) -> bool {
+    if rune::Tracked::untracked(&s.pending).is_empty() {
+        let cur = dock_morph_stamp(s);
+        if s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.get() == Some(cur) {
+            return false;
+        }
+    }
+    session_view::dock::permission::sync(s);
+    if s.dock_face_changed_since_stream() {
+        s.morph(tx);
+    }
+    let next = rune::Tracked::untracked(&s.pending).is_empty().then(|| dock_morph_stamp(s));
+    s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.set(next);
+    false
 }
 
 /// Stamp-gates `working::sync` so steady/animation/drip frames skip tracked-session scans and
 /// transcript-only SSE deltas inspect only edited session IDs via `TranscriptEdits`.
 fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
     let cur = working_stamp(s);
+    rune::Tracked::untracked(&s.timeline_fx.working).sync_knobs_version(
+        cell_tv(&s.diag.knobs),
+        rune::Tracked::untracked(&s.diag.knobs).as_ref(),
+    );
     let prev = s.kernel.slots.untracked(&WORKING_STAMP).0.get();
     let mode = match prev {
         None => WorkingSyncMode::Full,
@@ -681,9 +750,16 @@ fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
             Some(edited) => {
                 let active_sid = s.active_session_id();
                 let working = rune::Tracked::untracked(&s.timeline_fx.working);
+                let running = rune::Tracked::untracked(&s.running);
+                let stops = rune::Tracked::untracked(&s.stops);
                 let (mut flipped, mut active_edited) = (false, false);
                 for id in edited {
                     active_edited |= active_sid == Some(id);
+                    // While `id` is already tracked live, present in `s.running`, and not
+                    // stopping, `subtree_busy(id)` is guaranteed `true`: skip the scan.
+                    if working.since(id).is_some() && running.contains(id) && !stops.pending(id) {
+                        continue;
+                    }
                     if working.since(id).is_some() != s.subtree_busy(id) {
                         flipped = true;
                         break;

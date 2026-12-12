@@ -6,156 +6,27 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use opencode_kit::client::Server;
 use opencode_kit::model::{PromptComment, Quote};
-use rune::{Cx, El, SelectionChange, TextEdit, TextStyle, Transition, Tx, Waker, icon, row, text};
-use rune_knobs::Knobs;
-use session_view::composer::composer_fill;
-use session_view::palette::Pal;
+use rune::{SelectionChange, TextEdit, Tx, Waker};
 
 /// About 5k tokens: a longer selection says so and can't be quoted.
 pub const MAX_LEN: usize = 20_000;
-/// A selection under this many lines (and a half) is short: the button goes above it.
-const SHORT_LINES: f32 = 3.0;
-const GAP: f32 = 8.0;
-
-const BUTTON: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
-const TOO_LONG: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
 
 pub use session_view::user_parts::OUTLINE_QUOTE;
 
+mod bar;
 pub mod cards;
 pub mod comment;
 pub mod editor;
+mod host;
 pub mod machine;
 pub mod place;
 
 pub use editor::{FollowUp, SendResult, send_result};
 use machine::Ident;
 
-/// Object-safe host boundary for timeline/terminal quoting, composer comment cards, and the
-/// floating quote-comment editor.
-///
-/// Every state transition, polling entrypoint, and action operates on `&dyn QuoteHost` /
-/// `&mut dyn QuoteHost`. Generic `H: QuoteHost + 'static` bounds appear only at `rune::El`
-/// view/callback boundaries, delegating 1-line to non-generic handlers.
-pub trait QuoteHost: opencode_kernel::AppEnv {
-    /// Quote state (tracked read).
-    fn quotes(&self) -> &Quotes;
-    /// Quote state (tracked write — callers only invoke when mutating).
-    fn quotes_mut(&mut self) -> &mut Quotes;
-
-    /// The session ID whose composer can currently accept a quote (`None` for subagent sessions,
-    /// shell mode, non-session routes, or while Settings covers the window).
-    fn quote_session(&self) -> Option<&str>;
-
-    /// Whether the routed session is currently working (chooses Send vs Steer/Queue label).
-    fn quote_session_busy(&self) -> bool {
-        false
-    }
-
-    /// Follow-up delivery preference while a session works (`Queue` or `Steer`).
-    fn quote_follow_up(&self) -> FollowUp {
-        FollowUp::Queue
-    }
-
-    /// Whether the alternate send action (`Ctrl+Return` / `Cmd+Return`) can send right now:
-    /// routed to a session, no uploads in flight, and not opening a session.
-    fn can_send_quote(&self) -> bool {
-        self.quote_session().is_some()
-    }
-
-    /// Whether a browser, file, or review comment can be sent straight to the session right now
-    /// (`mounted-session.ts:298`, `UP-137`): disabled on subagent/child sessions, shell mode,
-    /// Settings, in-flight uploads, or while opening a session.
-    fn can_send_comment(&self) -> bool {
-        self.quote_session().is_some() && self.can_send_quote()
-    }
-
-    /// Sends a standalone prompt carrying only quote `key` (Desktop's `quote.send`).
-    ///
-    /// Returns:
-    /// - `None` when nothing went (immediate failure),
-    /// - `Some(None)` when it went locally with no server prompt id to wait on (fixture/story),
-    /// - `Some(Some(id))` when it went out under prompt id `id` (settled via [`send_result`]).
-    fn send_quote(&mut self, key: u64, from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
-        let _ = (key, from, tx);
-        None
-    }
-
-    /// Sends a standalone browser, file, or review comment using the composer's default delivery
-    /// (Send when idle; Steer or Queue matching the user's follow-up setting when busy; `UP-137`).
-    fn send_comment(&mut self, key: u64, from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
-        let _ = (key, from, tx);
-        None
-    }
-
-    /// Queries an already-known [`SendResult`] for prompt `id`, if settled synchronously.
-    fn quote_send_result(&self, id: &str) -> Option<SendResult> {
-        let _ = id;
-        None
-    }
-
-    /// Deletes a failed prompt `id` from the outbox so only the quote editor's retry can resend it.
-    fn delete_failed_quote_prompt(&mut self, id: &str) {
-        let _ = id;
-    }
-
-    /// Whether the window is below Desktop's narrow (768 px) breakpoint.
-    fn narrow(&self) -> bool {
-        false
-    }
-
-    /// Live look-and-feel knobs (used for the quote editor's side-switch glide spring).
-    fn knobs(&self) -> &Knobs;
-
-    /// Whether quoting without a comment should move focus to the composer.
-    fn auto_focus_composer(&self, tx: &Tx) -> bool {
-        !session_view::style::touch_controls() || tx.by_keys()
-    }
-
-    /// Updates whether the session composer holds keyboard focus.
-    fn set_composer_focused(&mut self, focused: bool) {
-        let _ = focused;
-    }
-
-    /// Live OpenCode server connection for `@` file path searches (`/api/fs/find`), or `None`
-    /// in fixture mode.
-    fn live_server(&self) -> Option<Server> {
-        None
-    }
-
-    /// Active workspace directory for `@` file path searches.
-    fn active_directory(&self) -> String {
-        String::new()
-    }
-
-    /// Searches local/fixture paths for `@` mentions when [`Self::live_server`] is `None`.
-    fn search_local_paths(&self, query: &str, limit: usize) -> Vec<String> {
-        let _ = (query, limit);
-        Vec::new()
-    }
-
-    /// Composer file-comment card currently highlighted as active (`line_comments.active_card`).
-    fn active_line_comment_card(&self) -> Option<u64> {
-        None
-    }
-
-    /// Handles clicking a file-comment card `key` in the composer ([`cards::chips`]).
-    fn open_line_comment_card(&mut self, key: u64, tx: &mut Tx) {
-        let _ = (key, tx);
-    }
-
-    /// Handles removing a file-comment card `key` from the composer ([`cards::chips`]).
-    fn remove_line_comment_card(&mut self, key: u64) {
-        self.quotes_mut().remove(key);
-    }
-
-    /// Handles clicking a plugin note card (e.g. a browser element/page comment) to reveal its source.
-    fn open_note_card(&mut self, origin: &str, href: &str, tx: &mut Tx) {
-        let _ = (origin, href, tx);
-    }
-}
+pub use bar::{bar_with, toolbar};
+pub use host::QuoteHost;
 
 /// The quotes waiting in the composer, the comment editor, and the toolbar's machine.
 #[derive(Default)]
@@ -213,6 +84,114 @@ struct Heard {
 }
 
 impl Quotes {
+    /// Approximate heap bytes retained by queued composer quotes, active quote-comment editors,
+    /// timeline selection buffers, and expanded-quote tracking.
+    pub fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let opt_cap = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let ident_b = |id: &Ident| {
+            id.capacity()
+                .saturating_mul(size_of::<(String, std::ops::Range<usize>)>())
+                .saturating_add(id.iter().fold(0usize, |a, (p, _)| a.saturating_add(p.capacity())))
+        };
+        let marks_b = |m: &[rune::TextMark]| m.len().saturating_mul(size_of::<rune::TextMark>());
+        let anchor_b = |a: &comment::Anchor| {
+            let bounds_b = match &a.bounds {
+                comment::Bounds::Timeline(s) | comment::Bounds::Element(s) => s.capacity(),
+            };
+            bounds_b
+                .saturating_add(a.path.capacity())
+                .saturating_add(a.rects.capacity().saturating_mul(size_of::<[f32; 4]>()))
+        };
+        let mention_b = |m: &comment::Mention| match m {
+            comment::Mention::Idle => 0,
+            comment::Mention::Dismissed { query, .. } => query.capacity(),
+            comment::Mention::Loading { token, items, .. }
+            | comment::Mention::Open { token, items, .. } => token
+                .query
+                .capacity()
+                .saturating_add(items.capacity().saturating_mul(size_of::<String>()))
+                .saturating_add(items.iter().fold(0usize, |a, s| a.saturating_add(s.capacity()))),
+        };
+        let mut total = self
+            .items
+            .capacity()
+            .saturating_mul(size_of::<Pending>())
+            .saturating_add(self.more.capacity().saturating_mul(size_of::<String>() + 1))
+            .saturating_add(self.more.iter().fold(0usize, |a, s| a.saturating_add(s.capacity())))
+            .saturating_add(self.spare.text.capacity());
+        for item in &self.items {
+            total = total.saturating_add(marks_b(&item.source));
+            let c_bytes = match &item.comment {
+                PromptComment::Quote(q) => q
+                    .text
+                    .capacity()
+                    .saturating_add(opt_cap(&q.comment))
+                    .saturating_add(q.source.as_ref().map_or(0, opencode_kit::json::value_heap_bytes)),
+                PromptComment::File(f) => f
+                    .path
+                    .capacity()
+                    .saturating_add(f.comment.capacity())
+                    .saturating_add(opt_cap(&f.preview))
+                    .saturating_add(opt_cap(&f.id)),
+                PromptComment::Note(n) => n
+                    .origin
+                    .capacity()
+                    .saturating_add(n.label.capacity())
+                    .saturating_add(opt_cap(&n.title))
+                    .saturating_add(opt_cap(&n.subtitle))
+                    .saturating_add(opt_cap(&n.icon))
+                    .saturating_add(n.subject.capacity())
+                    .saturating_add(n.comment.capacity())
+                    .saturating_add(opt_cap(&n.href))
+                    .saturating_add(opt_cap(&n.live_subject))
+                    .saturating_add(opt_cap(&n.live_href)),
+            };
+            total = total.saturating_add(c_bytes);
+        }
+        match &self.comment {
+            machine::Comment::Closed => {}
+            machine::Comment::Open { draft, anchor, field, .. }
+            | machine::Comment::Failed { draft, anchor, field, .. } => {
+                total = total
+                    .saturating_add(draft.text.capacity())
+                    .saturating_add(anchor.as_ref().map_or(0, anchor_b))
+                    .saturating_add(mention_b(&field.mention));
+            }
+            machine::Comment::Sending { draft, anchor, field, prompt, .. } => {
+                total = total
+                    .saturating_add(draft.text.capacity())
+                    .saturating_add(anchor.as_ref().map_or(0, anchor_b))
+                    .saturating_add(mention_b(&field.mention))
+                    .saturating_add(opt_cap(prompt));
+            }
+        }
+        match &self.toolbar.phase {
+            machine::Phase::Idle => {}
+            machine::Phase::Shown(o) => {
+                total = total
+                    .saturating_add(o.session.capacity())
+                    .saturating_add(o.text.capacity());
+            }
+            machine::Phase::Dismissed(id) => {
+                total = total.saturating_add(ident_b(id));
+            }
+        }
+        if let Some(h) = &self.selection {
+            total = total
+                .saturating_add(h.session.capacity())
+                .saturating_add(h.text.capacity())
+                .saturating_add(ident_b(&h.ident))
+                .saturating_add(marks_b(&h.source));
+        }
+        if let Ok(placed) = self.placed.try_borrow()
+            && let Some(a) = placed.as_ref()
+        {
+            total = total.saturating_add(anchor_b(a));
+        }
+        total
+    }
+
     /// Connects the window waker to the comment editor's `@` file search.
     pub fn set_waker(&mut self, waker: Waker) {
         self.mention_fetch.set_waker(waker);
@@ -259,15 +238,50 @@ impl Quotes {
         }
     }
 
-    /// The comments to send, leaving the composer without them.
+    /// The comments to send, leaving the composer without them. A comment typed in the open
+    /// editor goes with its quote ([`Self::keep_typed`]).
     pub fn take(&mut self) -> Vec<PromptComment> {
+        self.keep_typed();
         self.comment = machine::Comment::Closed;
         std::mem::take(&mut self.items).into_iter().map(|q| q.comment).collect()
     }
 
-    /// The comments the next send carries.
+    /// The comments the next send carries, a comment typed in the open editor with its quote.
     pub fn quotes(&self) -> Vec<PromptComment> {
-        self.items.iter().map(|q| q.comment.clone()).collect()
+        self.items.iter().map(|q| self.with_typed(q)).collect()
+    }
+
+    /// What the open editor's draft says when it differs from its quote's saved comment: words
+    /// typed but not yet saved with Return or the tick. Not while its send is in flight, which
+    /// already carries them.
+    fn typed(&self, item: &Pending) -> Option<String> {
+        let (machine::Comment::Open { key, draft, .. } | machine::Comment::Failed { key, draft, .. }) = &self.comment else { return None };
+        let saved = item.quote().map(|q| q.comment.as_deref().unwrap_or("").trim())?;
+        let typed = draft.text.trim();
+        (*key == item.key && typed != saved).then(|| typed.to_owned())
+    }
+
+    fn with_typed(&self, item: &Pending) -> PromptComment {
+        let mut comment = item.comment.clone();
+        if let (Some(typed), Some(quote)) = (self.typed(item), comment.quote_mut()) {
+            quote.comment = Some(typed);
+        }
+        comment
+    }
+
+    /// The open editor's typed comment becomes its quote's, as its tick saves it: whatever
+    /// closes the editor other than Cancel or Escape (its card's click, a send from the
+    /// composer, the draft parked as its session is left) never drops what was written.
+    /// Deliberate difference: Desktop's card toggle and submit drop an unsaved draft
+    /// (`composer/editor/editor.tsx:957`, `composer/submit.ts`), which loses the words a reader
+    /// wrote once the editor has scrolled away with its text (Kit, t1564).
+    pub fn keep_typed(&mut self) {
+        let typed = self.items.iter().find_map(|item| self.typed(item).map(|t| (item.key, t)));
+        if let Some((key, typed)) = typed
+            && let Some(quote) = self.items.iter_mut().find(|q| q.key == key).and_then(|q| q.comment.quote_mut())
+        {
+            quote.comment = Some(typed);
+        }
     }
 
     pub fn any(&self) -> bool {
@@ -356,8 +370,13 @@ fn read_selection(host: &mut dyn QuoteHost, session: Option<&str>, tx: &mut Tx) 
 /// The selection as a quote (Desktop's `quoteText`): lines without trailing spaces, no more than
 /// one blank line in a row, trimmed, and cut at `MAX_LEN` (true when cut).
 pub fn quote_text(selected: &str) -> (String, bool) {
-    let truncated = selected.chars().count() > MAX_LEN;
-    let cut: String = if truncated { selected.chars().take(MAX_LEN).collect() } else { selected.to_owned() };
+    let (cut, truncated) = if selected.len() <= MAX_LEN {
+        (selected, false)
+    } else if let Some((idx, _)) = selected.char_indices().nth(MAX_LEN) {
+        (&selected[..idx], true)
+    } else {
+        (selected, false)
+    };
     let mut out = String::with_capacity(cut.len());
     let mut blanks = 0;
     for (i, line) in cut.split('\n').map(str::trim_end).enumerate() {
@@ -370,7 +389,13 @@ pub fn quote_text(selected: &str) -> (String, bool) {
         }
         out.push_str(line);
     }
-    (out.trim().to_owned(), truncated)
+    let end = out.trim_end().len();
+    out.truncate(end);
+    let lead = out.len() - out.trim_start().len();
+    if lead > 0 {
+        out.drain(..lead);
+    }
+    (out, truncated)
 }
 
 /// Escape: hides the toolbar, and the same selection stays dismissed until it changes.
@@ -471,166 +496,4 @@ fn add_text(host: &mut dyn QuoteHost, text: String, from: Option<serde_json::Val
     } else if host.auto_focus_composer(tx) {
         host.set_composer_focused(true);
     }
-}
-
-struct ToolbarMeasure {
-    origin: [f32; 2],
-    rects: Vec<[f32; 4]>,
-    view: [f32; 4],
-    size: Option<(f32, f32)>,
-    first_path: Option<String>,
-    first_origin: Option<[f32; 4]>,
-    hover_none: bool,
-}
-
-struct ToolbarPlacement {
-    x: f32,
-    y: f32,
-    opacity: f32,
-    truncated: bool,
-}
-
-fn place_toolbar(host: &dyn QuoteHost, m: ToolbarMeasure) -> Option<ToolbarPlacement> {
-    let q = host.quotes();
-    let offer = q.offer()?;
-    let [ox, oy] = m.origin;
-    let shell = |r: [f32; 4]| [r[0] - ox, r[1] - oy, r[2], r[3]];
-    let rects: Vec<[f32; 4]> = m.rects.into_iter().map(shell).collect();
-    let view = shell(m.view);
-    let (b_top, b_bottom, b_left, b_right) = (view[1], view[1] + view[3], view[0], view[0] + view[2]);
-    let unseen = || {
-        m.size.is_none().then_some(ToolbarPlacement {
-            x: 0.0,
-            y: 0.0,
-            opacity: 0.0,
-            truncated: offer.truncated,
-        })
-    };
-    let (Some(&first), Some(&last)) = (rects.first(), rects.last()) else { return unseen() };
-    let (top, bottom) = (first[1], last[1] + last[3]);
-    let visible: Vec<&[f32; 4]> = rects.iter().filter(|r| r[1] + r[3] > b_top.max(top) && r[1] < b_bottom.min(bottom)).collect();
-    if visible.is_empty() {
-        return unseen();
-    }
-    let left = visible.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
-    let right = visible.iter().map(|r| r[0] + r[2]).fold(f32::NEG_INFINITY, f32::max);
-    let short = bottom - top < first[3] * (SHORT_LINES + 0.5);
-    let (w, h) = m.size.unwrap_or((0.0, 0.0));
-    let above = top - h - GAP;
-    let below = bottom + GAP;
-    let fits_above = above >= b_top + GAP && top <= b_bottom;
-    let fits_below = below + h <= b_bottom - GAP && bottom >= b_top;
-    let sides = if short || offer.backward { [(fits_above, above), (fits_below, below)] } else { [(fits_below, below), (fits_above, above)] };
-    let y = sides.iter().find(|(fits, _)| *fits).map_or(b_bottom - h - GAP, |(_, y)| *y);
-    // Where the quoted lines stand from their first text, for an editor that replaces the bar.
-    if let (Some(path), Some(origin)) = (m.first_path, m.first_origin.map(shell)) {
-        let rel_rects = rects.iter().map(|r| [r[0] - origin[0], r[1] - origin[1], r[2], r[3]]).collect();
-        *q.placed.borrow_mut() = Some(comment::Anchor {
-            bounds: comment::Bounds::Timeline(offer.session.clone()),
-            path,
-            rects: rel_rects,
-            short,
-            backward: offer.backward,
-        });
-    }
-    let x = ((left + right - w) / 2.0).max(b_left + GAP).min(b_right - w - GAP);
-    let (x, y) = if m.hover_none { ((b_left + b_right - w) / 2.0, b_bottom - h - GAP) } else { (x, y) };
-    Some(ToolbarPlacement {
-        x,
-        y,
-        opacity: if m.size.is_some() { 1.0 } else { 0.0 },
-        truncated: offer.truncated,
-    })
-}
-
-/// The floating Quote button, over the settled selection: above a short or backward one, else
-/// under it, whichever fits in the timeline's viewport, centred on its visible lines.
-pub fn toolbar<H: QuoteHost + 'static>(s: &H, p: &Pal, cx: &mut Cx<H>) -> Option<El> {
-    let offer = s.quotes().offer()?;
-    // Rune reads rects in layout points, before the zoomed shell's `El::scale`, and the shell
-    // sits centred in the window-sized root: take off its corner to get the shell's points.
-    let origin = cx.layout_with("zoomed", |r| [r[0], r[1]]).unwrap_or([0.0, 0.0]);
-    // The selection's boxes first, so a pass before the timeline's layout still re-runs when
-    // they arrive.
-    let rects = cx.selection_rects();
-    let view = cx.window_layout(&format!("scroll-{}", offer.session))?;
-    // Its own size, from the last layout. Unmeasured, it lays out unseen in the same pass the
-    // selection's boxes first arrive in, so the next pass has both.
-    let size = cx.layout_size("quote-toolbar").map(|[w, h]| (w, h));
-    let first_path = s
-        .quotes()
-        .selection
-        .as_ref()
-        .and_then(|h| h.ident.first().map(|(path, _)| path.rsplit('/').next().unwrap_or(path).to_owned()));
-    let first_origin = first_path.as_deref().and_then(|path| cx.window_layout(path));
-    let placed = place_toolbar(
-        s,
-        ToolbarMeasure {
-            origin,
-            rects,
-            view,
-            size,
-            first_path,
-            first_origin,
-            hover_none: cx.hover_none(),
-        },
-    )?;
-    Some(
-        bar_with::<H>(p, placed.truncated, |s: &mut H, tx: &mut Tx| add(s, !tx.mods().alt, tx))
-            .absolute(placed.x, placed.y)
-            .unmirrored()
-            .paint_contained_self()
-            .opacity(placed.opacity),
-    )
-}
-
-fn bar_button_shell(p: &Pal) -> El {
-    row()
-        .key("quote-add")
-        .role("button")
-        .label_static(opencode_i18n::t!("session.quote.add"))
-        .help(opencode_i18n::t!("session.quote.addWithoutComment"))
-        .help_keys([opencode_ui::keymap::modifier_label(rune::ChordMod::Alt)])
-        .h(24.0)
-        .px(9.0)
-        .gap(6.0)
-        .center_y()
-        .radius(4.0)
-        .child(icon(&OUTLINE_QUOTE, 16.0).color(p.text))
-        .child(text(opencode_i18n::t!("session.quote.add")).font(BUTTON).color(p.text))
-}
-
-fn bar_frame_shell(p: &Pal, truncated: bool, button: El) -> El {
-    row()
-        .key("quote-toolbar")
-        .role("toolbar")
-        .label_static(opencode_i18n::t!("session.quote.actions"))
-        .padding(2.0)
-        .gap(2.0)
-        .center_y()
-        .radius(8.0)
-        .fill(composer_fill(p))
-        // --v2-elevation-raised.
-        .box_shadow(Pal::ring_out(p.ring))
-        .shadow(2.0, 4.0, p.shadow_far)
-        .shadow(1.0, 2.0, p.shadow)
-        // It comes, goes and moves at once.
-        .transition(Transition::none())
-        .motion(rune::Spring::NONE)
-        .opacity_motion(rune::Anim::INSTANT)
-        // Pressing it leaves the selection, and the prompt's focus, where they are.
-        .keeps_text_selection()
-        .children(truncated.then(|| text(opencode_i18n::t!("session.quote.tooLong")).font(TOO_LONG).color(p.muted).px(8.0)))
-        .child(button)
-}
-
-/// The Quote toolbar with `on` as its button's press: the timeline's, or a terminal's.
-pub fn bar_with<S: 'static>(p: &Pal, truncated: bool, on: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-    let mut button = bar_button_shell(p);
-    button = if truncated {
-        button.opacity(0.5)
-    } else {
-        button.hover(p.hover).press(p.pressed).on_press(on)
-    };
-    bar_frame_shell(p, truncated, button)
 }

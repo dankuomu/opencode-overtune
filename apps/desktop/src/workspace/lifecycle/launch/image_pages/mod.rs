@@ -4,18 +4,22 @@
 //!
 //! Shared codec, run-list algebra, probe sampler, first-frame gate, and explicit worker state
 //! machine; OS-specific image discovery, prefetch, optional touch, thread priority, and working
-//! set queries live in `win` (Windows) and `linux` (Linux).
+//! set queries live in `win` (Windows), `linux` (Linux), and `macos` (macOS).
 //!
 //! `OPENCODE_RUNE_IMAGE_PAGES=off` skips all of it; `=all` asks for the whole code and constants
 //! and `=listed` for a list's pages, both without looking first (a bench's arms).
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod win;
 
 #[cfg(target_os = "linux")]
 use linux as os;
+#[cfg(target_os = "macos")]
+use macos as os;
 #[cfg(target_os = "windows")]
 use win as os;
 
@@ -67,18 +71,51 @@ pub(crate) fn first_frame() {
 /// Runs of pages, as `(first page from the image's base, pages)`, in address order.
 pub(super) type Runs = Vec<(u32, u32)>;
 
+/// Provenance-preserving base pointer of the process-lifetime mapped executable or library image.
+#[derive(Clone, Copy)]
+pub(super) struct ImageBase(*const u8);
+
+// SAFETY: Points to the process-lifetime immutable mapped executable/DLL image in this address space.
+#[allow(unsafe_code)]
+unsafe impl Send for ImageBase {}
+// SAFETY: Shared readers only compute byte offsets inside the process-lifetime mapped image.
+#[allow(unsafe_code)]
+unsafe impl Sync for ImageBase {}
+
+impl ImageBase {
+    #[inline]
+    pub(super) const fn from_ptr(ptr: *const u8) -> Self {
+        Self(ptr)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(super) fn addr(self) -> usize {
+        self.0.addr()
+    }
+
+    #[inline]
+    pub(super) fn at(self, byte_offset: usize) -> *const u8 {
+        self.0.wrapping_byte_add(byte_offset)
+    }
+}
+
 /// The exe as loaded: where, page size, which build (`stamp` + `size` stored in `RLP2`), total
 /// addressable page span (`pages`), and readable non-writable non-discardable code/constants
 /// sections as `(first page, pages)` from its base.
 pub(super) struct Image {
-    pub(super) base: usize,
+    pub(super) base: ImageBase,
     pub(super) page: usize,
     pub(super) stamp: u32,
     pub(super) size: u32,
     pub(super) pages: u32,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) exec: Runs,
+    #[cfg(target_os = "macos")]
+    pub(super) text: Runs,
     pub(super) sections: Runs,
+    #[cfg(target_os = "macos")]
+    extra_layers: Vec<macos::ExtraImage>,
 }
 
 impl Image {
@@ -103,6 +140,11 @@ enum Mode {
     All,
     /// Stored list unconditionally without probing (benchmark arm).
     Listed,
+    /// macOS update handoff already issued `F_RDADVISE` on `__TEXT` + `__DATA_CONST`: skip
+    /// pre-frame cold-page probing and `madvise(MADV_WILLNEED)`, going straight to
+    /// `WaitingFirstFrame` so `mincore` still snapshots Frame 1 for subsequent cold launches.
+    #[cfg(target_os = "macos")]
+    WarmedCaptureOnly,
 }
 
 /// Explicit lifecycle state of the `image-pages` worker thread.
@@ -156,6 +198,13 @@ fn step(state: &mut State, event: Event, image: &Image, can_touch: bool, can_sav
     match (std::mem::replace(state, State::Done), event) {
         (State::Init { mode, listed }, Event::Started) => {
             let wanted = match (&listed, mode) {
+                #[cfg(target_os = "macos")]
+                (_, Mode::WarmedCaptureOnly) => {
+                    let (next, mut effects) = wait_or_done(listed, Vec::new(), can_save);
+                    *state = next;
+                    effects.insert(0, Effect::Mark("image.pages.update_warmed"));
+                    return effects;
+                }
                 (Some(runs), Mode::Auto | Mode::Listed) => Some(runs.clone()),
                 (None, Mode::Listed) => None,
                 (_, Mode::All) => Some(image.sections.clone()),
@@ -233,14 +282,35 @@ pub fn ask() {
         Some("off") => return,
         Some("all") => Mode::All,
         Some("listed") => Mode::Listed,
-        _ => Mode::Auto,
+        _ => {
+            #[cfg(target_os = "macos")]
+            if super::update_ready::update_warmed() {
+                Mode::WarmedCaptureOnly
+            } else {
+                Mode::Auto
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Mode::Auto
+            }
+        }
     };
     let config = os::Config::from_env();
-    std::thread::Builder::new().name("image-pages".into()).spawn(move || run(mode, config)).ok();
+    // macOS: discover `_mh_execute_header` and already-loaded layer dylibs synchronously while
+    // single-threaded so dyld image tables are never walked concurrently from a background thread.
+    #[cfg(target_os = "macos")]
+    let Some(image) = os::image() else { return };
+    std::thread::Builder::new()
+        .name("image-pages".into())
+        .spawn(move || {
+            #[cfg(not(target_os = "macos"))]
+            let Some(image) = os::image() else { return };
+            run(mode, config, image)
+        })
+        .ok();
 }
 
-fn run(mode: Mode, config: os::Config) {
-    let Some(image) = os::image() else { return };
+fn run(mode: Mode, config: os::Config, image: Image) {
     let path = crate::dirs::cache().map(|dir| dir.join("launch-pages.bin"));
     let listed = path.as_deref().and_then(|p| read_list(p, &image));
     let can_touch = config.can_touch();
@@ -319,13 +389,16 @@ fn write_list(path: &std::path::Path, runs: &[(u32, u32)], image: &Image) {
     // Written beside under a PID-tagged name and renamed so concurrent launches never collide on
     // the temp file and readers see either the old list or the new.
     let partial = path.with_file_name(format!("launch-pages.bin.{}.new", std::process::id()));
-    if std::fs::write(&partial, encode(runs, image)).is_ok() {
-        if std::fs::rename(&partial, path).is_err() {
-            std::fs::remove_file(&partial).ok();
-        }
-    } else {
-        std::fs::remove_file(&partial).ok();
+    if std::fs::write(&partial, encode(runs, image)).is_err() || std::fs::rename(&partial, path).is_err() {
+        discard_partial(&partial);
     }
+}
+
+/// Removes the temp list a failed write or rename left behind (the rare path, kept out of line).
+#[cold]
+#[inline(never)]
+fn discard_partial(partial: &std::path::Path) {
+    std::fs::remove_file(partial).ok();
 }
 
 /// Whether `page` lies in a readable, non-writable, non-discardable section of `image`.
@@ -367,7 +440,7 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool,
         // SAFETY: `page` is verified against `image.pages` and `readable(image, page)` (a readable,
         // non-writable, non-discardable code/constants section of this image), which stays mapped
         // and readable for the life of the process.
-        std::hint::black_box(unsafe { std::ptr::read_volatile((image.base + page as usize * image.page) as *const u8) });
+        std::hint::black_box(unsafe { std::ptr::read_volatile(image.base.at(page as usize * image.page)) });
         if started.elapsed() >= AWAY {
             slow += 1;
             // Enough to say so: each further sample of an exe that is away waits on the disk

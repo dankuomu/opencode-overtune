@@ -100,10 +100,19 @@ impl ServerConn {
 /// credentials need a new one; the sidecar and contributed servers move their transport in place
 /// (`controller` is empty). `auth` is what health checks probe; None while a plugin server isn't
 /// ready.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Credentials {
     pub controller: String,
     pub auth: Option<String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("controller", &if self.controller.is_empty() { "" } else { "[REDACTED]" })
+            .field("auth", &self.auth.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// `serverName` (`registry.tsx:21-27`): the custom name, else the address without its scheme.
@@ -147,17 +156,26 @@ pub fn http_from_json(v: &Value) -> Option<ServerConn> {
         return ServerConn::http_server(url);
     }
     let text = |v: &Value| v.as_str().map(str::to_owned);
+    let nonempty = |v: &Value| v.as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
     let http = if v.get("http").is_some() { &v["http"] } else { v };
     let url = normalize_server_url(http["url"].as_str()?)?;
-    let http = HttpBase { url, password: text(&http["password"]) };
+    let http = HttpBase { url, username: nonempty(&http["username"]), password: text(&http["password"]) };
     Some(ServerConn::Http { http, auth_token: v["authToken"].as_bool(), display_name: text(&v["displayName"]), label: text(&v["label"]) })
 }
 
 /// The inverse of [`http_from_json`] for an HTTP server; None for the others, which no file keeps.
 pub fn http_to_json(conn: &ServerConn) -> Option<Value> {
     let ServerConn::Http { http, auth_token, display_name, label } = conn else { return None };
-    let mut base = json!({ "url": http.url });
-    if let Some(p) = &http.password {
+    Some(saved_http_json(&http.url, http.username.as_deref(), http.password.as_deref(), display_name.as_deref(), label.as_deref(), *auth_token))
+}
+
+/// The saved HTTP record shared by the desktop list and the connection registry.
+pub fn saved_http_json(url: &str, username: Option<&str>, password: Option<&str>, display_name: Option<&str>, label: Option<&str>, auth_token: Option<bool>) -> Value {
+    let mut base = json!({ "url": url });
+    if let Some(u) = username.map(str::trim).filter(|u| !u.is_empty()) {
+        base["username"] = json!(u);
+    }
+    if let Some(p) = password {
         base["password"] = json!(p);
     }
     let mut v = json!({ "type": "http", "http": base });
@@ -170,5 +188,5 @@ pub fn http_to_json(conn: &ServerConn) -> Option<Value> {
     if let Some(l) = label {
         v["label"] = json!(l);
     }
-    Some(v)
+    v
 }

@@ -4,22 +4,33 @@
 //!
 //! Each platform lists Desktop's apps for it (macOS's editors and terminals; on Windows VS Code,
 //! Cursor, Zed, PowerShell, Windows Terminal, and beyond Desktop's PowerShell 7, then Sublime
-//! Text), only those installed (checked once, off the UI thread), with the file manager first
-//! (Finder, File Explorer). The choice is kept across launches and defaults to the file manager,
-//! as Desktop's does. Nothing shows unless the server shares this machine's files.
+//! Text; on Linux VS Code, Cursor, Zed, Antigravity, Terminal, Ghostty, Android Studio, and
+//! Sublime Text), only those installed (checked once, off the UI thread), with the file manager
+//! first (Finder, File Explorer, File Manager). The choice is kept across launches and defaults to
+//! the file manager, as Desktop's does. Nothing shows unless the server shares this machine's
+//! files.
 
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 pub mod drag;
+mod icons;
+#[cfg(target_os = "linux")]
+pub mod linux;
+mod pin;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use rune::{DragItem, Latest, Tx, Waker};
+pub(crate) use pin::pin_key;
+pub use pin::{
+    cached_pinned_local_root_status, pinned_local_root, pinned_local_root_status, pinned_open_in_root,
+};
+
+use rune::{DragItem, Image, Latest, Tx, Waker};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -76,7 +87,11 @@ pub const APPS: &[OpenApp] = &[
     app("vscode", opencode_i18n::key!("plugin.file.open.app.vscode"), "vscode", "code"),
     app("cursor", opencode_i18n::key!("plugin.file.open.app.cursor"), "cursor", "cursor"),
     app("zed", opencode_i18n::key!("plugin.file.open.app.zed"), "zed", "zed"),
-    app("sublime-text", opencode_i18n::key!("plugin.file.open.app.sublimeText"), "sublime-text", "Sublime Text"),
+    app("antigravity", opencode_i18n::key!("plugin.file.open.app.antigravity"), "antigravity", "antigravity"),
+    app("terminal", opencode_i18n::key!("plugin.file.open.app.terminal"), "terminal", "terminal"),
+    app("ghostty", opencode_i18n::key!("plugin.file.open.app.ghostty"), "ghostty", "ghostty"),
+    app("android-studio", opencode_i18n::key!("plugin.file.open.app.androidStudio"), "android-studio", "android-studio"),
+    app("sublime-text", opencode_i18n::key!("plugin.file.open.app.sublimeText"), "sublime-text", "subl"),
 ];
 
 /// The file manager's name and mark, as the host's project menus name it (`fileManagerApp`).
@@ -102,23 +117,38 @@ pub fn file_manager_label() -> &'static str {
     opencode_i18n::I18N.text(FILE_MANAGER.0)
 }
 
+/// Result of background installed-app detection: installed `OpenApp::open_with` keys plus any
+/// resolved platform bundle paths (keyed by `OpenApp::icon`, including [`FINDER`]) for native
+/// icon rasterization.
+#[derive(Clone, Debug, Default)]
+pub struct Detected {
+    pub apps: Vec<&'static str>,
+    pub bundle_paths: HashMap<&'static str, PathBuf>,
+}
+
 /// What launches and detects apps. The real one is the platform's; fixtures swap in [`Fixed`].
 pub trait Launcher: Send + Sync + 'static {
     /// The apps among `apps` (by `OpenApp::open_with`) that are installed.
     fn installed(&self, apps: &[&'static str]) -> Vec<&'static str>;
+    /// Detects installed apps and, where available (macOS), their on-disk `.app` bundle paths
+    /// (including [`FINDER`]) in a single pass for native icon rasterization.
+    fn detect_apps(&self, apps: &[&'static str]) -> Detected {
+        Detected { apps: self.installed(apps), bundle_paths: HashMap::new() }
+    }
     /// Opens `path` in the app found by `app`, or in its default app (a folder in the file manager).
     fn open(&self, path: &str, app: Option<&str>) -> Result<(), String>;
     /// Shows `path` selected in the file manager.
     fn reveal(&self, path: &str) -> Result<(), String>;
 }
 
-/// macOS (and non-Windows fallback): apps by bundle ID through `NSWorkspace`, opened with `open`.
-#[cfg(not(target_os = "windows"))]
+/// macOS (and non-Windows/non-Linux fallback): apps by bundle ID through `NSWorkspace`, opened
+/// with `open`.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 #[derive(Default)]
 pub struct Mac;
 
-#[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
-fn run(cmd: &mut std::process::Command) -> Result<String, String> {
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32")))]
+pub(crate) fn run(cmd: &mut std::process::Command) -> Result<String, String> {
     let out = cmd.output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -127,22 +157,21 @@ fn run(cmd: &mut std::process::Command) -> Result<String, String> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 impl Launcher for Mac {
     fn installed(&self, bundles: &[&'static str]) -> Vec<&'static str> {
+        self.detect_apps(bundles).apps
+    }
+
+    fn detect_apps(&self, bundles: &[&'static str]) -> Detected {
         #[cfg(target_os = "macos")]
         {
-            let list = bundles.iter().map(|b| format!("\"{b}\"")).collect::<Vec<_>>().join(",");
-            let script = format!(
-                "ObjC.import('AppKit');[{list}].filter(function(i){{return !$.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(i).isNil()}}).join('\\n')"
-            );
-            let out = run(std::process::Command::new("/usr/bin/osascript").args(["-l", "JavaScript", "-e", &script])).unwrap_or_default();
-            bundles.iter().copied().filter(|b| out.lines().any(|l| l == *b)).collect()
+            icons::detect_macos(bundles)
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = bundles;
-            Vec::new()
+            Detected::default()
         }
     }
 
@@ -204,7 +233,10 @@ impl Launcher for Mac {
 #[cfg(target_os = "windows")]
 pub type SystemLauncher = windows::Win;
 /// The platform's default launcher.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub type SystemLauncher = linux::Linux;
+/// The platform's default launcher.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub type SystemLauncher = Mac;
 
 /// A fixture's stand-in: a fixed set of app IDs, and opening/revealing does nothing.
@@ -237,99 +269,26 @@ enum LaunchState {
 /// Pending background results collected without mutating `OpenIn`.
 struct Arrived {
     detect: bool,
-    found: Option<Vec<&'static str>>,
+    found: Option<Detected>,
     done: Option<Result<(), String>>,
 }
 
 /// Per-window external app detector and launcher state.
 pub struct OpenIn {
     launcher: Arc<dyn Launcher>,
-    found: Latest<Vec<&'static str>>,
+    found: Latest<Detected>,
     done: Latest<Result<(), String>>,
+    waker: Option<Waker>,
     installed: Installed,
+    bundle_paths: HashMap<&'static str, PathBuf>,
+    native_icons: RefCell<icons::NativeIconStore>,
     chosen: Option<String>,
     launch: LaunchState,
     dragged: drag::DragTracker,
 }
 
 /// What the first check in this process found, for every window after it.
-static FOUND: Mutex<Option<Vec<&'static str>>> = Mutex::new(None);
-
-/// Hard ceiling on distinct entries in [`PINNED_ROOTS`]. Past this limit, uncached roots fail
-/// closed (`None`, matching `#294`) rather than falling open to live alias re-resolution.
-const MAX_PINNED_ROOTS: usize = 4096;
-
-/// Process-wide immutable table of pinned local workspace roots shared across all windows:
-/// - **Key:** normalized raw local workspace/project/draft directory (`pin_key`: trimmed, `\` -> `/`,
-///   trailing `/` stripped, ASCII-lowercased on Windows and macOS), plus the resolved physical path's
-///   own normalized key so lookups on already-pinned physical paths hit without syscalls.
-/// - **Value:** `Some(physical_path)` (the kernel-verified non-alias directory returned by
-///   `browser_policy::resolve_safe_local_workspace_root`) or `None` when refused/unsafe/missing.
-/// - **Lifecycle:** entries are created lazily on first use of a root anywhere in the process
-///   (routing into a session, picking a draft folder, or invoking any local file feature on that
-///   root — zero syscalls at boot for inactive listed projects). Once inserted, an entry is **never
-///   updated or re-resolved for the life of the process**; past `MAX_PINNED_ROOTS` uncached roots
-///   fail closed (`None`).
-/// - **Re-pinning:** if a user intentionally moves or re-points a workspace symlink/junction on
-///   disk and wants OpenCode to follow the new target, restart the app.
-static PINNED_ROOTS: OnceLock<Mutex<HashMap<String, browser_policy::LocalWorkspaceRoot>>> = OnceLock::new();
-
-fn pin_key(raw: &str) -> String {
-    let mut norm = raw.trim().replace('\\', "/");
-    while norm.len() > 1 && norm.ends_with('/') && !(norm.len() == 3 && norm.as_bytes()[1] == b':') {
-        norm.pop();
-    }
-    if cfg!(any(windows, target_os = "macos")) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
-    }
-}
-
-/// Resolves and pins a local workspace root once per normalized raw path across the whole process,
-/// preserving whether a refusal was due to `$HOME` or another broad directory.
-pub fn pinned_local_root_status(raw_dir: &str, home: Option<&str>) -> browser_policy::LocalWorkspaceRoot {
-    let key = pin_key(raw_dir);
-    if key.is_empty() {
-        return browser_policy::LocalWorkspaceRoot::Unsafe;
-    }
-    let lock = PINNED_ROOTS.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let map = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = map.get(&key) {
-            return cached.clone();
-        }
-        if map.len() >= MAX_PINNED_ROOTS {
-            return browser_policy::LocalWorkspaceRoot::Unsafe;
-        }
-    }
-    let resolved = browser_policy::resolve_local_workspace_root_status(raw_dir, home);
-    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(cached) = map.get(&key) {
-        return cached.clone();
-    }
-    if map.len() >= MAX_PINNED_ROOTS {
-        return browser_policy::LocalWorkspaceRoot::Unsafe;
-    }
-    if let browser_policy::LocalWorkspaceRoot::Safe(ref physical) = resolved {
-        let phys_key = pin_key(physical);
-        if !phys_key.is_empty() && phys_key != key && map.len() + 1 < MAX_PINNED_ROOTS {
-            map.entry(phys_key).or_insert_with(|| browser_policy::LocalWorkspaceRoot::Safe(physical.clone()));
-        }
-    }
-    map.insert(key, resolved.clone());
-    resolved
-}
-
-/// Resolves and pins a local workspace root once per normalized raw path across the whole process,
-/// returning the verified physical directory (never the raw symlink/junction alias) or `None` if
-/// refused or past [`MAX_PINNED_ROOTS`] (fail-closed).
-pub fn pinned_local_root(raw_dir: &str, home: Option<&str>) -> Option<String> {
-    match pinned_local_root_status(raw_dir, home) {
-        browser_policy::LocalWorkspaceRoot::Safe(path) => Some(path),
-        _ => None,
-    }
-}
+static FOUND: Mutex<Option<Detected>> = Mutex::new(None);
 
 impl Default for OpenIn {
     fn default() -> Self {
@@ -344,9 +303,16 @@ fn installed_app_ids(found: &[&'static str]) -> Vec<&'static str> {
 impl OpenIn {
     pub fn with(launcher: Arc<dyn Launcher>) -> Self {
         Self {
-            launcher, found: Latest::default(), done: Latest::default(),
+            launcher,
+            found: Latest::default(),
+            done: Latest::default(),
+            waker: None,
             installed: Installed::Unknown { wanted: Cell::new(false) },
-            chosen: None, launch: LaunchState::Idle, dragged: drag::DragTracker::default(),
+            bundle_paths: HashMap::new(),
+            native_icons: RefCell::new(icons::NativeIconStore::default()),
+            chosen: None,
+            launch: LaunchState::Idle,
+            dragged: drag::DragTracker::default(),
         }
     }
 
@@ -357,7 +323,26 @@ impl OpenIn {
 
     pub fn set_waker(&mut self, waker: Waker) {
         self.found.set_waker(waker.clone());
-        self.done.set_waker(waker);
+        self.done.set_waker(waker.clone());
+        self.waker = Some(waker.clone());
+        self.native_icons.get_mut().set_waker(waker);
+    }
+
+    /// Native OS icon handle for app mark `icon_id` (e.g. macOS Finder, Terminal, TextMate,
+    /// Warp, Xcode), rasterized off-thread via `rune::ImageCache::app_icon_scaled`.
+    pub fn native_icon(&self, icon_id: &str, scale: f32) -> Option<Image> {
+        if let Installed::Unknown { wanted } = &self.installed
+            && !wanted.replace(true)
+            && let Some(w) = &self.waker
+        {
+            w();
+        }
+        let path = self
+            .bundle_paths
+            .get(icon_id)
+            .map(PathBuf::as_path)
+            .or_else(|| icons::default_bundle_path(icon_id))?;
+        self.native_icons.borrow_mut().get_or_load(path, scale, &self.waker)
     }
 
     /// Looks for installed apps in the background, once per process (a later window takes the first
@@ -365,13 +350,14 @@ impl OpenIn {
     pub fn detect(&mut self) {
         let cached = FOUND.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(found) = cached {
-            self.installed = Installed::Known(installed_app_ids(&found));
+            self.installed = Installed::Known(installed_app_ids(&found.apps));
+            self.bundle_paths = found.bundle_paths;
             return;
         }
         let launcher = self.launcher.clone();
         self.found.request((), move |()| {
             let apps: Vec<&'static str> = APPS.iter().map(|a| a.open_with).collect();
-            launcher.installed(&apps)
+            launcher.detect_apps(&apps)
         });
     }
 
@@ -393,7 +379,8 @@ impl OpenIn {
         }
         if let Some(found) = arrived.found {
             *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
-            self.installed = Installed::Known(installed_app_ids(&found));
+            self.installed = Installed::Known(installed_app_ids(&found.apps));
+            self.bundle_paths = found.bundle_paths;
             changed = true;
         }
         let mut err = None;
@@ -571,8 +558,11 @@ pub fn plain_error(raw: &str) -> String {
     opencode_kit::plain_error::plain_error(e)
 }
 
-/// Opening in external editors/terminals works on macOS/Windows where the server shares this machine's files.
-pub fn can_open(host: &dyn OpenInHost) -> bool { cfg!(any(target_os = "macos", target_os = "windows")) && host.is_local_server() }
+/// Opening in external editors/terminals works on macOS, Windows, and Linux where the server shares
+/// this machine's files.
+pub fn can_open(host: &dyn OpenInHost) -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) && host.is_local_server()
+}
 /// Revealing a local file in the OS file manager works on every native desktop OS (Windows, macOS, Linux).
 pub fn can_reveal(host: &dyn OpenInHost) -> bool { cfg!(not(target_arch = "wasm32")) && host.is_local_server() }
 
@@ -592,7 +582,13 @@ pub fn resolve_path(host: &dyn OpenInHost, rel: &str) -> Option<String> {
 }
 
 fn verify_and_launch(host: &mut dyn OpenInHost, app: &str, path: &str, force_reveal: bool) {
-    let Ok(verified) = browser_policy::verify_local_path(path) else { return };
+    let verified = match browser_policy::verify_local_path(path) {
+        Ok(v) => v,
+        Err(e) => {
+            host.toast_fail(opencode_i18n::t!("rune.openIn.failed").to_owned(), plain_error(&e.to_string()));
+            return;
+        }
+    };
     // Desktop's toolbar opens its panel's folder in the file manager; a file (or macOS bundle)
     // shows selected in its folder instead of opening in its default app.
     let reveal = force_reveal || !verified.is_dir || browser_policy::is_macos_bundle(&verified.path);

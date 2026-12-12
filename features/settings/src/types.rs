@@ -6,6 +6,19 @@ use rune::{FontSmoothing, SmoothingSupport};
 
 pub use opencode_runtime::{DockPlacement, NotifyKind, NotifyKinds, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN, step_zoom};
 
+/// Default, minimum, and maximum UI font size in px (`settings.v3` -> `appearance.fontSize`).
+pub const FONT_SIZE_DEFAULT: u16 = 14;
+pub const FONT_SIZE_MIN: u16 = 10;
+pub const FONT_SIZE_MAX: u16 = 24;
+
+/// Clamps a finite font size in px to safe bounds (`FONT_SIZE_MIN..=FONT_SIZE_MAX`).
+pub fn clamp_font_size(px: f64) -> u16 {
+    if !px.is_finite() {
+        return FONT_SIZE_DEFAULT;
+    }
+    px.round().clamp(f64::from(FONT_SIZE_MIN), f64::from(FONT_SIZE_MAX)) as u16
+}
+
 use crate::prefs::named_enum;
 
 named_enum! {
@@ -55,6 +68,82 @@ named_enum! {
         On => "on", "settings.appearance.row.reduceMotion.on",
         Off => "off", "settings.appearance.row.reduceMotion.off",
     } default System
+}
+
+named_enum! {
+    /// Settings › Appearance › Renderer (`rune.settings`'s `"renderer"`).
+    Renderer {
+        Auto => "auto", "rune.renderer.auto",
+        Gpu => "gpu", "rune.renderer.gpu",
+        Cpu => "cpu", "rune.renderer.cpu",
+    } default Auto
+}
+
+impl Renderer {
+    /// Maps this preference to Rune's CPU-first startup and handover policy (`App::cpu_first`).
+    ///
+    /// `Self::Gpu` maps to [`rune::CpuFirst::Gpu`] so startup still opens on the CPU renderer
+    /// (`CpuPainter` on desktop, 2D canvas on web) instead of blocking on synchronous GPU
+    /// initialization, then hands over to the GPU in the background once ready—including
+    /// software/fallback adapters (WARP, lavapipe/llvmpipe, software WebGPU/WebGL2).
+    pub const fn cpu_first(self) -> rune::CpuFirst {
+        match self {
+            Self::Auto => rune::CpuFirst::Auto,
+            Self::Gpu => rune::CpuFirst::Gpu,
+            Self::Cpu => rune::CpuFirst::Only,
+        }
+    }
+
+    /// Parses a `--renderer auto|gpu|cpu` CLI flag value (case-insensitive).
+    pub fn parse_flag(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("gpu") {
+            Some(Self::Gpu)
+        } else if trimmed.eq_ignore_ascii_case("cpu") {
+            Some(Self::Cpu)
+        } else {
+            None
+        }
+    }
+
+    /// Parses a `RUNE_CPU_FIRST` environment override (`"auto"`, `"gpu"`/`"prefer-gpu"`,
+    /// `"0"`/`"off"`, `"only"`), matching Rune's `CpuFirst::parse_env`.
+    pub fn from_cpu_first_env(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("gpu")
+            || trimmed.eq_ignore_ascii_case("prefer-gpu")
+        {
+            Some(Self::Gpu)
+        } else if trimmed.eq_ignore_ascii_case("only") {
+            Some(Self::Cpu)
+        } else if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else {
+            None
+        }
+    }
+}
+
+/// External session override forcing a renderer mode independent of saved settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RendererOverride {
+    /// Forced by `RUNE_CPU_FIRST` (process env on desktop, `globalThis.RUNE_CPU_FIRST` on web).
+    Env(Renderer),
+    /// Forced by the `--renderer` command-line flag.
+    Flag(Renderer),
+}
+
+impl RendererOverride {
+    /// The renderer mode active under this override.
+    pub const fn renderer(self) -> Renderer {
+        match self {
+            Self::Env(r) | Self::Flag(r) => r,
+        }
+    }
 }
 
 /// A Text rendering choice, as saved (`textRenderer`).

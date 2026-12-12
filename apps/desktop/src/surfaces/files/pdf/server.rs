@@ -22,7 +22,8 @@ use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct PdfEntry {
     safe_name: String,
@@ -42,11 +43,36 @@ impl Drop for ConnGuard {
     }
 }
 
+static SERVER: OnceLock<Result<Arc<PdfHttpServer>, String>> = OnceLock::new();
+
 impl PdfHttpServer {
     /// Returns the process-wide lazy loopback PDF server, binding `127.0.0.1:0` on first use.
     pub(super) fn global() -> Result<Arc<Self>, String> {
-        static SERVER: OnceLock<Result<Arc<PdfHttpServer>, String>> = OnceLock::new();
         SERVER.get_or_init(Self::start).clone()
+    }
+
+    /// Approximate heap bytes retained by the loopback PDF preview server when already started,
+    /// counting `PdfEntry::bytes` only when exclusively owned here so bytes shared with
+    /// `SessionFiles::pdfs` are never double-counted.
+    pub(super) fn estimated_bytes_if_started() -> usize {
+        let Some(Ok(srv)) = SERVER.get() else {
+            return 0;
+        };
+        let Ok(map) = srv.entries.try_read() else {
+            return 0;
+        };
+        let mut total = map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, PdfEntry)>() + 1);
+        for (tok, entry) in map.iter() {
+            total = total
+                .saturating_add(tok.capacity())
+                .saturating_add(entry.safe_name.capacity());
+            if Arc::strong_count(&entry.bytes) == 1 {
+                total = total.saturating_add(entry.bytes.len());
+            }
+        }
+        total
     }
 
     fn start() -> Result<Arc<Self>, String> {
@@ -122,8 +148,8 @@ fn handle_connection(
     port: u16,
     entries: &RwLock<HashMap<String, PdfEntry>>,
 ) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let Some(req_bytes) = read_http_head(&mut stream) else {
         return;
     };
@@ -149,8 +175,9 @@ fn handle_connection(
             return;
         }
     };
-    let expected_host = format!("127.0.0.1:{port}");
+    // One allocation: the expected `Host` is the origin without its `http://` scheme.
     let expected_origin = format!("http://127.0.0.1:{port}");
+    let expected_host = &expected_origin["http://".len()..];
     let mut host_count = 0usize;
     let mut host_valid = true;
     let mut forbidden = false;
@@ -198,7 +225,7 @@ fn handle_connection(
         RangeOutcome::Full => {
             write_pdf_headers(&mut stream, "200 OK", total, None);
             if !is_head {
-                let _ = stream.write_all(&bytes);
+                stream.write_all(&bytes).ok();
             }
         }
         RangeOutcome::Partial(start, end) => {
@@ -206,7 +233,7 @@ fn handle_connection(
             let cr = format!("bytes {start}-{end}/{total}");
             write_pdf_headers(&mut stream, "206 Partial Content", slice.len(), Some(&cr));
             if !is_head {
-                let _ = stream.write_all(slice);
+                stream.write_all(slice).ok();
             }
         }
         RangeOutcome::Unsatisfiable => {
@@ -214,7 +241,7 @@ fn handle_connection(
             write_status(&mut stream, "416 Range Not Satisfiable", Some(&cr));
         }
     }
-    let _ = stream.flush();
+    stream.flush().ok();
 }
 
 fn lookup_entry(
@@ -333,11 +360,9 @@ fn write_pdf_headers(stream: &mut TcpStream, status: &str, len: usize, content_r
          Content-Length: {len}\r\n\
          Connection: close\r\n"
     );
-    if let Some(cr) = content_range {
-        out.push_str(&format!("Content-Range: {cr}\r\n"));
-    }
+    push_content_range(&mut out, content_range);
     out.push_str("\r\n");
-    let _ = stream.write_all(out.as_bytes());
+    stream.write_all(out.as_bytes()).ok();
 }
 
 fn write_status(stream: &mut TcpStream, status: &str, content_range: Option<&str>) {
@@ -348,22 +373,37 @@ fn write_status(stream: &mut TcpStream, status: &str, content_range: Option<&str
          Content-Length: 0\r\n\
          Connection: close\r\n"
     );
-    if let Some(cr) = content_range {
-        out.push_str(&format!("Content-Range: {cr}\r\n"));
-    }
+    push_content_range(&mut out, content_range);
     out.push_str("\r\n");
-    let _ = stream.write_all(out.as_bytes());
+    stream.write_all(out.as_bytes()).ok();
+}
+
+/// Appends `Content-Range: <cr>\r\n` in place (no intermediate `format!` String).
+fn push_content_range(out: &mut String, content_range: Option<&str>) {
+    if let Some(cr) = content_range {
+        out.push_str("Content-Range: ");
+        out.push_str(cr);
+        out.push_str("\r\n");
+    }
 }
 
 fn random_token() -> Result<String, String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| format!("Failed to generate preview token: {e}"))?;
+    // Nibble LUT: no `fmt` machinery and no discarded `fmt::Result`.
     let mut hex = String::with_capacity(32);
     for byte in raw {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
+        hex.push(char::from(HEX[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     Ok(hex)
+}
+
+/// ASCII case-insensitive suffix test on bytes (no lowercased copy of `s`).
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let (s, suffix) = (s.as_bytes(), suffix.as_bytes());
+    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 fn safe_url_filename(path: &str) -> String {
@@ -375,7 +415,7 @@ fn safe_url_filename(path: &str) -> String {
         .collect();
     if clean.is_empty() || clean.starts_with('.') {
         clean = "document.pdf".into();
-    } else if !clean.to_ascii_lowercase().ends_with(".pdf") {
+    } else if !ends_with_ignore_ascii_case(&clean, ".pdf") {
         clean.push_str(".pdf");
     }
     clean

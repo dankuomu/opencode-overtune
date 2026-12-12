@@ -15,8 +15,8 @@ use rune_perf_monitor::ui::{
     ProcessMetrics, StageBreakdown, VerdictKind, WindowMetrics, compute_frame_ceil,
 };
 use rune_perf_monitor::{
-    CacheCounts, Capture, FrameSample, LatencyHistogram, Quantile, StageGroup, StageTimes,
-    WindowSnapshot,
+    CacheCounts, Capture, FastPathsReport, FrameSample, LatencyHistogram, Quantile, StageGroup,
+    StageTimes, WindowSnapshot,
 };
 
 pub use rune_perf_monitor::Activity as PerfActivity;
@@ -29,6 +29,11 @@ const MAX_RECENT_BREACHES: usize = 16;
 #[derive(Clone, Debug)]
 pub struct PerfWindow {
     pub observed: bool,
+    pub pose_telemetry: rune::present::PoseTelemetry,
+    /// Published fast-path interval aggregate (`fastPaths` in `rune.perf.v1`) on the panel's
+    /// publication cadence: the live interval while capturing, the pinned interval while frozen,
+    /// and `None` before any observed sample, after `Clear`, or on an empty snapshot. Boxed cold.
+    pub fast_paths: Option<Box<FastPathsReport>>,
     panel: Rc<PanelSnapshot>,
 }
 
@@ -66,21 +71,38 @@ pub struct PerfSnapshot {
 }
 
 impl PerfSnapshot {
-    /// Wraps an upstream [`PanelSnapshot`] with observation state and optional latest allocator stats.
+    /// Wraps an upstream [`PanelSnapshot`] with observation state, `PoseOnly` scroll telemetry,
+    /// the published [`FastPathsReport`], and optional latest allocator stats.
     pub fn from_panel(
         panel: Rc<PanelSnapshot>,
         observed: bool,
+        pose_telemetry: rune::present::PoseTelemetry,
+        fast_paths: Option<FastPathsReport>,
         latest_allocator: Option<AllocatorStats>,
     ) -> Self {
+        let fast_paths = fast_paths.map(Box::new);
         Self {
-            window: PerfWindow { observed, panel: Rc::clone(&panel) },
+            window: PerfWindow {
+                observed,
+                pose_telemetry,
+                fast_paths,
+                panel: Rc::clone(&panel),
+            },
             process: PerfProcess { panel, latest_allocator },
         }
     }
 
     /// Honest empty snapshot for a window before its first visible publication.
+    #[cold]
+    #[inline(never)]
     pub fn empty() -> Self {
-        Self::from_panel(Rc::new(PanelSnapshot::default()), false, None)
+        Self::from_panel(
+            Rc::new(PanelSnapshot::default()),
+            false,
+            rune::present::PoseTelemetry::default(),
+            None,
+            None,
+        )
     }
 
     /// Underlying shared [`PanelSnapshot`] for [`rune_perf_monitor::ui::build_shape`].
@@ -119,6 +141,9 @@ fn stage_name(s: FrameStage) -> &'static str {
         FrameStage::Present => "present",
         FrameStage::TextWarm => "textWarm",
         FrameStage::SystemFontFallback => "systemFontFallback",
+        FrameStage::Input => "input",
+        FrameStage::Motion => "motion",
+        FrameStage::A11y => "a11y",
         _ => "other",
     }
 }
@@ -503,7 +528,9 @@ fn live_window_js(
 ) -> Val {
     let latency = latency_from_hist(live.latency(), minimum_samples, VerdictKind::from(live.verdict()));
     let cs = live.cache_summary();
-    let caches = CacheMetrics { memo: cs.memo, paint: cs.paint, app: live.app_cache(0) };
+    let app = (0..rune_perf_monitor::APP_CACHE_SLOTS)
+        .fold(CacheCounts::default(), |acc, slot| acc.saturating_add(live.app_cache(slot)));
+    let caches = CacheMetrics { memo: cs.memo, paint: cs.paint, app };
     let frame_vals: Vec<Val> = live.frames().map(|s| raw_frame_point_obj(ctx, s, origin)).collect();
     let breach_vals: Vec<Val> =
         live.recent_breaches().map(|s| raw_detail_obj(ctx, s, origin)).collect();
@@ -520,6 +547,8 @@ fn live_window_js(
     )
 }
 
+#[cold]
+#[inline(never)]
 fn fallback_window_js(ctx: &mut HostCtx<'_>, snap: &PerfSnapshot) -> Val {
     let w = &*snap.window;
     let frame_vals: Vec<Val> = w.frames.iter().map(|pt| frame_point_obj(ctx, pt)).collect();

@@ -158,6 +158,8 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         String::new()
     }
     /// Formats a failed file read into a user-facing description.
+    #[cold]
+    #[inline(never)]
     fn format_wire_error(&self, what: &str, error: &WireError) -> String {
         let server = self.server_label();
         if server.is_empty() {
@@ -182,7 +184,7 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         harness_log::open_url(tx, url);
     }
     /// Routes a web or app-scheme link clicked in chat or a rendered file through browser URL
-    /// policy and `Settings > Browser` (`Open links in OpenCode`).
+    /// policy and `Settings > Browser` (`Open links in`).
     fn route_web_link(&mut self, sid: Option<&str>, url: &str, from_file: bool, tx: &mut Tx) {
         let _ = (sid, from_file);
         self.open_external(url, tx);
@@ -282,6 +284,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn all_open_file_tabs(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// A file tab is about to open in `sid` from `origin`, before the Open file launcher (if
+    /// it shows) gives way to it.
+    fn file_tab_opening(&mut self, sid: &str, origin: crate::ops::OpenOrigin) {
+        let _ = (sid, origin);
+    }
     /// Opens `tab_key` in session `sid`'s side pane. When `remove_open_tab` is true, drops the
     /// transient `file:open` placeholder tab first; when `steal_focus` is false, preserves
     /// composer and side-panel focus.
@@ -334,6 +341,24 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         let _ = (p, sid, directory, path);
         None
     }
+    /// Returns the certified `RetainedLayerId` when `(sid, path)` is the window's single
+    /// designated `PoseOnly` Files HTML scroll owner right now (`None` otherwise).
+    fn html_pose_layer_id(&self, p: &Pal, sid: &str, path: &str) -> Option<rune::present::RetainedLayerId> {
+        let _ = (p, sid, path);
+        None
+    }
+    /// Returns the certified `RetainedLayerId` when the narrow Files view's selected source file
+    /// `(sid, path)` is the window's single designated `PoseOnly` scroll owner right now (`None`
+    /// otherwise, and always for docked or plugin `ui.codeView` tabs).
+    fn code_pose_layer_id(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+    ) -> Option<rune::present::RetainedLayerId> {
+        let _ = (p, sid, path);
+        None
+    }
     /// Returns the host's inline PDF viewer element for `(sid, path)`, if supported.
     fn pdf_file_viewer(
         &self,
@@ -374,6 +399,10 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Lands at once in an open side region; a closed one flies open (`show_pane_tab`).
     fn open_workspace_preview(&mut self, sid: &str, rel_path: &str, tx: &mut Tx) {
         let _ = (sid, rel_path, tx);
+    }
+    /// A clicked absolute HTML link. Fall back to Files if no isolated pane is available.
+    fn try_open_outside_html(&mut self, _sid: &str, _path: &str, _tx: &mut Tx) -> bool {
+        false
     }
     /// Opens `href` as an isolated `artifact://` preview tab if it targets an artifact on the active server.
     fn try_open_artifact_link(&mut self, sid: &str, href: &str) -> bool {

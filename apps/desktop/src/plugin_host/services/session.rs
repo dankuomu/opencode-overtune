@@ -154,8 +154,38 @@ pub(crate) struct UsageInputs {
     revert: Option<String>,
 }
 
+/// Cached outcome of scanning `t.messages` for the latest held usage step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedAt { Found(usize), Empty, Compacted(usize) }
+
+impl CachedAt {
+    fn found(self) -> Option<usize> {
+        match self { Self::Found(at) => Some(at), Self::Empty | Self::Compacted(_) => None }
+    }
+}
+
 /// Each session's last step with token usage, and the inputs it was read from.
-pub(crate) type CachedUsage = (UsageInputs, Option<usize>);
+pub(crate) type CachedUsage = (UsageInputs, CachedAt);
+
+fn scan_usage_range(t: &opencode_kit::model::Transcript, start: usize, end: usize, held: impl Fn(&str) -> bool) -> CachedAt {
+    use opencode_kit::model::{CompactionStatus, Message};
+    for (offset, m) in t.messages[start..end].iter().enumerate().rev() {
+        let i = start + offset;
+        match m {
+            Message::Compaction(c) if c.status == CompactionStatus::Completed && held(&c.id) => return CachedAt::Compacted(i),
+            Message::Assistant(a) if a.has_tokens() && held(&a.id) => return CachedAt::Found(i),
+            _ => {}
+        }
+    }
+    CachedAt::Empty
+}
+
+fn scan_usage(t: &opencode_kit::model::Transcript, boundary: Option<&str>, held: impl Fn(&str) -> bool) -> CachedAt {
+    let Some(end) = boundary.map_or(Some(t.messages.len()), |b| t.messages.iter().position(|m| m.id() == b && held(b))) else {
+        return CachedAt::Empty;
+    };
+    scan_usage_range(t, 0, end, held)
+}
 
 /// Session `info`'s step whose tokens fill the context window (`session_view::usage`).
 pub(crate) fn last_usage_for<'a>(
@@ -170,28 +200,44 @@ pub(crate) fn last_usage_for<'a>(
     let window = Stamp::of(&app.context_windows);
     let revert = info.revert();
     let last_usage = &rune::Tracked::untracked(&app.plugins).last_usage;
-    if let Some((_, at)) = last_usage.borrow().get(id).filter(|(k, _)| {
-        &k.server == server
-            && k.transcripts == transcripts
-            && k.window == window
-            && k.revert.as_deref() == revert
+    if let Some((_, cached)) = last_usage.borrow().get(id).filter(|(k, _)| {
+        &k.server == server && k.transcripts == transcripts && k.window == window && k.revert.as_deref() == revert
     }) {
-        return session_view::usage::at(t, (*at)?);
+        return session_view::usage::at(t, cached.found()?);
     }
-    let at = session_view::usage::last_with_usage_at(t, revert, |m| app.holds(id, m));
-    let key = UsageInputs {
-        server: server.clone(),
-        transcripts,
-        window,
-        revert: revert.map(str::to_owned),
-    };
+    let held = |m: &str| app.holds(id, m);
     let mut cache = last_usage.borrow_mut();
-    if let Some(slot) = cache.get_mut(id) {
-        *slot = (key, at);
+    let cached = if let Some((k, prev)) = cache.get_mut(id) {
+        let next = if &k.server == server && k.transcripts.0 == transcripts.0 && k.window == window
+            && k.revert.as_deref() == revert && revert.is_none()
+            && let Some(from) = app.transcript_changed_from(id, k.transcripts.1)
+            && from <= t.messages.len()
+        {
+            match scan_usage_range(t, from, t.messages.len(), held) {
+                CachedAt::Empty => match *prev {
+                    CachedAt::Found(p) if p < from => CachedAt::Found(p),
+                    CachedAt::Compacted(c) if c < from => CachedAt::Compacted(c),
+                    CachedAt::Empty => CachedAt::Empty,
+                    _ if from > 0 => scan_usage_range(t, 0, from, held),
+                    _ => CachedAt::Empty,
+                },
+                hit => hit,
+            }
+        } else {
+            scan_usage(t, revert, held)
+        };
+        if &k.server != server { k.server.clone_from(server); }
+        if k.revert.as_deref() != revert { k.revert = revert.map(str::to_owned); }
+        (k.transcripts, k.window, *prev) = (transcripts, window, next);
+        next
     } else {
-        cache.insert(id.to_owned(), (key, at));
-    }
-    session_view::usage::at(t, at?)
+        let next = scan_usage(t, revert, held);
+        let key = UsageInputs { server: server.clone(), transcripts, window, revert: revert.map(str::to_owned) };
+        cache.insert(id.to_owned(), (key, next));
+        next
+    };
+    drop(cache);
+    session_view::usage::at(t, cached.found()?)
 }
 
 /// Session `info`'s project ID as Desktop's `MountedSession.project` resolves it
@@ -264,6 +310,7 @@ pub(super) fn session_version_with(
         &info.title,
         info.archived.is_some(),
         info.updated,
+        info.revert(),
         cost.to_bits(),
         messages,
         err_status,
@@ -282,15 +329,15 @@ pub(super) fn session_version_with(
     )
         .hash(&mut h);
     // The Context tab lists the inbox's waiting input too.
-    messages_version_for(app, Some(info.updated), t, id).hash(&mut h);
+    messages_version_for(app, info, t, last, id).hash(&mut h);
     h.finish()
 }
 
 pub(super) fn resolve_project_id_fast<'a>(
     app: &'a App,
     info: &'a opencode_kit::model::SessionInfo,
-    proj_by_id: &std::collections::HashMap<&'a str, &'a opencode_kit::model::Project>,
-    dir_cache: &mut std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
+    proj_by_id: &rustc_hash::FxHashMap<&'a str, &'a opencode_kit::model::Project>,
+    dir_cache: &mut rustc_hash::FxHashMap<(&'a str, &'a str), Option<&'a str>>,
 ) -> Option<&'a str> {
     if !info.project.is_empty()
         && let Some(&p) = proj_by_id.get(info.project.as_str())
@@ -298,30 +345,37 @@ pub(super) fn resolve_project_id_fast<'a>(
     {
         return Some(p.id.as_str());
     }
-    if let Some(&cached) = dir_cache.get(&(info.project.as_str(), info.directory.as_str())) {
-        return cached;
-    }
-    let resolved = session_project_id(app, info);
-    dir_cache.insert((info.project.as_str(), info.directory.as_str()), resolved);
-    resolved
+    *dir_cache
+        .entry((info.project.as_str(), info.directory.as_str()))
+        .or_insert_with(|| session_project_id(app, info))
 }
 
 /// What moves when session `id`'s newest messages or its inbox do, and not as Rune reads older
-/// pages or the reader scrolls: its newest message and whether it finished, the inbox's waiting
-/// input, and the server's last change.
+/// pages or the reader scrolls: its newest message and whether it finished, its message count,
+/// staged revert, last usage step, and the inbox's waiting input (falling back to `info.updated`
+/// only before the transcript is loaded).
 fn messages_version_for(
     app: &App,
-    updated: Option<i64>,
+    info: &opencode_kit::model::SessionInfo,
     t: Option<&opencode_kit::model::Transcript>,
+    last: Option<(&opencode_kit::model::Assistant, opencode_kit::model::Tokens)>,
     id: &str,
 ) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
-    updated.hash(&mut h);
-    if let Some(m) = t.and_then(|t| t.messages.last()) {
-        m.id().hash(&mut h);
-        if let opencode_kit::model::Message::Assistant(a) = m {
-            a.completed.hash(&mut h);
+    info.revert().hash(&mut h);
+    if let Some(t) = t {
+        t.total_message_count().hash(&mut h);
+        if let Some(m) = t.messages.last() {
+            m.id().hash(&mut h);
+            if let opencode_kit::model::Message::Assistant(a) = m {
+                a.completed.hash(&mut h);
+            }
         }
+        if let Some((a, k)) = last {
+            (&a.id, a.completed, k.input, k.output, k.reasoning, k.cache_read, k.cache_write).hash(&mut h);
+        }
+    } else {
+        info.updated.hash(&mut h);
     }
     if let Some(inbox) = app.inboxes.get(id) {
         inbox.items.iter().for_each(|i| i.id.hash(&mut h));
@@ -422,7 +476,7 @@ fn build_session(app: &App, id: &str) -> Option<spec::Session> {
         variant: model.and_then(|m| (!m.variant.is_empty() && m.variant != "default").then(|| m.variant.clone())),
         busy,
         version: (session_version(app, id) >> 11) as i64,
-        messages_version: (messages_version_for(app, Some(info.updated), t, &info.id) >> 11) as i64,
+        messages_version: (messages_version_for(app, info, t, last, &info.id) >> 11) as i64,
         cost: app.session_cost(id),
         usage,
         usage_provider_id,

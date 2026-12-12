@@ -3,16 +3,29 @@
 
 pub use opencode_feature_workspace_tools::home_search::*;
 
+use std::collections::HashSet;
+
 use opencode_kit::model::{Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
-use rune::{El, Key, KeyEvent, Play, TextEdit, Tx, col};
-use session_view::palette::Pal;
+use rune::{KeyEvent, TextEdit, Tx};
 
 use crate::pickers::PickerHost as _;
-use crate::stories::{Story, Trigger, replay, stage};
-use crate::{App, Route, Source};
+use crate::{App, Source};
 
 pub(crate) static HOME_SEARCH: opencode_kernel::Slot<HomeSearch> = opencode_kernel::Slot::new();
+
+/// Approximate heap bytes retained by [`HOME_SEARCH`], deduplicating shared session interner
+/// handles via `seen_bytes`.
+pub(crate) fn estimated_bytes(
+    app: &App,
+    seen_bytes: &mut HashSet<usize>,
+    session_bytes: fn(&SessionInfo, &mut HashSet<usize>) -> usize,
+) -> usize {
+    app.kernel
+        .slots
+        .try_untracked(&HOME_SEARCH)
+        .map_or(0, |hs| hs.estimated_bytes(seen_bytes, session_bytes))
+}
 
 impl HomeSearchHost for App {
     crate::kernel::impl_app_slot_methods!(HOME_SEARCH => get: home_search, mut: home_search_mut -> HomeSearch);
@@ -238,59 +251,68 @@ impl App {
     }
 }
 
-/// Storybook story: `Home/Session search`.
-fn home_story_view(s: &App, p: &Pal) -> El {
-    col()
-        .key("story-home")
-        .w_full()
-        .max_w(920.0)
-        .h_full()
-        .max_h(680.0)
-        .radius(10.0)
-        .fill(p.bg_base)
-        .box_shadow(Pal::ring_out(p.ring))
-        .shadow(1.0, 2.0, p.shadow)
-        .clip_soft(0.0)
-        .child(crate::view::home(s, p, [920.0, 0.0], [0.0, 0.0]))
-}
+#[cfg(not(target_arch = "wasm32"))]
+mod story {
+    use rune::{El, Key, KeyEvent, Play, TextEdit, col};
+    use session_view::palette::Pal;
 
-const STORY_KEYS: &[Trigger] = &[
-    replay(story_open),
-    Trigger {
-        key: 'n',
-        label: "Next result",
-        run: |s, tx| {
-            let _ = s.home_search_key(&KeyEvent { key: Key::Down, mods: Default::default() }, tx);
-        },
-    },
-    Trigger { key: 'c', label: "Clear or fill query", run: story_toggle },
-];
+    use crate::stories::{Story, Trigger, replay, stage};
+    use crate::{App, Route};
 
-const STORY_VARIANTS: &[(&str, usize)] = &[("By title", 0), ("By project", 1), ("No results", 2)];
-
-fn story_open(s: &mut App, tx: &mut Play<App>) {
-    *s.route = Route::Home;
-    let q = match *s.fixture_run.variant {
-        1 => "harbor",
-        2 => "notpresent",
-        _ => "reconnect",
-    };
-    *s.search = TextEdit::new(q);
-    s.search.focused = true;
-    s.composer.focused = false;
-    tx.instant();
-}
-
-fn story_toggle(s: &mut App, tx: &mut Play<App>) {
-    if s.search.text.is_empty() {
-        *s.search = TextEdit::new("reconnect");
-        s.search.focused = true;
-        tx.instant();
-    } else {
-        s.clear_home_search(false, tx);
+    /// Storybook story: `Home/Session search`.
+    fn home_story_view(s: &App, p: &Pal) -> El {
+        col()
+            .key("story-home")
+            .w_full()
+            .max_w(920.0)
+            .h_full()
+            .max_h(680.0)
+            .radius(10.0)
+            .fill(p.bg_base)
+            .box_shadow(Pal::ring_out(p.ring))
+            .shadow(1.0, 2.0, p.shadow)
+            .clip_soft(0.0)
+            .child(crate::view::home(s, p, [920.0, 0.0], [0.0, 0.0]))
     }
-}
 
-rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story { path: "Home/Session search", scene: |s| stage(s, home_story_view), knobs: &[], keys: STORY_KEYS, variants: STORY_VARIANTS },
-]);
+    const STORY_KEYS: &[Trigger] = &[
+        replay(story_open),
+        Trigger {
+            key: 'n',
+            label: "Next result",
+            run: |s, tx| {
+                let _ = s.home_search_key(&KeyEvent { key: Key::Down, mods: Default::default() }, tx);
+            },
+        },
+        Trigger { key: 'c', label: "Clear or fill query", run: story_toggle },
+    ];
+
+    const STORY_VARIANTS: &[(&str, usize)] = &[("By title", 0), ("By project", 1), ("No results", 2)];
+
+    fn story_open(s: &mut App, tx: &mut Play<App>) {
+        *s.route = Route::Home;
+        let q = match *s.fixture_run.variant {
+            1 => "harbor",
+            2 => "notpresent",
+            _ => "reconnect",
+        };
+        *s.search = TextEdit::new(q);
+        s.search.focused = true;
+        s.composer.focused = false;
+        tx.instant();
+    }
+
+    fn story_toggle(s: &mut App, tx: &mut Play<App>) {
+        if s.search.text.is_empty() {
+            *s.search = TextEdit::new("reconnect");
+            s.search.focused = true;
+            tx.instant();
+        } else {
+            s.clear_home_search(false, tx);
+        }
+    }
+
+    rune_register::register!(crate::stories::STORY_LIST: Story = [
+        Story { path: "Home/Session search", scene: |s| stage(s, home_story_view), knobs: &[], keys: STORY_KEYS, variants: STORY_VARIANTS },
+    ]);
+}

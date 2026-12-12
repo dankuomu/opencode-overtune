@@ -7,6 +7,7 @@
 pub mod calls;
 pub mod draw;
 pub mod find;
+mod host;
 pub mod grid;
 pub mod idle_detach;
 pub mod input;
@@ -26,27 +27,26 @@ pub mod rename;
 pub mod retained;
 pub mod side_ops;
 pub mod streams;
+pub mod touch_keys;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use opencode_kit::client::Server;
 use opencode_kit::persistent_pty::{PersistentPtyInfo, TerminalCreate};
 use rune::machine::{Attempt, Effects};
-use rune::{Drag, KeyEvent, PointerPress, TextEdit, TextStyle, Tx};
-use rune_knobs::{Group, Knob, Knobs};
-use serde_json::Value;
+use rune::{TextEdit, TextStyle, Tx};
+use rune_knobs::{Group, Knob};
 use opencode_ui::palette::Pal;
 use terminal::{StreamHandle, TerminalTheme};
 
 pub use grid::set_custom_font;
+pub use host::{TerminalKeyIntercept, TerminalSurfaceHost};
 pub use idle_detach::{DetachedSession, IDLE_DETACH_SECS, MAX_MOUNTED_BG_WORKSPACES, TabSession};
 pub use machines::{
     BLINK_IDLE_SECS, Bell, BellEffect, BellEvent, BlinkEffect, BlinkEvent, CursorBlink, FocusClaim,
-    FocusClaimEffect, FocusClaimEvent, StoryStage, StoryStageEvent,
+    FocusClaimEffect, FocusClaimEvent, ScreenFocus, ScreenFocusEvent, StoryStage, StoryStageEvent,
 };
 pub use retained::{OuterShellStamp, outer_shell_stamp};
 pub use ops::{
@@ -64,6 +64,7 @@ pub use side_ops::{
     PLUGIN, apply_pty_event, create_terminal_tab, dispatch_terminal_leader_chrome, ime_terminal,
     key_terminal, on_focus, poll_panel, surface, tab_label, terminal_focus, toggle_terminal,
 };
+pub use touch_keys::{CTRL_DOUBLE_TAP_WINDOW, CtrlEffect, CtrlEvent, CtrlLatch};
 
 use persist::StoredWorkspace;
 
@@ -222,10 +223,12 @@ pub struct TerminalTab {
     pub custom_title: bool,
     pub session: TabSession,
     pub backend: TabBackend,
-    pub scroll_px_accum: f32,
-    pub drag: mount::TextDrag,
+    /// Interior-mutable wheel accumulator so scroll ticks stay inside `RetainedRegion`.
+    pub scroll_px_accum: Cell<f32>,
+    /// Interior-mutable drag state so selection moves stay inside `RetainedRegion`.
+    pub drag: Cell<mount::TextDrag>,
     /// While a drag selecting text is held at the text's top or bottom edge.
-    pub edge_scroll: Option<mount::EdgeScroll>,
+    pub edge_scroll: Cell<Option<mount::EdgeScroll>>,
     /// Whether it has an attachment (`surface-machine.ts`).
     pub mount: mount::Mount,
     pub(crate) fit: Cell<mount::Fit>,
@@ -239,7 +242,8 @@ pub struct TerminalTab {
     pub(crate) focused: Cell<bool>,
     /// The cell under the pointer and whether the follow modifier (Ctrl, ⌘ on macOS) was held:
     /// the link there (`links::span`) is underlined, and followable with the modifier.
-    pub hover: HoverLink,
+    /// Interior-mutable so link-highlight updates splice via `RetainedRegion` without dirtying `TerminalPane`.
+    pub hover: Cell<HoverLink>,
     /// Where the quote last taken with its comment editor came from (`grid::quote`).
     pub(crate) quote_source: Cell<Option<grid::QuoteSource>>,
     /// `RetainedRegion` islands, reactive `Selector`, and IME sync state (`retained.rs`).
@@ -306,7 +310,8 @@ pub struct TerminalPane {
     pub stored: HashMap<String, StoredWorkspace>,
     /// Whether the saved workspaces were taken in.
     pub saved: persist::Saved,
-    pub lru_order: Vec<String>,
+    /// Workspace keys, oldest first; a ring so evicting the oldest is `O(1)` (`pop_front`).
+    pub lru_order: VecDeque<String>,
     /// Interior-mutable blink state so 2 Hz blink edges splice via `RetainedRegion` without
     /// bumping `Tracked<TerminalPane>`.
     pub blink: Cell<CursorBlink>,
@@ -343,6 +348,10 @@ pub struct TerminalPane {
     pub(crate) grid_trim: memory::GridTrim,
     /// Explicit idle-detach scheduler for cold background `PersistentPty` workspaces.
     pub(crate) idle_detach: idle_detach::IdleDetach,
+    /// Explicit mobile extra-key bar `Ctrl` modifier latch (`touch_keys`).
+    pub ctrl_latch: touch_keys::CtrlLatch,
+    /// Interior-mutable keyboard focus state for `grid::SCREEN_KEY` (`ScreenFocus`).
+    pub(crate) screen_focus: Cell<ScreenFocus>,
 }
 
 impl TerminalPane {
@@ -352,6 +361,19 @@ impl TerminalPane {
 
     pub fn blink_state(&self) -> CursorBlink {
         self.blink.get()
+    }
+
+    #[inline]
+    pub(crate) fn is_screen_focused(&self) -> bool {
+        self.screen_focus.get().is_focused()
+    }
+
+    #[inline]
+    pub(crate) fn sync_screen_focus(&self, focused: bool) -> bool {
+        let mut st = self.screen_focus.get();
+        let changed = st.step(ScreenFocusEvent::Changed { focused });
+        self.screen_focus.set(st);
+        changed
     }
 
     pub fn reset_blink(&mut self, clock: f64) {
@@ -373,9 +395,9 @@ impl TerminalPane {
 
     pub(crate) fn touch_lru(&mut self, key: &str) {
         self.lru_order.retain(|k| k != key);
-        self.lru_order.push(key.to_owned());
+        self.lru_order.push_back(key.to_owned());
         while self.lru_order.len() > MAX_TERMINAL_WORKSPACES {
-            let oldest = self.lru_order.remove(0);
+            let Some(oldest) = self.lru_order.pop_front() else { break };
             if let Some(ws) = self.workspaces.remove(&oldest) {
                 for tab in &ws.tabs {
                     grid::evict_tab_rows(&tab.id);
@@ -400,266 +422,6 @@ impl TerminalPane {
     }
 }
 
-/// Result of host-level terminal key interception (leader key and multi-stroke chords).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TerminalKeyIntercept {
-    /// Proceed with normal terminal key handling.
-    Pass,
-    /// Consumed by the host (leader arm/cancel/dispatch or multi-stroke chord).
-    Consumed,
-    /// Double-tap `<leader>` `<leader>`: bypass leader/app/chrome interception and send
-    /// this keystroke straight to the terminal PTY.
-    SendToTerminal,
-    /// Skip terminal handling and let the key bubble up to the host shell (used while
-    /// dispatching a leader command or `<leader> F6` focus leave).
-    SkipTerminal,
-}
-
-/// Object-safe host boundary for the terminal surface, workspace tabs, persistence,
-/// inline tab rename, hyperlinks, context menus, paste guard, and narrow mobile view.
-pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + opencode_kernel::AppOverlays {
-    /// Terminal pane state (tracked read).
-    fn terminal(&self) -> &TerminalPane;
-    /// Terminal pane state without subscribing the enclosing `rune::region` or bumping `Tracked`.
-    fn terminal_untracked(&self) -> &TerminalPane {
-        self.terminal()
-    }
-    /// Terminal pane state (tracked write — callers only invoke when mutating).
-    fn terminal_mut(&mut self) -> &mut TerminalPane;
-    /// Resolves the active window [`Pal`] inside isolated `RetainedRegion` splices.
-    fn terminal_palette(
-        &self,
-        _system_dark: bool,
-        _system_contrast: Option<rune::SystemContrast>,
-        _increased_contrast: bool,
-    ) -> Arc<Pal> {
-        opencode_ui::palette::pal(
-            self.terminal_untracked()
-                .painted_dark
-                .get()
-                .unwrap_or_else(|| self.terminal_dark_default()),
-        )
-    }
-
-    /// Working directory of session `sid`, if loaded.
-    fn session_directory(&self, sid: &str) -> Option<&str>;
-    /// Working directory of the active draft when no session directory is available.
-    fn draft_directory(&self) -> &str {
-        ""
-    }
-    /// Whether the window is currently rendering a Storybook stage rather than a live session.
-    fn is_story_stage(&self) -> bool {
-        false
-    }
-    /// Workspace key used while [`Self::is_story_stage`] is `true`.
-    fn story_workspace_key(&self) -> &str {
-        STORY_WORKSPACE_KEY
-    }
-    /// Rebuilds the story stage if its variant changed; returns `true` when rebuilt.
-    fn poll_story_variant(&mut self) -> bool {
-        false
-    }
-
-    /// Live OpenCode server handle when connected, or `None` in fixture mode.
-    fn live_server(&self) -> Option<&Server>;
-    /// Whether this window may create, control, or close PTYs (`false` in `--read-only` / observer mode).
-    fn allows_terminal_input(&self) -> bool {
-        true
-    }
-
-    /// Whether the host window has lost OS focus (for `?1004` focus-out reports).
-    fn is_window_blurred(&self) -> bool {
-        false
-    }
-    /// Whether the session composer currently owns keyboard focus.
-    fn is_composer_focused(&self) -> bool {
-        false
-    }
-    /// Current narrow-window width fallback when the narrow body has not laid out yet.
-    fn narrow_width(&self) -> f32 {
-        390.0
-    }
-
-    /// Live look-and-feel knobs (`TERM_FONT`, `TERM_SIZE`).
-    fn knobs(&self) -> &Knobs;
-    /// Configured `(font_choice_index, custom_font_name)` from appearance settings.
-    fn terminal_font(&self) -> (usize, &str) {
-        (3, "")
-    }
-    /// Default dark/light appearance before the first frame paints.
-    fn terminal_dark_default(&self) -> bool {
-        false
-    }
-    /// Resolves the [`TerminalTheme`] for `dark` appearance.
-    fn terminal_theme(&self, dark: bool) -> TerminalTheme {
-        theme_from_pal(&opencode_ui::palette::pal(dark))
-    }
-    /// macOS: treat Option as Meta (`Esc` + key) inside the terminal.
-    fn terminal_option_meta(&self) -> bool {
-        false
-    }
-    /// Configured terminal leader chord (`terminal.leaderKey`), if any.
-    fn terminal_leader_key(&self) -> Option<rune::Chord> {
-        None
-    }
-    /// Host-level terminal key interception for leader key and multi-stroke chords.
-    fn intercept_terminal_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> TerminalKeyIntercept {
-        let _ = (ev, tx);
-        TerminalKeyIntercept::Pass
-    }
-    /// Shell IDs (`integration::Shell::id`) enabled for OSC 133 prompt marks.
-    fn terminal_marks(&self) -> &[String] {
-        &[]
-    }
-    /// Directory where shell-integration helper scripts (such as `bash.sh`) may be written on local hosts.
-    fn shell_integration_dir(&self) -> Option<PathBuf> {
-        None
-    }
-    /// Reads an environment variable for local shell integration (`WSLENV`, `SHELL`).
-    fn env_var(&self, name: &str) -> Option<String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[allow(clippy::disallowed_methods)]
-            std::env::var(name).ok()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = name;
-            None
-        }
-    }
-    /// On `wasm32`, loads bundled terminal font faces on demand when a terminal first attaches.
-    fn fetch_terminal_fonts_if_wasm(&self) {}
-
-    /// Reads a JSON value from host persistence.
-    fn read_json(&self, ns: &str, key: &str) -> Option<Value> {
-        let _ = (ns, key);
-        None
-    }
-    /// Writes a JSON value to host persistence.
-    fn write_json(&self, ns: &str, key: &str, value: &Value) {
-        let _ = (ns, key, value);
-    }
-    /// Triggers async loading of storage namespace `ns` (`plugin.terminal`).
-    fn load_storage_namespace(&self, ns: &str) {
-        let _ = ns;
-    }
-    /// Returns every `(key, json_text)` row of namespace `ns` once loaded; `None` while pending.
-    fn storage_items(&self, ns: &str) -> Option<Vec<(String, String)>> {
-        let _ = ns;
-        None
-    }
-    /// Background-thread batch writer used by debounced terminal persistence (`persist::flush`).
-    fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
-        None
-    }
-    /// Background-thread row reader used on demand to preserve persisted VT buffers on fallback paths.
-    fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
-        None
-    }
-
-    /// Opens a file or `file://` link clicked in terminal output for session `sid`.
-    fn open_link(&mut self, sid: &str, href: &str, tx: &mut Tx) {
-        let _ = (sid, href, tx);
-    }
-    /// Opens a web or app-scheme URL clicked in terminal output for session `sid` (routing
-    /// through browser URL policy & Settings > Browser `links` preference; `shift` forces
-    /// the OS default browser for valid `http(s)` URLs).
-    fn open_web_link(&mut self, sid: &str, href: &str, shift: bool, tx: &mut Tx) {
-        let _ = (sid, href, shift, tx);
-    }
-    /// Opens a right-click context menu at `press` and invokes `on_pick` when it closes.
-    fn open_context_menu(
-        &mut self,
-        _spec: ContextMenuSpec,
-        _press: PointerPress,
-        _tx: &mut Tx,
-        _on_pick: ContextMenuPick,
-    ) {}
-    /// Reads the system clipboard and pastes into terminal `(ws_key, tab_id)`.
-    /// Typically delegates to [`input::read_clipboard_into_terminal`].
-    fn read_clipboard_for_paste(&mut self, ws_key: String, tab_id: String, tx: &mut Tx) {
-        let _ = (ws_key, tab_id, tx);
-    }
-    /// Whether `selected` text may currently be quoted into the composer.
-    fn can_quote_terminal_selection(&self, selected: &str) -> bool {
-        let _ = selected;
-        false
-    }
-    /// Adds `selected` terminal text to the composer as a quote; with `comment`, its comment
-    /// editor opens, beside the rows the quote came from.
-    fn quote_terminal_selection(&mut self, selected: &str, comment: Option<grid::QuotePlace>, tx: &mut Tx) {
-        let _ = (selected, comment, tx);
-    }
-    /// Notifies assistive speech tracking that a key/IME went to terminal `(ws_key, tab_id)`.
-    fn speech_terminal_key(&mut self, ws_key: &str, tab_id: &str) {
-        let _ = (ws_key, tab_id);
-    }
-
-    /// Whether a registered plugin command claims `ev` before the terminal processes it.
-    fn plugin_takes_chord(&self, ev: &KeyEvent, tx: &Tx) -> bool {
-        let _ = (ev, tx);
-        false
-    }
-    /// Whether the side/bottom panel region currently holds focus.
-    fn is_side_focused(&self) -> bool {
-        false
-    }
-    /// The panel tab key currently shown in the focused side/bottom pane while that pane is open.
-    fn focused_pane_shown_tab(&self) -> Option<String> {
-        None
-    }
-    /// Whether side panel tab `key` (`"terminal:{id}"`) is currently visible on screen.
-    fn side_tab_visible(&self, key: &str) -> bool {
-        let _ = key;
-        false
-    }
-    /// Whether session `sid`'s side tab strip holds any persisted `"terminal:*"` tab keys.
-    fn session_has_terminal_tabs(&self, sid: &str) -> bool {
-        let _ = sid;
-        false
-    }
-    /// Estimated `(pane_width, pane_height)` in logical points before first layout.
-    fn terminal_pane_estimate(&self) -> (f32, f32) {
-        (480.0, 744.0 / self.zoom().max(0.5))
-    }
-    /// Moves shell focus into the side pane (blurring composer) and updates active pane focus
-    /// for `(sid, panel_key)` when provided.
-    fn focus_side_pane(&mut self, tab: Option<(&str, &str)>) {
-        let _ = tab;
-    }
-    /// Runs `f` while preserving the host's current keyboard focus (background tab opens).
-    /// Hosts without separate focus isolation can implement this as `f(self)`.
-    fn keeping_keyboard(&mut self, f: &mut dyn FnMut(&mut dyn TerminalSurfaceHost));
-    /// Adds/selects side tab `key` in session `sid` (in `target` pane when specified).
-    fn show_side_tab(&mut self, sid: &str, key: &str, target: Option<PaneTarget>) {
-        let _ = (sid, key, target);
-    }
-    /// Opens side tab `key` in session `sid`, landing instantly when its pane is already visible.
-    fn show_pane_tab(&mut self, sid: &str, key: &str, target: Option<PaneTarget>, tx: &mut Tx) {
-        let _ = tx;
-        self.show_side_tab(sid, key, target);
-    }
-    /// Hides the pane currently showing side tab `key`.
-    fn hide_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        let _ = (key, tx);
-    }
-    /// Closes side tab `key` in the active session's panel strip.
-    fn close_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        let _ = (key, tx);
-    }
-    /// Forwards a tab-title drag gesture to the host's side-panel tab strip.
-    fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, drag: &Drag, tx: &mut Tx) {
-        let _ = (key, title, draggable, shown, drag, tx);
-    }
-
-    /// Schedules an off-thread [`TerminalJob`] against the live server; execute with
-    /// [`execute_job`] and deliver the result on the UI thread with [`apply_reply`].
-    fn spawn_job(&mut self, job: TerminalJob) {
-        let _ = job;
-    }
-}
-
 pub fn theme_from_pal(p: &Pal) -> TerminalTheme {
     let base = if p.dark {
         TerminalTheme::opencode_dark()
@@ -680,7 +442,7 @@ pub fn theme_from_pal(p: &Pal) -> TerminalTheme {
 
 /// A session's terminals, keyed by server and session (`TerminalModel.load(session)`).
 pub fn workspace_key(server_base: &str, session_id: &str) -> String {
-    format!("{server_base}\0{session_id}")
+    [server_base, "\0", session_id].concat()
 }
 
 /// Canonical panel tab key for terminal `id` (`"terminal:{id}"`).

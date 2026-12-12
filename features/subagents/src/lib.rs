@@ -28,7 +28,7 @@ use session_view::inline::InlineSwap;
 use session_view::odometer::odometer;
 use session_view::palette::{Elevate as _, Pal};
 use session_view::roll::SLIDE;
-use session_view::style::{INSTANT, UI, activity_ring_sized};
+use session_view::style::{INSTANT, UI, activity_ring_sized, activity_ring_static};
 
 pub use session_view::knobs::{CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING};
 pub use session_view::subagent_card::{elapsed, run_time};
@@ -83,6 +83,14 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn transcript_version(&self, _session: &str) -> Option<u64> {
         self.transcripts_version()
     }
+    /// Monotonic version of `session`'s transcript for edits that can affect tool/step state
+    /// (`Part::Tool`, open-step completion, message/key changes, cold unpacks, or unaccounted
+    /// writes), skipping steady `Part::Text` / `Part::Reasoning` deltas, empty
+    /// `session.text.started`, `session.step.first-token`, `session.step.streamed`, and
+    /// `session.retry.scheduled`.
+    fn transcript_tools_version(&self, session: &str) -> Option<u64> {
+        self.transcript_version(session)
+    }
     /// Session `session`'s first message that may have changed since version `since` of
     /// [`Self::transcripts_version`], when only a streamed reply's writes came between; `None`
     /// when anything else may have changed it.
@@ -120,6 +128,12 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     /// Whether background activity (subagents and background shells) is shown over the composer.
     fn background_activity_enabled(&self) -> bool {
         true
+    }
+    /// Whether decorative capsule animations and 30-fps spinners should render in a static state
+    /// on settled software renderers (always `false` on hardware GPUs, pending handover frames, or
+    /// when `smoothTimelineV2` is explicitly enabled).
+    fn software_decorative_reduced(&self) -> bool {
+        false
     }
     /// Whether the composer has no text, attachments, or quotes (used for Esc-to-parent on a
     /// subagent's page).
@@ -160,6 +174,11 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
         let _ = call;
         false
     }
+    /// Monotonic stamp of host inputs read by [`Self::is_shell_console_open`] (disclosure state
+    /// and timeline-detail defaults) when tracked by the host.
+    fn shell_console_open_version(&self) -> Option<(u64, u64)> {
+        None
+    }
 
     /// Live look-and-feel knobs (capsule fill/ring/radius, popover motion).
     fn knobs(&self) -> &Knobs;
@@ -196,6 +215,13 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     /// [`Shells`] so 1-second ticks dirty only the open panel, never the timeline (`ours.md` §3.2).
     fn activity_clock_sec(&self) -> i64 {
         self.now_ms().div_euclid(1000)
+    }
+
+    /// Stored whole-second value of the host's activity-panel clock (`None` before the first
+    /// write). Used by `shells::poll` so the first active tick seeds the slot instead of
+    /// comparing against the `now_ms` fallback.
+    fn stored_activity_clock_sec(&self) -> Option<i64> {
+        Some(self.activity_clock_sec())
     }
 
     /// Updates the host's dedicated activity-panel clock second.
@@ -243,7 +269,7 @@ pub fn has_parent(host: &dyn SubagentsHost) -> bool {
 /// Navigates from a subagent's session back to the session that started it.
 pub fn open_parent(host: &mut dyn SubagentsHost, tx: &mut Tx) -> bool {
     let Some(id) = host.active_session_id() else { return false };
-    let Some(parent) = host.session_info(id).and_then(|s| s.parent.clone()) else { return false };
+    let Some(parent) = host.session_info(id).and_then(|s| s.parent.clone().into_option()) else { return false };
     host.navigate_to_session(&parent, tx);
     true
 }
@@ -258,6 +284,55 @@ pub fn child_of<'a>(host: &'a dyn SubagentsHost, parent: &str, named: Option<&'a
             .max_by_key(|x| x.created)
             .map(|x| x.id.as_str())
     })
+}
+
+/// Whether `child` is a confirmed child session of `parent`: either via a server-backed
+/// `SessionInfo` (or fixture entry when offline) whose `parent == Some(parent)`, or via an
+/// earlier server-confirmed call or report in `parent`'s own transcript.
+pub fn is_known_child(host: &dyn SubagentsHost, parent: &str, child: &str) -> bool {
+    if let Some(info) = host.session_info(child) {
+        if info.parent.as_deref() != Some(parent) {
+            return false;
+        }
+        if info.created > 0 || info.updated > 0 || host.server_scope().is_empty() {
+            return true;
+        }
+    }
+    let Some(t) = host.transcript(parent) else { return false };
+    t.messages.iter().any(|m| match m {
+        opencode_kit::model::Message::Assistant(a) => a.parts.iter().any(|p| {
+            matches!(p, opencode_kit::model::Part::Tool(tool)
+                if matches!(tool.name.as_str(), "task" | "subagent")
+                    && tool.payload.summary().meta_session_id() == Some(child))
+        }),
+        opencode_kit::model::Message::Note { step, .. } => step.parts.iter().any(|p| {
+            matches!(p, opencode_kit::model::Part::Tool(tool)
+                if matches!(tool.name.as_str(), "task" | "subagent")
+                    && tool.payload.summary().meta_session_id() == Some(child))
+        }),
+        opencode_kit::model::Message::Notice(n) => {
+            matches!(&n.kind, opencode_kit::model::NoticeKind::Finished(f)
+                if f.subagent && f.child.as_deref() == Some(child))
+        }
+        _ => false,
+    })
+}
+
+/// Resolves a timeline subagent event's [`SubagentTarget`](session_view::activity::events::SubagentTarget)
+/// against `host`, refusing to link failed calls to unverified `input.sessionID` values or
+/// sibling title-prefix guesses.
+pub fn resolve_target<'a>(
+    host: &'a dyn SubagentsHost,
+    parent: &str,
+    target: session_view::activity::events::SubagentTarget<'a>,
+) -> Option<&'a str> {
+    use session_view::activity::events::SubagentTarget;
+    match target {
+        SubagentTarget::Confirmed(id) => Some(id),
+        SubagentTarget::Unconfirmed(id) => is_known_child(host, parent, id).then_some(id),
+        SubagentTarget::ByTitle(description) => child_of(host, parent, None, description),
+        SubagentTarget::None => None,
+    }
 }
 
 /// Toggles the activity capsule popover and notifies the host and popover motion system when
@@ -394,16 +469,18 @@ fn capsule_group(st: &CapsuleStyle<'_>, key: &str, label: &str, n: usize, traili
 }
 
 fn build_capsule_shell(host: &dyn SubagentsHost, p: &Pal, id: &str, subs: usize, scr: usize, sh: usize) -> El {
-    let reduced = host.reduced_motion();
+    let sw_quiet = host.software_decorative_reduced();
+    let reduced = host.reduced_motion() || sw_quiet;
     let seen = host.shells().capsule_seen(id);
     let summary = activity::summary(subs, scr, sh);
     // Leading glyph sits 8 in and 6 from the words, which keep their own 8 apart
     // (`composer-lane.css:62-66`, `session-activity-summary`'s `gap-2`).
     let chip_key = format!("activity-chip-{id}");
+    let glyph = if sw_quiet { activity_ring_static(p, 16.0) } else { activity_ring_sized(p, 16.0) };
     let mut chip = chip(host, p, &chip_key, summary.label, host.shells().activity.is_open())
         .pl(8.0)
         .gap(6.0)
-        .child(activity_ring_sized(p, 16.0));
+        .child(glyph);
     if !reduced {
         chip = chip.animate_layout().animated_changes().motion(SLIDE);
     }

@@ -15,8 +15,12 @@ use crate::transport::UnixStream;
 
 /// How much one read asks for: a BGRA paint's line is megabytes long.
 const READ: usize = 256 * 1024;
+/// Hard cap on one NDJSON wire line from the engine (matches `transport/line.rs`).
+const MAX_WIRE_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Descriptors one read takes at most (a pool sends three).
 const MAX_FDS: usize = 16;
+/// Hard cap on total accumulated unread descriptors awaiting a line across queued reads.
+const MAX_PENDING_FDS: usize = 32;
 /// Line size considered large for deferred buffer reclamation.
 const LARGE_LINE_BYTES: usize = 64 * 1024;
 /// Wait before shrinking a large read buffer so steady-state `CpuFrame` streaming avoids
@@ -52,31 +56,69 @@ impl FdLines {
         }
     }
 
-    /// Borrows the next line (including its trailing `\n`, or empty at EOF) directly from the
-    /// internal receive buffer without copying or re-validating UTF-8, along with its stream
-    /// offset for [`Self::take_fds`].
+    /// Borrows the next bounded (`<= 32 MiB`) line (including its trailing `\n`, or empty at EOF)
+    /// directly from the internal receive buffer without copying or re-validating UTF-8, along
+    /// with its stream offset for [`Self::take_fds`]. Oversized lines and their descriptors are
+    /// discarded safely.
     pub(crate) fn read_line_bytes(&mut self) -> io::Result<(&[u8], u64)> {
-        let end = loop {
-            if let Some(i) = memchr::memchr(b'\n', &self.buf[self.scanned..]) {
-                break self.scanned + i + 1;
-            }
-            self.scanned = self.buf.len();
-            if self.start > 0 {
-                if self.start == self.buf.len() {
-                    self.buf.clear();
-                    self.maybe_shrink();
-                } else {
-                    self.buf.drain(..self.start);
+        loop {
+            let mut oversized = false;
+            let end = loop {
+                if let Some(i) = memchr::memchr(b'\n', &self.buf[self.scanned..]) {
+                    let end = self.scanned + i + 1;
+                    if end - self.start > MAX_WIRE_LINE_BYTES {
+                        oversized = true;
+                    }
+                    break end;
                 }
-                self.base += self.start as u64;
-                self.scanned -= self.start;
-                self.start = 0;
+                self.scanned = self.buf.len();
+                if self.start > 0 {
+                    if self.start == self.buf.len() {
+                        self.buf.clear();
+                        self.maybe_shrink();
+                    } else {
+                        self.buf.drain(..self.start);
+                    }
+                    self.base = self.base.saturating_add(self.start as u64);
+                    self.scanned -= self.start;
+                    self.start = 0;
+                }
+                if self.buf.len() > MAX_WIRE_LINE_BYTES {
+                    oversized = true;
+                    let dropped = self.buf.len();
+                    self.buf.clear();
+                    if self.buf.capacity() > MAX_WIRE_LINE_BYTES {
+                        self.buf.shrink_to(READ);
+                    }
+                    self.base = self.base.saturating_add(dropped as u64);
+                    self.scanned = 0;
+                    while self.fds.front().is_some_and(|(range, _)| range.end <= self.base) {
+                        self.fds.pop_front();
+                    }
+                }
+                if self.recv()? == 0 {
+                    if oversized {
+                        self.base = self.base.saturating_add(self.buf.len() as u64);
+                        self.buf.clear();
+                        self.start = 0;
+                        self.scanned = 0;
+                        self.fds.clear();
+                        return Ok((&[], self.base));
+                    }
+                    break self.buf.len();
+                }
+            };
+            if oversized {
+                let discard_end = self.base.saturating_add(end as u64);
+                while self.fds.front().is_some_and(|(range, _)| range.end <= discard_end) {
+                    self.fds.pop_front();
+                }
+                self.start = end;
+                self.scanned = end;
+                continue;
             }
-            if self.recv()? == 0 {
-                break self.buf.len();
-            }
-        };
-        Ok(self.take_bytes(end))
+            return Ok(self.take_bytes(end));
+        }
     }
 
     /// The descriptors sent with the pool line at stream offset `at`.
@@ -130,43 +172,65 @@ impl FdLines {
         };
         // SAFETY: an all-zero msghdr is valid; its pointers are set to buffers that outlive the call.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
+        msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = ctrl_ptr;
-        msg.msg_controllen = space as _;
         let n = loop {
+            msg.msg_control = ctrl_ptr;
+            msg.msg_controllen = space as _;
+            msg.msg_flags = 0;
             // SAFETY: the iovec points at the buffer's spare capacity, the control at `ctrl_ptr`.
-            let n = unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            let n = unsafe { libc::recvmsg(self.stream.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
             if n >= 0 {
-                break n as usize;
+                break (n as usize).min(spare);
             }
             let e = io::Error::last_os_error();
             if e.kind() != io::ErrorKind::Interrupted {
                 return Err(e);
             }
         };
-        // SAFETY: recvmsg wrote `n` bytes into the spare capacity.
+        // SAFETY: recvmsg wrote `n <= spare` bytes into `self.buf[len..len + n]`.
         unsafe { self.buf.set_len(len + n) };
         // Descriptors cut off for want of room are lost: the line they came with gets too few,
-        // which its reader treats as a broken set (`dmabuf.rs`).
-        let mut fds = Vec::new();
-        // SAFETY: walks the control headers recvmsg filled; each SCM_RIGHTS payload is an array
-        // of descriptors this process now owns.
+        // which its reader treats as a broken set (`dmabuf.rs`). Stage every received descriptor
+        // immediately as `OwnedFd` on the stack before any fallible heap allocation runs so zero
+        // DMA-BUF descriptors can leak on unwind or excess payload.
+        let mut staged: [Option<OwnedFd>; MAX_FDS] = [const { None }; MAX_FDS];
+        let mut staged_len = 0usize;
+        // SAFETY: walks the control headers recvmsg filled; each valid (`>= 0`) SCM_RIGHTS
+        // descriptor is wrapped immediately in `OwnedFd` before any fallible step.
         unsafe {
-            let mut header = libc::CMSG_FIRSTHDR(&msg);
+            let mut header = libc::CMSG_FIRSTHDR(&raw const msg);
             while !header.is_null() {
                 if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
                     let data = libc::CMSG_DATA(header).cast::<i32>();
                     let count = ((*header).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize) / size_of::<i32>();
                     for i in 0..count {
-                        fds.push(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
+                        let raw_fd = data.add(i).read_unaligned();
+                        if raw_fd >= 0 {
+                            let owned = OwnedFd::from_raw_fd(raw_fd);
+                            if staged_len < MAX_FDS {
+                                staged[staged_len] = Some(owned);
+                                staged_len += 1;
+                            }
+                        }
                     }
                 }
-                header = libc::CMSG_NXTHDR(&msg, header);
+                header = libc::CMSG_NXTHDR(&raw const msg, header);
             }
         }
-        if !fds.is_empty() {
-            self.fds.push_back((at..at + n as u64, fds));
+        let pending: usize = self.fds.iter().map(|(_, fds)| fds.len()).sum();
+        if staged_len > 0
+            && (msg.msg_flags & libc::MSG_CTRUNC) == 0
+            && pending.saturating_add(staged_len) <= MAX_PENDING_FDS
+        {
+            self.fds.reserve(1);
+            let mut fds = Vec::with_capacity(staged_len);
+            for slot in &mut staged[..staged_len] {
+                if let Some(fd) = slot.take() {
+                    fds.push(fd);
+                }
+            }
+            self.fds.push_back((at..at.saturating_add(n as u64), fds));
         }
         if msg.msg_flags & libc::MSG_CTRUNC != 0 {
             eprintln!("browser: the engine sent more descriptors than one read takes; some were lost");

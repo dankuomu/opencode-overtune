@@ -3,21 +3,23 @@
 //! and sheet bitmaps, and the effect-slot marks the compositor uploads them by.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use office_protocol::{Kind, PageInfo, Request, Response, SheetLayout};
+use office_protocol::{Kind, PageInfo, Request, SheetLayout};
+use rustc_hash::FxHashMap;
 
-use super::engine::{self, EngineEvent, EngineStatus};
+use super::engine::{self, EngineStatus};
 use super::sheet::select::{Cell, Selection};
-use super::sheet::state::{Ask, Grid, Read, UiEffect};
+use super::sheet::state::{Grid, Read, UiEffect};
 
 mod bitmaps;
+mod events;
 mod gpu;
 mod grid;
 mod reopen;
 
 pub use bitmaps::*;
+pub use events::poll;
 pub use gpu::*;
 pub use grid::*;
 pub use reopen::reopen_all;
@@ -38,9 +40,9 @@ thread_local! {
 
 #[derive(Default)]
 pub(super) struct Registry {
-    pub(super) docs: HashMap<u64, Doc>,
-    pub(super) marks: HashMap<u32, (u64, Target)>,
-    by_target: HashMap<(u64, Target), u32>,
+    pub(super) docs: FxHashMap<u64, Doc>,
+    pub(super) marks: FxHashMap<u32, (u64, Target)>,
+    by_target: FxHashMap<(u64, Target), u32>,
     next_doc: u64,
     next_mark: u32,
     idle_sweep: bitmaps::IdleSweep,
@@ -64,7 +66,9 @@ impl Registry {
     }
 }
 
-static WAKERS: std::sync::Mutex<Vec<rune::Waker>> = std::sync::Mutex::new(Vec::new());
+type WeakWaker = Weak<dyn Fn() + Send + Sync>;
+
+static WAKERS: std::sync::Mutex<Vec<WeakWaker>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Target {
@@ -81,7 +85,7 @@ fn next_bitmap_seq() -> u64 {
 pub(super) struct Doc {
     kind: Kind,
     /// Original OOXML bytes retained so the document can reopen on engine restart/retry.
-    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) bytes: Arc<[u8]>,
     pub(super) state: State,
     pub(super) version: u64,
     /// Whether the sidecar reported CJK script requirements for this document.
@@ -95,7 +99,7 @@ pub(super) struct Doc {
 }
 
 impl Doc {
-    fn new(kind: Kind, bytes: Arc<Vec<u8>>, state: State, opened_with_cjk: bool) -> Self {
+    fn new(kind: Kind, bytes: Arc<[u8]>, state: State, opened_with_cjk: bool) -> Self {
         Self { kind, bytes, state, version: 1, wants_cjk: false, opened_with_cjk, needs_engine_reopen: false, zoom: 1.0, width: 0.0 }
     }
 }
@@ -138,7 +142,7 @@ pub(super) enum State {
 
 pub(super) struct Open {
     pub(super) pages: Vec<PageInfo>,
-    pub(super) bitmaps: HashMap<usize, PageSlot>,
+    pub(super) bitmaps: FxHashMap<usize, PageSlot>,
     pub(super) page_ticket: u64,
     /// Active page anchored strictly by the latest compositor paint frame; exempt from host-RAM eviction.
     pub(super) anchor_page: Option<usize>,
@@ -160,7 +164,7 @@ impl Open {
     fn new(pages: Vec<PageInfo>, sheets: Vec<String>) -> Self {
         Self {
             pages,
-            bitmaps: HashMap::new(),
+            bitmaps: FxHashMap::default(),
             page_ticket: 0,
             anchor_page: None,
             painted_range: None,
@@ -227,23 +231,26 @@ pub fn now_serial() -> Option<f64> {
 }
 
 /// Starts opening bytes (size bytes long) and invokes done once opened (or immediately with a
-/// placeholder document if the office engine must download first).
-pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>, done: impl FnOnce(OpenAnswer) + 'static) {
+/// placeholder document if the office engine must download first). Returns the allocated document
+/// id when inserted into the registry, or `None` if rejected up front.
+pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>, done: impl FnOnce(OpenAnswer) + 'static) -> Option<u64> {
     if bytes.len() > office_protocol::MAX_BIN_BYTES {
         done(OpenAnswer { size, document: None, error: Some("This Office file is too large to preview.".to_owned()) });
-        return;
+        return None;
     }
     if let Some(w) = waker {
-        let guard = WAKERS.lock();
-        if let Ok(mut all) = guard {
-            all.push(w);
+        let weak = Arc::downgrade(&w);
+        let mut all = WAKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|existing| existing.strong_count() > 0);
+        if !all.iter().any(|existing| existing.ptr_eq(&weak)) {
+            all.push(weak);
         }
     }
     engine::ensure_started();
     let current_status = engine::status();
-    let bytes = Arc::new(bytes);
+    let bytes: Arc<[u8]> = Arc::from(bytes);
 
-    REGISTRY.with_borrow_mut(|r| {
+    let id = REGISTRY.with_borrow_mut(|r| {
         r.next_doc += 1;
         let id = r.next_doc;
         match current_status {
@@ -259,10 +266,12 @@ pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>,
                 done(OpenAnswer::placeholder(id, kind, size));
             }
         }
+        id
     });
+    Some(id)
 }
 
-fn send_open(id: u64, kind: Kind, bytes: &Arc<Vec<u8>>) -> bool {
+fn send_open(id: u64, kind: Kind, bytes: &Arc<[u8]>) -> bool {
     let cjk_dir = super::cjk::pack_dir().map(|p| p.to_string_lossy().into_owned());
     let has_cjk = cjk_dir.is_some();
     engine::send(Request::Open { doc_id: id, kind, cjk_dir, now_serial: now_serial() }, Some(Arc::clone(bytes)));
@@ -294,231 +303,18 @@ pub fn close(id: u64) {
     });
 }
 
-/// Polls engine status changes and sidecar replies; returns true when any view should redraw.
-pub fn poll() -> bool {
-    let events = engine::drain_events();
-    let mut changed = false;
-    REGISTRY.with_borrow_mut(|r| {
-        for event in events {
-            changed |= match event {
-                EngineEvent::Hello { gpu_lane, child_pid } => {
-                    crate::gpu_lane::on_engine_hello(gpu_lane, child_pid) && gpu::invalidate_pending_in(r, false)
-                }
-                EngineEvent::StatusChanged(status) => on_engine_status(r, status),
-                EngineEvent::Message(resp, payload) => on_message(r, *resp, payload),
-            };
-        }
-        bitmaps::evict_idle_if_due(r);
-    });
-    changed
-}
-
-fn on_engine_status(r: &mut Registry, status: EngineStatus) -> bool {
-    match status {
-        EngineStatus::Ready => {
-            let mut changed = false;
-            for (id, doc) in r.docs.iter_mut() {
-                match &mut doc.state {
-                    State::WaitingForEngine { waiters } => {
-                        let waiters = std::mem::take(waiters);
-                        doc.opened_with_cjk = send_open(*id, doc.kind, &doc.bytes);
-                        doc.needs_engine_reopen = false;
-                        doc.state = State::Opening { waiters };
-                        doc.version += 1;
-                        changed = true;
-                    }
-                    State::Opening { .. } | State::Open(_) if doc.needs_engine_reopen => {
-                        doc.opened_with_cjk = send_open(*id, doc.kind, &doc.bytes);
-                        doc.needs_engine_reopen = false;
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            }
-            changed
-        }
-        EngineStatus::Failed(fault) => {
-            let _ = crate::gpu_lane::on_engine_stopped();
-            let reason = fault.to_string();
-            let mut changed = false;
-            for (id, doc) in r.docs.iter_mut() {
-                match &mut doc.state {
-                    State::WaitingForEngine { waiters } | State::Opening { waiters } => {
-                        for (done, size) in waiters.drain(..) {
-                            done(OpenAnswer::placeholder(*id, doc.kind, size));
-                        }
-                    }
-                    State::Open(_) => eprintln!("office: sidecar stopped while viewing doc {id}: {reason}"),
-                    State::RenderFailed(_) | State::Failed => continue,
-                }
-                doc.opened_with_cjk = false;
-                doc.needs_engine_reopen = false;
-                doc.state = State::WaitingForEngine { waiters: Vec::new() };
-                doc.version += 1;
-                changed = true;
-            }
-            changed
-        }
-        EngineStatus::Idle | EngineStatus::Downloading { .. } | EngineStatus::Verifying | EngineStatus::Starting => r.bump_waiting(),
-    }
-}
-
-fn on_message(r: &mut Registry, resp: Response, payload: Vec<u8>) -> bool {
-    let resp = match resp {
-        Response::Hello { .. } => return false,
-        Response::GpuLane { status } => return crate::gpu_lane::on_engine_status(status) && gpu::invalidate_pending_in(r, true),
-        Response::GpuSlotRegistered { slot } => return crate::gpu_lane::on_slot_registered(slot) && gpu::invalidate_pending_in(r, true),
-        Response::GpuSlotRetired { epoch, slot_id, generation } => {
-            let _ = crate::gpu_lane::on_slot_retired(epoch, slot_id, generation);
-            return false;
-        }
-        other => other,
-    };
-    let Some(doc_id) = gpu::response_doc_id(&resp) else { return false };
-    let is_opened = matches!(resp, Response::Opened { .. });
-    let is_bitmap = matches!(resp, Response::Page { .. } | Response::PageGpu { .. } | Response::Frame { .. } | Response::FrameGpu { .. });
-    let Some(doc) = r.docs.get_mut(&doc_id) else {
-        gpu::discard_orphan_gpu(&resp);
-        return false;
-    };
-    let changed = step_doc(doc_id, doc, resp, payload);
-    if changed {
-        doc.version += 1;
-    }
-    let needs_cjk_reload = is_opened && doc.wants_cjk && !doc.opened_with_cjk && super::cjk::pack_dir().is_some();
-    if changed && is_bitmap {
-        bitmaps::enforce_global_budget(r, Some(doc_id));
-    }
-    if needs_cjk_reload {
-        reopen::reopen_all_in(r);
-    }
-    changed || needs_cjk_reload
-}
-
-fn push_ui(effect: Option<UiEffect>) -> bool {
-    let changed = effect.is_some();
-    UI.with_borrow_mut(|ui| ui.extend(effect));
-    changed
-}
-
-fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
-    match (&mut doc.state, resp) {
-        (State::Opening { waiters }, Response::Opened { opened, .. }) => {
-            doc.wants_cjk = opened.wants_cjk;
-            if opened.wants_cjk {
-                super::cjk::want();
-            }
-            let record = OpenedDocument { id, kind: doc.kind, pages: opened.pages.len(), sheets: opened.sheets.clone() };
-            for (done, size) in waiters.drain(..) {
-                done(OpenAnswer { size, document: Some(record.clone()), error: None });
-            }
-            if doc.kind == Kind::Spreadsheet && !opened.sheets.is_empty() {
-                engine::send(Request::Layout { doc_id: id, sheet: 0 }, None);
-            }
-            doc.state = State::Open(Box::new(Open::new(opened.pages, opened.sheets)));
-            true
-        }
-        (State::Opening { waiters }, Response::Failed { error, .. }) => {
-            eprintln!("office: {error}");
-            if waiters.is_empty() {
-                doc.state = State::RenderFailed(error);
-            } else {
-                for (done, size) in waiters.drain(..) {
-                    done(OpenAnswer { size, document: None, error: Some(error.clone()) });
-                }
-                doc.state = State::Failed;
-            }
-            true
-        }
-        (State::Open(open), Response::Opened { opened, .. }) => reopen::apply_reopened(id, doc.kind, &mut doc.wants_cjk, open, opened),
-        (State::Open(_), Response::Failed { error, .. }) => {
-            eprintln!("office: document worker failed: {error}");
-            doc.state = State::RenderFailed(error);
-            true
-        }
-        (State::Open(open), Response::Page { page, ticket, css_width, css_height, pixel_width, pixel_height, .. }) => {
-            if let Some(slot) = open.bitmaps.get_mut(&page)
-                && slot.ticket == ticket
-            {
-                slot.bitmap = Some(Arc::new(Bitmap { seq: next_bitmap_seq(), css_width, css_height, pixel_width, pixel_height, pixels: BitmapPixels::Rgba(payload) }));
-                slot.failed = false;
-                bitmaps::enforce_budget(open);
-                return open.bitmaps.get(&page).is_some_and(|s| s.bitmap.is_some());
-            }
-            false
-        }
-        (State::Open(open), Response::PageGpu { page, ticket, css_width, css_height, frame, .. }) => {
-            gpu::accept_page_gpu(id, open, page, ticket, css_width, css_height, frame, &payload)
-        }
-        (State::Open(open), Response::PageFailed { page, ticket, error, .. }) => {
-            eprintln!("office: page {page} failed: {error}");
-            if let Some(slot) = open.bitmaps.get_mut(&page)
-                && slot.ticket == ticket
-            {
-                slot.failed = true;
-                return true;
-            }
-            false
-        }
-        (State::Open(open), Response::Layout { sheet, layout, .. }) if sheet == open.sheet.index => {
-            open.sheet.layout = layout.ok().map(Arc::new);
-            let asks: Vec<Ask> = match (open.sheet.target.take(), &open.sheet.layout) {
-                (Some(cell), Some(layout)) => open.sheet.grid.go_to(cell, layout),
-                _ => open.sheet.grid.select(Selection::default()).into_iter().collect(),
-            };
-            send_asks(id, sheet, asks);
-            true
-        }
-        (State::Open(open), Response::Cells { sheet, range, ticket, cells, .. }) if sheet == open.sheet.index => {
-            open.sheet.grid.cells_read(ticket, range, cells);
-            true
-        }
-        (State::Open(open), Response::Copied { sheet, ticket, copy, .. }) if sheet == open.sheet.index => {
-            push_ui(open.sheet.grid.copied(ticket, copy))
-        }
-        (State::Open(open), Response::Position { sheet, ticket, rect, .. }) if sheet == open.sheet.index => {
-            let Some(layout) = &open.sheet.layout else { return false };
-            push_ui(open.sheet.grid.positioned(ticket, rect, layout, &super::sheet::scroll_key(id)))
-        }
-        (State::Open(open), Response::Frame { sheet, ticket, css_width, css_height, pixel_width, pixel_height, grid, links, viewport, .. })
-            if sheet == open.sheet.index && ticket > open.sheet.shown_ticket && ticket <= open.sheet.ticket =>
-        {
-            open.sheet.shown_ticket = ticket;
-            open.sheet.frame = Some(Arc::new(SheetFrame {
-                bitmap: Bitmap { seq: next_bitmap_seq(), css_width, css_height, pixel_width, pixel_height, pixels: BitmapPixels::Rgba(payload) },
-                grid,
-                links,
-                viewport,
-            }));
-            true
-        }
-        (State::Open(open), Response::FrameGpu { sheet, ticket, css_width, css_height, grid, links, viewport, frame, .. }) => {
-            gpu::accept_sheet_gpu(id, open, sheet, ticket, css_width, css_height, grid, links, viewport, frame, &payload)
-        }
-        (State::Open(open), Response::FrameFailed { sheet, ticket, error, .. }) if sheet == open.sheet.index && ticket == open.sheet.ticket => {
-            open.sheet.asked = None;
-            eprintln!("office: sheet frame failed: {error}");
-            false
-        }
-        (_, other) => {
-            gpu::discard_orphan_gpu(&other);
-            false
-        }
-    }
-}
-
 pub fn snapshot(id: u64) -> Option<Snapshot> {
     REGISTRY.with_borrow(|r| {
         let doc = r.docs.get(&id)?;
         let mut snap = Snapshot { zoom: doc.zoom, width: doc.width, ..Snapshot::default() };
         match &doc.state {
             State::Open(open) => {
-                snap.pages = open.pages.clone();
-                snap.sheets = open.sheets.clone();
+                snap.pages.clone_from(&open.pages);
+                snap.sheets.clone_from(&open.sheets);
                 snap.active_sheet = open.sheet.index;
                 snap.failed_pages = open.bitmaps.iter().filter(|(_, s)| s.failed).map(|(i, _)| *i).collect();
-                snap.layout = open.sheet.layout.clone();
-                snap.frame = open.sheet.frame.clone();
+                snap.layout.clone_from(&open.sheet.layout);
+                snap.frame.clone_from(&open.sheet.frame);
                 snap.selection = open.sheet.grid.selection;
                 snap.read = open.sheet.grid.read().cloned();
                 snap.view = open.sheet.grid.view;
@@ -666,9 +462,20 @@ pub fn zoom(id: u64, f: impl FnOnce(f32) -> f32) -> bool {
 }
 
 pub fn redraw() {
-    let guard = WAKERS.lock();
-    if let Ok(all) = guard {
-        all.iter().for_each(|w| w());
+    let live: Vec<rune::Waker> = {
+        let mut all = WAKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut live = Vec::with_capacity(all.len());
+        all.retain(|weak| match weak.upgrade() {
+            Some(w) => {
+                live.push(w);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for w in live {
+        w();
     }
 }
 

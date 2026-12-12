@@ -6,7 +6,10 @@
 //! display it was on; `fit` turns it into where a launch opens it on the displays there are
 //! then.
 
-use rune::{Display, WindowPlacement};
+#![cfg(not(target_arch = "wasm32"))]
+
+use rune::Display;
+use rune::WindowPlacement;
 
 use super::store::Frame;
 
@@ -163,7 +166,6 @@ pub fn first(displays: &[Display]) -> Option<Frame> {
 
 /// Where a Settings window with nothing saved opens (980 x 720 points, centred on the primary
 /// display, matching Desktop's `openSettings`, `opencode#67759`).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn settings_default(displays: &[Display]) -> Option<Frame> {
     let primary = displays.iter().find(|d| d.primary).or(displays.first())?;
     let (w, h) = size_on(primary, SETTINGS_DEFAULT_SIZE);

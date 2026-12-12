@@ -21,7 +21,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use browser_extensions::manager::{ExtensionManager, StagedInstall};
 use browser_extensions::manifest::read_manifest;
 use browser_extensions::review::{InstallEffect, InstallEvent, InstallMachine};
-use browser_extensions::sources::PlatformDirs;
+use browser_extensions::sources::{PlatformDirs, cmp_name_icase};
 use browser_extensions::{
     CompatibilityLevel, ExtensionCompatibility, ExtensionSource, InstallFailure, ProfileExtension,
     StoredExtension,
@@ -33,7 +33,7 @@ use rune::time::Instant;
 use crate::App;
 
 /// Chrome version token advertised when requesting CRX3 updates from the Chrome Web Store / Edge Add-ons.
-pub const CHROME_STORE_VERSION: &str = "156.0.0.0";
+pub const CHROME_STORE_VERSION: &str = "158.0.0.0";
 
 /// How long a worker-verified extension list snapshot stays fresh before the next Settings visit
 /// triggers a non-blocking background directory-stamp check.
@@ -228,6 +228,13 @@ pub struct BrowserExtensionsRuntime {
     has_pending_apply: Arc<AtomicBool>,
 }
 
+impl BrowserExtensionsRuntime {
+    #[inline]
+    pub(super) fn has_pending_apply(&self) -> bool {
+        self.has_pending_apply.load(Ordering::Acquire)
+    }
+}
+
 pub static BROWSER_EXTENSIONS: Slot<BrowserExtensionsRuntime> = Slot::new();
 
 /// Resolves the production [`ExtensionManager`] anchored inside the per-user app data directory.
@@ -334,8 +341,14 @@ pub fn cached_ext_list(app: &App, stored: &[StoredExtension]) -> Vec<ProfileExte
     if should_spawn {
         schedule_startup_sync(app, stored.to_vec(), false, false);
     }
-    out.sort_by_key(|e| e.name.to_ascii_lowercase());
+    sort_profiles(&mut out);
     out
+}
+
+/// Sorts Settings › Browser extension rows by ASCII-case-folded name, then by unique extension
+/// id, with zero per-comparison `String` allocations.
+fn sort_profiles(profiles: &mut [ProfileExtension]) {
+    profiles.sort_unstable_by(|a, b| cmp_name_icase(&a.name, &b.name).then_with(|| a.id.cmp(&b.id)));
 }
 
 /// Schedules off-thread SHA-256 verification + manifest/icon description for `stored`.
@@ -403,7 +416,7 @@ fn run_verify_worker(
                 .iter()
                 .filter_map(|rec| mgr.describe(rec, changed_ids.contains(&rec.id), None))
                 .collect();
-            profiles.sort_by_key(|e| e.name.to_ascii_lowercase());
+            sort_profiles(&mut profiles);
 
             let mut inner = lock_cache(&cache);
             let profiles_changed = !had_verified || inner.profiles != profiles || inner.changed_ids != changed_ids;
@@ -411,7 +424,7 @@ fn run_verify_worker(
             inner.stored_fp = fp;
             inner.dir_stamps = stamps;
             inner.changed_ids = changed_ids;
-            inner.specs = specs.clone();
+            inner.specs.clone_from(&specs);
             inner.has_filters = has_filters;
             inner.profiles = profiles;
             inner.finish_pass(started_gen);

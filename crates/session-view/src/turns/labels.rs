@@ -14,9 +14,6 @@
 //!   the new car unrolls from `delay = 0.0` behind a `14 pt` linear edge locked to the gliding
 //!   neighbour's left edge — zero gap, zero doubling, zero renames.
 
-use std::cell::RefCell;
-use std::hash::{Hash, Hasher};
-
 use opencode_ui::inline::InlineSwap;
 use opencode_ui::roll::SLIDE;
 use rune::{Edge, Effect, El, Reveal, SpringPair, Transition, row, text};
@@ -318,22 +315,7 @@ fn more_chip(p: &Pal, count: usize) -> El {
     )
 }
 
-const SEEN_GROUPS_CAP: usize = 512;
-type SeenGroupsCache = crate::timeline::lru::SessionLru<(u64, usize), (), SEEN_GROUPS_CAP>;
-
-thread_local! {
-    /// Group keys already painted once, so initial mount lands at rest while subsequent train cars
-    /// and clauses reveal smoothly on live updates. Stored as hashed `(hash, len)` pairs in a
-    /// bounded 512-entry LRU (~24 KiB max, zero heap strings). Kept across thread rest so live
-    /// activity groups pausing past 10 s do not lose their leading-edge wipe reveal.
-    static SEEN_GROUPS: RefCell<SeenGroupsCache> = RefCell::new(crate::timeline::lru::SessionLru::new());
-}
-
-fn seen_group_key(key: &str) -> (u64, usize) {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut hasher);
-    (hasher.finish(), key.len())
-}
+use super::label_settle::{LabelMotion, hash_activity, hash_used_label, label_motion};
 
 fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail: bool, animate: bool) -> El {
     let (count_el, noun_text) = if let Some(count) = c.count {
@@ -342,10 +324,16 @@ fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail
         if num_str.parse::<usize>().is_ok() {
             // Settled (!live) or reduced-motion groups render plain text instead of `RollingText`
             // so their digits carry no `advance_in` or per-digit `clip_fade_linear` layers and
-            // stay `PaintKeep`-reusable across idle frames.
+            // stay `PaintKeep`-reusable across idle frames. `child_exit(Transition::none())`
+            // prevents settled `RollingText` wheel slots from ghost-fading over the static digit.
             let num_key = format!("odo-{group_key}-{}", c.id);
             let num = if !animate {
-                text(num_str.to_owned()).key(num_key).font(UI.features("\"tnum\"")).color(p.text).transition(Transition::none())
+                text(num_str.to_owned())
+                    .key(num_key)
+                    .font(UI.features("\"tnum\""))
+                    .color(p.text)
+                    .transition(Transition::none())
+                    .child_exit(Transition::none())
             } else {
                 crate::odometer::odometer(num_key, num_str.to_owned(), count as f64, UI, p.text)
             };
@@ -371,7 +359,12 @@ fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail
     if !noun_text.is_empty() {
         let noun_key = format!("noun-{group_key}-{}", c.id);
         let noun = if !animate {
-            text(noun_text.to_owned()).key(noun_key).font(UI).color(p.text).transition(Transition::none())
+            text(noun_text.to_owned())
+                .key(noun_key)
+                .font(UI)
+                .color(p.text)
+                .transition(Transition::none())
+                .child_exit(Transition::none())
         } else {
             InlineSwap::new(noun_key, noun_text, UI, p.text)
                 .extend(true)
@@ -455,8 +448,7 @@ fn render_car(
 /// self-verbed train cars gliding on one unified 0.30 s zero-bounce spring while `live`, and
 /// static `PaintKeep`-reusable text once the turn has settled.
 pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, session: &str, key: &str, a: &activity::Activity, live: bool) -> El {
-    let animate = live && s.smooth_timeline();
-    let seen_before = animate && SEEN_GROUPS.with_borrow_mut(|cache| cache.get_or_insert_with(seen_group_key(key), || ()).1);
+    let LabelMotion { animate, seen_before } = label_motion(s, key, live, || hash_activity(a));
 
     // Keep the single-line train-car strip bounded inside the trigger before the disclosure
     // chevron (`packages/session-ui/src/timeline-next/timeline-next.css:31-37`, `opencode#66821`).
@@ -524,18 +516,21 @@ pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, session: &str, key
 #[derive(Debug, PartialEq)]
 pub struct Label {
     pub count: Option<usize>,
-    pub title: String,
+    pub title: Box<str>,
     /// The words before the count, between it and the title, and after the title.
-    pub before: String,
-    pub between: String,
-    pub after: String,
+    pub before: Box<str>,
+    pub between: Box<str>,
+    pub after: Box<str>,
     /// The whole label, as its button names it.
-    pub text: String,
+    pub text: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Label>() <= 96);
 
 impl Label {
     pub fn text(&self) -> String {
-        self.text.clone()
+        self.text.to_string()
     }
 
     /// `ui.messagePart.tools.used` for `count` and `title`, cut where its count and title stand.
@@ -543,11 +538,25 @@ impl Label {
         let text = opencode_i18n::plural!("ui.messagePart.tools.used", count, tools = title);
         let at = text.find(&title).unwrap_or(text.len());
         let before = text[..at].trim();
-        let after = text.get(at + title.len()..).unwrap_or("").trim().to_owned();
+        let after: Box<str> = text.get(at + title.len()..).unwrap_or("").trim().into();
         let digits = count.to_string();
         match before.find(&digits) {
-            Some(n) => Label { count: Some(count), before: before[..n].trim().to_owned(), between: before[n + digits.len()..].trim().to_owned(), after, title, text },
-            None => Label { count: None, before: before.to_owned(), between: String::new(), after, title, text },
+            Some(n) => Label {
+                count: Some(count),
+                before: before[..n].trim().into(),
+                between: before[n + digits.len()..].trim().into(),
+                after,
+                title: title.into_boxed_str(),
+                text: text.into_boxed_str(),
+            },
+            None => Label {
+                count: None,
+                before: before.into(),
+                between: Box::default(),
+                after,
+                title: title.into_boxed_str(),
+                text: text.into_boxed_str(),
+            },
         }
     }
 
@@ -557,13 +566,20 @@ impl Label {
         match text.find(&digits) {
             Some(n) => Label {
                 count: Some(count),
-                before: text[..n].trim().to_owned(),
-                between: String::new(),
-                title: text[n + digits.len()..].trim().to_owned(),
-                after: String::new(),
-                text,
+                before: text[..n].trim().into(),
+                between: Box::default(),
+                title: text[n + digits.len()..].trim().into(),
+                after: Box::default(),
+                text: text.into_boxed_str(),
             },
-            None => Label { count: None, title: String::new(), before: text.clone(), between: String::new(), after: String::new(), text },
+            None => Label {
+                count: None,
+                title: Box::default(),
+                before: text.as_str().into(),
+                between: Box::default(),
+                after: Box::default(),
+                text: text.into_boxed_str(),
+            },
         }
     }
 }
@@ -583,17 +599,29 @@ pub fn label(steps: &[Step]) -> Label {
         return Label::used(thoughts, opencode_i18n::plural!("ui.messagePart.context.thought", thoughts));
     }
     let updates = opencode_i18n::t!("ui.messagePart.context.updates");
-    Label { count: None, title: String::new(), before: updates.into(), between: String::new(), after: String::new(), text: updates.into() }
+    Label {
+        count: None,
+        title: Box::default(),
+        before: updates.into(),
+        between: Box::default(),
+        after: Box::default(),
+        text: updates.into(),
+    }
 }
 
 /// "Used 2 Thoughts", "1 Notice", or "Updates" (`UsedTitle`).
 pub(super) fn used_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, l: &Label, live: bool) -> El {
-    let animate = live && s.smooth_timeline();
+    let animate = label_motion(s, key, live, || hash_used_label(l)).animate;
     let words = |key: &'static str, words: &str| (!words.is_empty()).then(|| text(words.to_owned()).key(key).font(UI).color(p.muted));
     let count = |n: usize| {
         let count_key = format!("odo-{key}-count");
         if !animate {
-            text(n.to_string()).key(count_key).font(UI.features("\"tnum\"")).color(p.text).transition(Transition::none())
+            text(n.to_string())
+                .key(count_key)
+                .font(UI.features("\"tnum\""))
+                .color(p.text)
+                .transition(Transition::none())
+                .child_exit(Transition::none())
         } else {
             crate::odometer::odometer(count_key, n.to_string(), n as f64, UI, p.text)
         }
@@ -602,6 +630,6 @@ pub(super) fn used_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, l: &Label, 
         .children(words("used", &l.before))
         .children(l.count.map(count))
         .children(words("between", &l.between))
-        .children((!l.title.is_empty()).then(|| text(l.title.clone()).key("title").font(UI).color(p.text).shrink().min_w(0.0).truncate_fade()))
+        .children((!l.title.is_empty()).then(|| text(l.title.to_string()).key("title").font(UI).color(p.text).shrink().min_w(0.0).truncate_fade()))
         .children(words("after", &l.after))
 }

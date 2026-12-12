@@ -20,8 +20,8 @@ fn mouse_event(x: f32, y: f32, mods: u8, held_buttons: u32) -> MouseEvent {
 impl EngineManager {
     pub(super) fn handle_msg(&mut self, msg: HostMsg) -> bool {
         match msg {
-            HostMsg::Hello { mach_service, prompts, extensions, download_save, tab_lifecycle, .. } => {
-                self.handle_hello(mach_service, prompts, extensions, download_save, tab_lifecycle);
+            HostMsg::Hello { mach_service, prompts, extensions, download_save, tab_lifecycle, software_frames, cpu_shm_version, .. } => {
+                self.handle_hello(mach_service, prompts, extensions, download_save, tab_lifecycle, software_frames, cpu_shm_version);
             }
             HostMsg::OpenTab {
                 tab_id, url, width_pt, height_pt, scale, focused, file_roots: _,
@@ -76,7 +76,7 @@ impl EngineManager {
                 self.dark = Some(dark);
                 for t in self.tabs.values() { self.send_color_scheme(&t.host, dark); }
             }
-            HostMsg::SetFrameRate { fps } => self.set_frame_rate(fps),
+            HostMsg::SetFrameRate { tab_id, fps } => self.set_frame_rate(tab_id, fps),
             HostMsg::Emulate { tab_id, device, scale } => {
                 if let Some(t) = self.tabs.get(&tab_id)
                     && self.contexts.is_tab_ready(tab_id)
@@ -174,8 +174,18 @@ impl EngineManager {
                     }
                 }
             }
-            HostMsg::SetInspect { tab_id, enabled } => self.handle_set_inspect(tab_id, enabled),
-            HostMsg::HighlightNode { tab_id, backend_node_id } => self.handle_highlight_node(tab_id, backend_node_id),
+            HostMsg::SetInspect { tab_id, enabled } => {
+                if enabled || self.is_tab_cdp_armed(tab_id) {
+                    self.handle_set_inspect(tab_id, enabled);
+                } else {
+                    let _ = self.out_tx.send(EngineMsg::InspectState { tab_id, active: false, picked: None });
+                }
+            }
+            HostMsg::HighlightNode { tab_id, backend_node_id } => {
+                if backend_node_id.is_some() || self.is_tab_cdp_armed(tab_id) {
+                    self.handle_highlight_node(tab_id, backend_node_id);
+                }
+            }
             HostMsg::CdpCall { tab_id, request_id, method, params, session_id } => {
                 self.ensure_tab_unfrozen(tab_id);
                 self.set_user_reclaimed(tab_id, false);
@@ -196,16 +206,38 @@ impl EngineManager {
                 self.handle_clear_site(tab_id, request_id);
             }
             #[cfg(target_os = "linux")]
-            HostMsg::FrameRead { tab_id, pool, frame_id } => {
+            HostMsg::FrameRead { tab_id, pool, frame_id, accepted } => {
                 if let Some(ring) = self.tabs.get(&tab_id).and_then(|t| t.frames.as_ref()) {
-                    let effects = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Read { pool, frame_id });
+                    let effects = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Read {
+                        pool,
+                        frame_id,
+                        accepted,
+                    });
                     self.run_frames(tab_id, effects);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            HostMsg::FrameRead { tab_id, accepted, .. } => {
+                if accepted && self.tabs.contains_key(&tab_id) {
+                    crate::handlers::note_macos_tab_accepted_frame(tab_id);
                 }
             }
             #[cfg(target_os = "linux")]
             HostMsg::DmabufFailed { reason } => self.frames_failed(crate::dmabuf_frames::Failure::Share(format!("the app: {reason}"))),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            HostMsg::DmabufFailed { .. } => {}
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             HostMsg::FrameRead { .. } | HostMsg::DmabufFailed { .. } => {}
+            HostMsg::CpuShmGrant { .. } => {}
+            HostMsg::CpuShmDeny { tab_id, request_id, .. } => {
+                self.handle_cpu_shm_deny(tab_id, request_id);
+            }
+            HostMsg::CpuShmAck { tab_id, generation, slot, seq, accepted, need_keyframe } => {
+                self.handle_cpu_shm_ack(tab_id, generation, slot, seq, accepted, need_keyframe);
+            }
+            HostMsg::CpuShmReset { tab_id, generation } => {
+                self.handle_cpu_shm_reset(tab_id, generation);
+            }
             HostMsg::AnswerDialog { tab_id, id, accept, text } => {
                 if let Some(t) = self.tabs.get(&tab_id) { t.prompts.answer_dialog(id, accept, &text); }
             }
@@ -258,7 +290,18 @@ impl EngineManager {
                     let _ = self.out_tx.send(EngineMsg::DownloadOnlyTab { tab_id });
                 }
             }
-            HostMsg::SetAgentDriven { tab_id, agent_driven } => self.handle_set_agent_driven(tab_id, agent_driven),
+            HostMsg::SetAgentDriven { tab_id, agent_driven } => {
+                if agent_driven || self.is_tab_cdp_armed(tab_id) {
+                    self.handle_set_agent_driven(tab_id, agent_driven);
+                } else if let Some(t) = self.tabs.get(&tab_id) {
+                    t.prompts.agent_driven.store(false, Ordering::Release);
+                    t.prompts.user_reclaimed.store(false, Ordering::Release);
+                    t.snap.lock().unwrap().agent_driven = false;
+                    if let Some(ext) = &mut self.extensions {
+                        ext.set_tab_agent_driven(tab_id, false);
+                    }
+                }
+            }
             HostMsg::TypedCdpCall { tab_id, request_id, method, params, session_id, frame_id } => {
                 self.ensure_tab_unfrozen(tab_id);
                 self.set_user_reclaimed(tab_id, false);
@@ -328,9 +371,10 @@ impl EngineManager {
             }
             HostMsg::Shutdown => {
                 self.permissions.shutdown();
+                crate::input_fps::clear_all();
                 let drained: Vec<_> = self.tabs.drain().collect();
-                for (tab_id, t) in drained {
-                    self.teardown_tab_handles(tab_id, &t);
+                for (tab_id, mut t) in drained {
+                    self.teardown_tab_handles(tab_id, &mut t, false);
                 }
                 self.downloads.close_all();
                 self.previews.cancel_all_proxies();

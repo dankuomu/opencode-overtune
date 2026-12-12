@@ -103,21 +103,22 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
             super::poll::note_surface_drawn(tab.id);
             let bars = super::prompts::view_bars(s, p, tab.id);
             let modal = super::prompts::view_modal(s, p, tab.id);
+            let zoom = s.effective_zoom();
             let ext_popup = s
                 .workspace_panes
                 .browser
                 .host
                 .popup_surface_el(
                     "browser-ext-popup",
-                    scale / *s.zoom,
-                    *s.zoom,
+                    scale / zoom,
+                    zoom,
                     |app: &mut App| &mut app.workspace_panes.browser.host,
                 )
                 .map(|surface| {
                     // Canonical concentric `popover::MENU` floating surface (`inset 2 + row 4 = 6 pt`);
                     // the clip goes on the inner column so the outer floating shadow is never clipped.
                     let popup_ime = s.workspace_panes.browser.host.popup_focused().then(|| {
-                        let (x, y, w, h) = s.workspace_panes.browser.host.popup_ime_rect(*s.zoom);
+                        let (x, y, w, h) = s.workspace_panes.browser.host.popup_ime_rect(zoom);
                         el().key("browser-ext-popup-ime")
                             .absolute(x, y)
                             .size(w, h)
@@ -159,7 +160,15 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                         tx.live_only();
                     }
                 })
-                .child(s.workspace_panes.browser.host.surface_el("browser-surface", tab.id, scale / *s.zoom, *s.zoom, |app: &mut App| &mut app.workspace_panes.browser.host, App::focus_browser_page))
+                .child(s.workspace_panes.browser.host.surface_el_with_read(
+                    "browser-surface",
+                    tab.id,
+                    scale / zoom,
+                    zoom,
+                    |app: &App| &rune::Tracked::untracked(&app.workspace_panes.browser).host,
+                    |app: &mut App| &mut app.workspace_panes.browser.host,
+                    App::focus_browser_page,
+                ))
                 .children(ext_popup)
                 .children(comment_overlay)
                 .children(modal);
@@ -180,7 +189,8 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
 fn set_browser_pane_size(app: &mut App, w: f32, h: f32) {
     const CAP: usize = 32;
     thread_local! {
-        static LAST: std::cell::RefCell<Vec<((u64, usize), (u32, u32))>> = const { std::cell::RefCell::new(Vec::new()) };
+        static LAST: std::cell::RefCell<std::collections::VecDeque<((u64, usize), (u32, u32))>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     }
     let key = {
         let b = rune::Tracked::untracked(&app.workspace_panes.browser);
@@ -200,9 +210,9 @@ fn set_browser_pane_size(app: &mut App, w: f32, h: f32) {
             *v = bits;
         } else {
             if entries.len() >= CAP {
-                entries.remove(0);
+                entries.pop_front();
             }
-            entries.push((key, bits));
+            entries.push_back((key, bits));
         }
     });
 }

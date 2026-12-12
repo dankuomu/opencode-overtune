@@ -19,13 +19,14 @@ use std::sync::{Arc, Mutex};
 
 use opencode_plugin_runtime::js::{Completer, Data, map};
 use rune::Tx;
+use rune::render::residency::LayerSurfacePools;
 use rune_perf_monitor::{CaptureExport, ExportMeta};
 
 use crate::{App, Route};
 
 use super::breakdown;
 
-use super::{PERF, PanelMode, WindowPerf, process};
+use super::{CapturedMaintenance, PERF, PanelMode, WindowPerf, process, residency};
 
 /// Explicit per-window export job state machine (at most one export in flight per window).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,11 +95,19 @@ impl Drop for ExportResetGuard {
     }
 }
 
+/// Completed trace export payload: display filename plus the saved local file path on native
+/// targets so the completion toast can offer an on-demand "Copy file" clipboard action.
+pub(super) struct SavedExport {
+    filename: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    path: std::path::PathBuf,
+}
+
 /// Lock-free completion signal delivering native off-thread export results back to `poll()`.
 #[derive(Clone, Default)]
 pub(super) struct NativeExportSlot {
     ready: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Result<String, String>>>>,
+    result: Arc<Mutex<Option<Result<SavedExport, String>>>>,
 }
 
 impl NativeExportSlot {
@@ -108,12 +117,12 @@ impl NativeExportSlot {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn store(&self, res: Result<String, String>) {
+    fn store(&self, res: Result<SavedExport, String>) {
         *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
         self.ready.store(true, Ordering::Release);
     }
 
-    pub(super) fn take(&self) -> Option<Result<String, String>> {
+    pub(super) fn take(&self) -> Option<Result<SavedExport, String>> {
         if !self.ready.swap(false, Ordering::AcqRel) {
             return None;
         }
@@ -189,7 +198,7 @@ fn build_meta(app: &App, slot: &WindowPerf) -> ExportMeta {
     let server_count = u16::try_from(crate::servers::runtime::listed().len()).unwrap_or(u16::MAX);
 
     ExportMeta {
-        app: "opencode-rune",
+        app: if channel == "prod" { "opencode" } else { "opencode-rune" },
         app_version: crate::updater::build_version(),
         channel,
         os: std::env::consts::OS,
@@ -213,11 +222,21 @@ fn build_meta(app: &App, slot: &WindowPerf) -> ExportMeta {
 struct ExportBundle {
     capture: CaptureExport,
     diagnostics: breakdown::ExportDiagnostics,
+    /// Opt-in plugin dep-stamp aggregates (`"pluginDepStamps"`); `None` unless the collector is on.
+    dep_stamps: Option<crate::plugin_host::ui::dep_stamps::Report>,
+    /// `memory.residency.layerPools` from the same `ResidencySample` as `memory.residency`;
+    /// `None` (field left out) when that sample carried no breakdown.
+    layer_pools: Option<LayerSurfacePools>,
+    /// Bracketed 5-minute `SweepMode::Maintenance` / Windows `SegmentHeap` compaction delta,
+    /// projected onto this capture's monitor/sample epoch.
+    maintenance_reclaim: Option<process::MaintenanceReclaimExport>,
 }
 
 fn write_bundle_json(bundle: &ExportBundle, out: &mut impl std::io::Write) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4_096 + bundle.capture.frame_count().saturating_mul(96));
     bundle.capture.write_json(&mut buf)?;
+    process::splice_maintenance_reclaim(&mut buf, bundle.maintenance_reclaim);
+    residency::splice_layer_pools(&mut buf, bundle.layer_pools.as_ref());
     // `CaptureExport::write_json` closes the root JSON object with `\n}\n`; splice top-level
     // `"diagnostics"` right before the closing brace without touching `memory.breakdown` sums.
     let close_idx = buf
@@ -232,6 +251,10 @@ fn write_bundle_json(bundle: &ExportBundle, out: &mut impl std::io::Write) -> st
         out.write_all(&buf[..prefix_end])?;
         out.write_all(b",\n  \"diagnostics\": ")?;
         bundle.diagnostics.write_json(out)?;
+        if let Some(dep_stamps) = &bundle.dep_stamps {
+            out.write_all(b",\n  \"pluginDepStamps\": ")?;
+            dep_stamps.write_json(out)?;
+        }
         out.write_all(b"\n}\n")
     } else {
         out.write_all(&buf)
@@ -264,7 +287,31 @@ fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, ExportBundle)
     let stem = filename_stem(*app.now_ms);
     let meta = build_meta(app, slot);
     let now = rune::time::now();
-    let capture = process::with_feed(|shared| slot.state.capture_export_at(now, meta, &shared.feed));
+    let freeze_limit = slot.frozen_at.get();
+    let (capture, live_maint, first_sample_at) = process::with_feed(|shared| {
+        (
+            slot.state.capture_export_at(now, meta, &shared.feed),
+            shared.latest_maintenance_reclaim(),
+            shared
+                .feed
+                .history()
+                .export_samples()
+                .find(|s| freeze_limit.is_none_or(|at| s.at <= at))
+                .map(|s| s.at),
+        )
+    });
+    let live_origin = slot.monitor_epoch.get().or(first_sample_at);
+    let maintenance_reclaim = match slot.captured_maintenance {
+        CapturedMaintenance::Frozen { reclaim, origin } => {
+            reclaim.map(|r| process::project_maintenance_export(r, origin))
+        }
+        CapturedMaintenance::Live if slot.state.is_frozen() => live_maint
+            .filter(|r| freeze_limit.is_none_or(|at| r.at <= at))
+            .map(|r| process::project_maintenance_export(r, live_origin)),
+        CapturedMaintenance::Live => {
+            live_maint.map(|r| process::project_maintenance_export(r, live_origin))
+        }
+    };
     if capture.frame_count() == 0 {
         return Err("No captured frames to export yet".to_owned());
     }
@@ -272,13 +319,31 @@ fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, ExportBundle)
     // stay frozen). No frame draws synchronously inside `prepare_capture`, so `memory.residency`
     // attaches the freeze-time snapshot or the window host's latest published snapshot, keeping
     // logical GPU bytes strictly separate from `heapLive`.
-    let report = breakdown::collect(app, now);
+    let has_rune_rewind = capture
+        .memory_breakdown()
+        .iter()
+        .any(|&(name, bytes)| name == "rune.runtime.rewind" && bytes > 0);
+    let mut report = breakdown::collect(app, now, has_rune_rewind);
+    report.diagnostics.pose_scroll = slot.pose_telemetry.snapshot(slot.state.is_frozen());
+    report.diagnostics.timeline_veto = slot.timeline_veto.snapshot(slot.state.is_frozen());
     let capture = capture.with_memory_breakdown(report.rows);
-    let capture = match breakdown::collect_residency(app, slot.frozen_residency, slot.state.is_frozen()) {
-        Some(res) => capture.with_residency(res),
+    // `memory.residency` owners and `memory.residency.layerPools` come from one captured pair.
+    let sample = breakdown::collect_residency(app, slot.frozen_residency.as_deref(), slot.state.is_frozen());
+    let capture = match sample {
+        Some(res) => capture.with_residency(res.residency()),
         None => capture,
     };
-    Ok((guard, stem, ExportBundle { capture, diagnostics: report.diagnostics }))
+    let layer_pools = sample.and_then(|s| s.layer_pools());
+    let (memo_hits, renders) = super::plugin_cache_counts(app);
+    let dep_stamps = crate::plugin_host::ui::dep_stamps::report(renders, memo_hits);
+    let bundle = ExportBundle {
+        capture,
+        diagnostics: report.diagnostics,
+        dep_stamps,
+        layer_pools,
+        maintenance_reclaim,
+    };
+    Ok((guard, stem, bundle))
 }
 
 /// Starts a per-window JSON trace export for the native `PerfPanel` button (`PerfAction::ExportTrace`).
@@ -300,6 +365,7 @@ pub(super) fn start_native_export(app: &mut App, tx: &mut Tx) {
             Err("Could not serialize performance trace".to_owned())
         } else {
             opencode_kit::client::save_download(&filename, &json)
+                .map(|filename| SavedExport { filename })
         };
         drop(guard);
         show_export_toast(app, saved);
@@ -331,15 +397,24 @@ pub(super) fn start_native_export(app: &mut App, tx: &mut Tx) {
 }
 
 /// Surfaces a save/error toast matching the prior `plugins/perf/init.js` export feedback copy.
-pub(super) fn show_export_toast(app: &mut App, res: Result<String, String>) {
+/// On native builds, attaches a "Copy file" button so the exported `.json` file can be copied to
+/// the OS clipboard on click without copying automatically.
+pub(super) fn show_export_toast(app: &mut App, res: Result<SavedExport, String>) {
     match res {
-        Ok(path) => {
-            let trimmed = path.trim();
+        Ok(saved) => {
+            let trimmed = saved.filename.trim();
             let file = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
             if file.is_empty() {
                 crate::status_toast::fail(app, "Export failed", "Could not export trace");
             } else {
-                crate::status_toast::say(app, format!("Saved {file}"), "");
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    crate::status_toast::say_copy_file(app, format!("Saved {file}"), saved.path);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    crate::status_toast::say(app, format!("Saved {file}"), "");
+                }
             }
         }
         Err(msg) => {
@@ -381,7 +456,8 @@ pub fn start_export(app: &App, done: Completer) {
             return;
         };
         crate::plugin_host::tasks::run(move || {
-            let saved = write_capture_unique(&downloads, &stem, &capture);
+            let saved =
+                write_capture_unique(&downloads, &stem, &capture).map(|saved| saved.filename);
             drop(guard);
             done.complete(result_map(saved));
         });
@@ -409,7 +485,7 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+            std::fs::remove_file(path).ok();
         }
     }
 }
@@ -456,7 +532,7 @@ fn write_capture_direct(
     dir: &std::path::Path,
     stem: &str,
     capture: &ExportBundle,
-) -> Result<String, String> {
+) -> Result<SavedExport, String> {
     use std::fs::OpenOptions;
     use std::io::ErrorKind;
 
@@ -465,11 +541,14 @@ fn write_capture_direct(
         let candidate = dir.join(&filename);
         match OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(file) => {
-                let mut guard = TempFileGuard::new(candidate);
+                let mut guard = TempFileGuard::new(candidate.clone());
                 write_capture_to_file(file, capture)
                     .map_err(|e| format!("Failed to write {filename}: {e}"))?;
                 guard.disarm();
-                return Ok(filename);
+                return Ok(SavedExport {
+                    filename,
+                    path: candidate,
+                });
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Failed to create {filename}: {e}")),
@@ -485,7 +564,7 @@ fn write_capture_unique(
     dir: &std::path::Path,
     stem: &str,
     capture: &ExportBundle,
-) -> Result<String, String> {
+) -> Result<SavedExport, String> {
     use std::io::ErrorKind;
 
     std::fs::create_dir_all(dir)
@@ -501,7 +580,12 @@ fn write_capture_unique(
         let filename = if n == 1 { format!("{stem}.json") } else { format!("{stem}-{n}.json") };
         let candidate = dir.join(&filename);
         match std::fs::hard_link(&tmp_path, &candidate) {
-            Ok(()) => return Ok(filename),
+            Ok(()) => {
+                return Ok(SavedExport {
+                    filename,
+                    path: candidate,
+                });
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) if is_hard_link_unsupported(&e) => {
                 drop(_tmp_guard);

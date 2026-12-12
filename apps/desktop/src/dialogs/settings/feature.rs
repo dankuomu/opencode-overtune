@@ -76,12 +76,56 @@ impl App {
         }
     }
 
+    pub fn set_disable_local_server(&mut self, disabled: bool, tx: &mut Tx) {
+        if !crate::servers::has_local_server_slot() {
+            return;
+        }
+        if !disabled && crate::servers::local_server_forced_disabled() {
+            return;
+        }
+        tx.instant();
+        self.change_settings(|x| x.disable_local_server = disabled);
+        self.apply_local_server_disabled(disabled, tx);
+    }
+
+    pub(crate) fn apply_local_server_disabled(&mut self, disabled: bool, tx: &mut Tx) {
+        crate::servers::sync_local_server_disabled(disabled, self.persists());
+        if crate::servers::local_server_disabled() {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::servers::sidecar::disable();
+            crate::servers::runtime::clear_sidecar();
+            crate::launch::clear_sidecar(self);
+            self.leave_hidden_server(tx);
+            if self.kernel.slots.get(&SETTINGS_PAGES).server.key.is_sidecar()
+                && let Some(next_key) = crate::servers::registry::visible(self).into_iter().next().map(|e| e.key())
+            {
+                self.kernel.slots.get_mut(&SETTINGS_PAGES).server.key = next_key;
+            }
+        } else {
+            if crate::servers::runtime::own_server().is_none() {
+                crate::servers::runtime::set_sidecar(&crate::launch::initial_server());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::servers::sidecar::start();
+                if let Some(wake) = (*self.waker).clone() {
+                    crate::servers::sidecar::register_wake(wake);
+                }
+            }
+        }
+        tx.wake_after(std::time::Duration::ZERO);
+    }
+
     pub fn settings_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         settings_key(self, ev, tx)
     }
 
     pub fn toggle_settings(&mut self, tx: &mut Tx) {
+        let was_open = self.settings_open();
         toggle_settings(self, tx);
+        if was_open && !self.settings_open() && self.window.focused {
+            crate::notifications::seen_routed(self);
+        }
     }
 
     pub fn zoom_by(&mut self, dir: i32, tx: &mut Tx) {
@@ -140,6 +184,7 @@ impl App {
     }
 
     /// Initializes a freshly opened dedicated Settings window at `(page, server)`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_settings_window_target(&mut self, page: pages::Page, server: opencode_kit::servers::ServerKey) {
         self.kernel.slots.get_mut(&SETTINGS_PAGES).server.key = server;
         self.open_settings_at(page);
@@ -292,5 +337,22 @@ impl Feature<App> for SettingsFeature {
         builder.schedule(stage::REACT_STATUS, "settings.secrets", |s, _, tx| pages::secrets::poll(s, tx));
         // Precaution: shares `SETTINGS_PAGES.project` with `settings.project`.
         builder.schedule(stage::REACT_STATUS, "settings.projects", |s, _, _| pages::projects::poll(s)).after("settings.project");
+        #[cfg(target_arch = "wasm32")]
+        {
+            builder.add_setup("settings.themes_waker", |_, w| {
+                opencode_ui::themes::register_waker(w);
+            });
+            builder.schedule(stage::REACT_STATUS, "settings.themes_catalog", |_, _, tx| {
+                thread_local! {
+                    static SEEN_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                }
+                let generation = opencode_ui::themes::generation();
+                if SEEN_GENERATION.replace(generation) != generation {
+                    tx.instant();
+                    return true;
+                }
+                false
+            });
+        }
     }
 }

@@ -1,3 +1,4 @@
+use opencode_kit::model::SessionInfo;
 use rune::Tx;
 use serde_json::Value;
 
@@ -32,26 +33,58 @@ fn extend_unique(order: &mut Vec<String>, items: impl IntoIterator<Item = String
 
 impl App {
     pub(crate) fn save_tabs(&mut self) {
-        // Keep titles fresh for sessions outside the loaded list next launch.
+        // Keep titles fresh for sessions outside the loaded list next launch without bumping
+        // `Tracked::version(&self.tabs)` when nothing actually changed.
         let here = crate::servers::runtime::active(self).clone();
-        for t in self.tabs.iter_mut().filter(|t| t.kind == TabKind::Session && t.server == here) {
-            if let Some(s) = self.sessions.iter().find(|s| s.id == t.id) {
-                t.title = s.title.to_string();
-                t.directory = s.directory.clone();
+        let sessions = rune::Tracked::untracked(&self.sessions);
+        let has_here_tab = rune::Tracked::untracked(&self.tabs)
+            .iter()
+            .any(|t| t.kind == TabKind::Session && t.server == here);
+        if has_here_tab && !sessions.is_empty() {
+            let by_id: rustc_hash::FxHashMap<&str, (&str, &str)> = sessions
+                .iter()
+                .map(|s| (s.id.as_str(), (&*s.title, s.directory.as_str())))
+                .collect();
+            let any_stale = rune::Tracked::untracked(&self.tabs)
+                .iter()
+                .filter(|t| t.kind == TabKind::Session && t.server == here)
+                .any(|t| {
+                    by_id.get(t.id.as_str()).is_some_and(|&(title, dir)| {
+                        title != t.title.as_str() || dir != t.directory.as_str()
+                    })
+                });
+            if any_stale {
+                for t in self
+                    .tabs
+                    .iter_mut()
+                    .filter(|t| t.kind == TabKind::Session && t.server == here)
+                {
+                    if let Some(&(title, dir)) = by_id.get(t.id.as_str()) {
+                        if t.title.as_str() != title {
+                            title.clone_into(&mut t.title);
+                        }
+                        if t.directory.as_str() != dir {
+                            dir.clone_into(&mut t.directory);
+                        }
+                    }
+                }
             }
         }
         if self.persists() {
             // The mixed list and what `tabs.info` keeps of each, as Desktop's window file has them.
-            let (mut list, info): (Vec<_>, serde_json::Map<String, Value>) = self.tabs.iter().map(Tab::to_doc).fold((Vec::new(), serde_json::Map::new()), |(mut list, mut info), (tab, i)| {
-                if !i.is_empty() {
-                    info.insert(tab.key().encode(), i.to_json());
-                }
-                list.push(tab.to_json());
-                (list, info)
-            });
-            list.extend(self.kernel.slots.get(&crate::restore::RESTORE).unread_tabs.iter().cloned());
-            crate::windows::store::save(&self.window, "tabs", &Value::Array(list));
-            crate::windows::store::save(&self.window, "tabs.info", &Value::Object(info));
+            let (mut list, info): (Vec<_>, serde_json::Map<String, Value>) = rune::Tracked::untracked(&self.tabs)
+                .iter()
+                .map(Tab::to_doc)
+                .fold((Vec::new(), serde_json::Map::new()), |(mut list, mut info), (tab, i)| {
+                    if !i.is_empty() {
+                        info.insert(tab.key().encode(), i.to_json());
+                    }
+                    list.push(tab.to_json());
+                    (list, info)
+                });
+            list.extend(self.kernel.slots.untracked(&crate::restore::RESTORE).unread_tabs.iter().cloned());
+            crate::windows::store::save_owned(&self.window, "tabs", Value::Array(list));
+            crate::windows::store::save_owned(&self.window, "tabs.info", Value::Object(info));
         }
     }
 
@@ -60,17 +93,34 @@ impl App {
     /// saved only when the tabs themselves changed).
     pub(crate) fn note_tab_titles(&mut self) {
         let here = crate::servers::runtime::active(self).clone();
-        let stale = self.tabs.iter().filter(|t| t.kind == TabKind::Session && t.server == here).any(|t| {
-            self.sessions.iter().find(|s| s.id == t.id).is_some_and(|s| &*s.title != t.title.as_str() || s.directory != t.directory)
-        });
+        let tabs = rune::Tracked::untracked(&self.tabs);
+        let sessions = rune::Tracked::untracked(&self.sessions);
+        let has_here = tabs.iter().any(|t| t.kind == TabKind::Session && t.server == here);
+        let stale = if has_here && !sessions.is_empty() {
+            let by_id: rustc_hash::FxHashMap<&str, (&str, &str)> = sessions
+                .iter()
+                .map(|s| (s.id.as_str(), (&*s.title, s.directory.as_str())))
+                .collect();
+            tabs.iter()
+                .filter(|t| t.kind == TabKind::Session && t.server == here)
+                .any(|t| {
+                    by_id.get(t.id.as_str()).is_some_and(|&(title, dir)| {
+                        title != t.title.as_str() || dir != t.directory.as_str()
+                    })
+                })
+        } else {
+            false
+        };
         if stale {
             self.save_tabs();
         }
     }
 
-    /// Whether `tab` belongs to a visible (non-hidden) server (`tabs.visible`, `opencode#67520`).
+    /// Whether `tab` belongs to an active, visible (non-hidden, non-disabled) server
+    /// (`tabs.visible`, `opencode#67520`).
     pub(crate) fn tab_visible(&self, tab: &Tab) -> bool {
-        !crate::servers::registry::is_hidden(self, &tab.server)
+        !(tab.server.is_sidecar() && crate::servers::local_server_disabled())
+            && !crate::servers::registry::is_hidden(self, &tab.server)
     }
 
     /// Updates server visibility and immediately leaves any session/draft/preview on a hidden
@@ -85,13 +135,17 @@ impl App {
         }
     }
 
-    /// Leaves any preview, session route, or draft route belonging to a hidden server.
+    /// Leaves any preview, session route, or draft route belonging to a hidden or disabled server.
     pub(crate) fn leave_hidden_server(&mut self, tx: &mut Tx) {
+        let excluded = |s: &App, key: &opencode_kit::servers::ServerKey| {
+            (key.is_sidecar() && crate::servers::local_server_disabled())
+                || crate::servers::registry::is_hidden(s, key)
+        };
         if self.previewed_tab().and_then(|uid| self.tab(uid)).is_some_and(|t| !self.tab_visible(t)) {
             self.clear_preview(tx);
         }
         let hidden_route = match &*self.route {
-            Route::Session { server, .. } => crate::servers::registry::is_hidden(self, server),
+            Route::Session { server, .. } => excluded(self, server),
             Route::Draft(id) => self.tabs.iter().any(|t| t.is_draft() && t.id == *id && !self.tab_visible(t)),
             Route::Home | Route::Automations => false,
         };
@@ -108,7 +162,7 @@ impl App {
             }
         }
         let active = crate::servers::runtime::active(self).clone();
-        if crate::servers::registry::is_hidden(self, &active)
+        if excluded(self, &active)
             && let Some(first) = crate::servers::registry::visible(self).first()
         {
             crate::servers::runtime::switch(self, &first.key());
@@ -166,6 +220,15 @@ impl App {
         }
     }
 
+    /// A sidebar session row's mark (`ProjectSessionRow`, `opencode#69978`): roots count their
+    /// whole family, while subagents spin only for their own work.
+    pub(crate) fn session_row_status(&self, session: &SessionInfo) -> Option<TabStatus> {
+        if session.parent.is_none() {
+            return self.tab_status(&session.id);
+        }
+        self.status_from_marks(&session.id, self.marks_scoped(&session.id, false))
+    }
+
     /// Tab `t`'s mark: on a server the window isn't working against, as of when it last did.
     pub fn tab_status_of(&self, t: &Tab) -> Option<TabStatus> {
         if t.server != *crate::servers::runtime::active(self) {
@@ -176,7 +239,10 @@ impl App {
 
     /// Session `id`'s mark on the server the window works against.
     pub(super) fn status_here(&self, id: &str) -> Option<TabStatus> {
-        let marks = self.marks(id);
+        self.status_from_marks(id, self.marks(id))
+    }
+
+    fn status_from_marks(&self, id: &str, marks: crate::session::meta::status::Marks) -> Option<TabStatus> {
         if marks.busy {
             return Some(TabStatus::Busy);
         }
@@ -240,8 +306,7 @@ impl App {
                 .kernel
                 .slots
                 .get_mut(&crate::panels::SIDE)
-                .edge_flight
-                .step(crate::panels::EdgeFlightEvent::Started { now: *self.clock })
+                .step_edge_flight(crate::panels::EdgeFlightEvent::Started { now: *self.clock })
         {
             tx.wake_after(after);
         }
@@ -280,15 +345,19 @@ impl App {
             _ => None,
         };
         if let Some(tab) = open {
-            tab.directory = dir.clone();
+            tab.directory.clone_from(&dir);
             self.save_tabs();
         }
         *self.default_dir = dir;
     }
 
     /// Whether the active layout lists sessions rather than open tabs, surfacing drafts in a
-    /// dedicated Drafts section (`Inbox`, `Organize::Recent`, and `Consolidated` + `List`).
+    /// dedicated Drafts section (`Inbox`, `Organize::Recent`, `Consolidated` + `List`, and New
+    /// navigation's `Sessions` mode).
     pub(crate) fn uses_drafts_section(&self) -> bool {
+        if self.settings.new_navigation_enabled() {
+            return self.settings.new_navigation.mode == crate::settings::new_navigation::NavMode::Sessions;
+        }
         match self.tab_layout() {
             crate::layout_state::TabLayout::Inbox => true,
             crate::layout_state::TabLayout::Vertical => match self.settings.sidebar_organize.effective() {
@@ -302,9 +371,7 @@ impl App {
 
     fn dispose_empty_draft_state(&mut self, id: String) {
         self.forget_draft_history(&id);
-        let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
-        r.drafts.remove(&id);
-        r.parked.remove(&id);
+        self.kernel.slots.get_mut(&crate::restore::RESTORE).clear_draft_memory(&id);
         self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(id, session_view::composer::mode::Mode::Normal);
     }
 
@@ -337,7 +404,7 @@ impl App {
             self.prune_empty_drafts(current_empty.as_deref());
             if let Some(id) = current_empty {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.is_draft() && t.id == id) && tab.directory != dir {
-                    tab.directory = dir.clone();
+                    tab.directory.clone_from(&dir);
                     self.forget_new_worktree();
                 }
                 return Some(id);
@@ -365,7 +432,13 @@ impl App {
     /// Shows tab `key` (`tab_at`): a session tab opens its session, a draft tab its new-session
     /// page.
     pub fn select_tab(&mut self, key: &str, tx: &mut Tx) {
-        self.select_tab_mode(key, crate::session::meta::open::OpenMode::Immediate, tx);
+        let perf_spans = crate::shell::perf::active_span_handle(self);
+        crate::shell::perf::spans::record_opt(
+            perf_spans.as_ref(),
+            crate::shell::perf::spans::INPUT_ACTION,
+            Some("tabs.select"),
+            || self.select_tab_mode(key, crate::session::meta::open::OpenMode::Immediate, tx),
+        );
     }
 
     pub(crate) fn select_tab_mode(&mut self, key: &str, mode: crate::session::meta::open::OpenMode, tx: &mut Tx) {
@@ -375,7 +448,7 @@ impl App {
         crate::tabs::strip_motion::cancel_user_close(self, &tab.uid());
         let changing = self.current_tab().as_deref() != Some(tab.uid().as_str());
         if changing && tab.server != *crate::servers::runtime::active(self) {
-            crate::shell::memory_reclaim::on_tab_switched(self, None);
+            crate::shell::memory_reclaim::on_tab_switched(self, None, tx);
         }
         // The window works against the tab's server from here on (`servers::runtime`).
         crate::servers::runtime::switch(self, &tab.server);
@@ -390,7 +463,7 @@ impl App {
         crate::session::meta::open::cancel_pending_side_effects(self, tx);
         let _ = self.show_draft();
         if changing {
-            crate::shell::memory_reclaim::on_tab_switched(self, None);
+            crate::shell::memory_reclaim::on_tab_switched(self, None, tx);
         }
         if !crate::auto_focus_composer(tx) {
             if rune::Tracked::untracked(&self.composer).focused { self.composer.focused = false; }
@@ -416,6 +489,7 @@ impl App {
         } else {
             self.tabs[idx] = Tab::session(id, "", directory);
         }
+        self.promote_draft_blobs(&draft, id);
         self.forget_draft_history(&draft);
         self.save_tabs();
         Some(draft)
@@ -479,14 +553,19 @@ impl App {
                 }
             }
         }
+        let mut any_closed_session = false;
         for (server, id) in closed_sessions {
-            crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, shown);
+            any_closed_session = true;
+            crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, shown, tx);
             let still_open = self.tabs.iter().any(|t| !t.is_draft() && t.id == id)
                 || matches!(&*self.route, Route::Session { id: rid, .. } if rid == &id);
             if !still_open {
                 self.leave_session_queue_edit(&id);
                 self.hibernate_browser_tabs_for_session(&id);
             }
+        }
+        if !any_closed_session {
+            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
         }
         self.save_tabs();
     }
@@ -607,7 +686,7 @@ impl App {
         match &*self.route {
             Route::Draft(id) => self.tabs.iter().find(|t| t.id == *id).map(Tab::uid),
             Route::Session { id, server } => {
-                let root = self.root_of(id);
+                let root = crate::session_state::tab_root_of(self, server, id);
                 self.tabs.iter().find(|t| t.id == root && !t.is_draft() && t.server == *server).map(Tab::uid)
             }
             Route::Home | Route::Automations => None,
@@ -701,7 +780,7 @@ impl App {
             NavSurface::Customize => {
                 let show_sub = self.project_state.customize.show.subagents
                     && server == crate::servers::runtime::active(self)
-                    && self.session(id).is_some_and(|i| i.parent.is_some() && i.archived.is_none() && !crate::view::is_automation(&i.title));
+                    && self.session(id).is_some_and(|i| i.parent.is_some() && !i.is_archived() && !crate::view::is_automation(&i.title));
                 if show_sub { id.as_str() } else { self.root_of(id) }
             }
             NavSurface::NewNavSessions if self.settings.new_navigation.subagents && !self.session(id).is_some_and(|i| crate::view::is_automation(&i.title)) => id.as_str(),

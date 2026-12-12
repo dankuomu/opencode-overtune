@@ -19,16 +19,81 @@ use serde_json::Value;
 
 use crate::frame::{self, TabSurface};
 use crate::installer::EngineStatus;
-#[cfg(all(feature = "engine", target_os = "macos"))]
-use crate::mach_pipe::MachReceiver;
+#[cfg(not(feature = "engine"))]
+use crate::machine::EngineEffect;
 #[cfg(feature = "engine")]
 use crate::machine::UpdateCheck;
-use crate::machine::{EngineCaps, EngineEffect, EngineEvent, SharedEngine};
+use crate::machine::{EngineCaps, EngineEvent, EngineProbe, SharedEngine};
 use crate::protocol::{
     ContextKind, CursorKind, DownloadFile, DownloadSaveRequest, EngineMsg, HostMsg,
     PageContextMenu, PickedElement, PreviewKindTag, PreviewSpec, RemoteProxyConfig,
 };
 use crate::site_zoom::SiteZoom;
+
+#[cfg(all(feature = "engine", windows))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WinStartupTier {
+    #[default]
+    Untracked,
+    AwaitingHandover,
+    HardwareGpu,
+    Software,
+}
+
+#[cfg(all(feature = "engine", windows))]
+mod win_startup_luid {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+
+    use super::WinStartupTier;
+
+    static FAST_TIER: AtomicU8 = AtomicU8::new(0);
+    static GATE: OnceLock<(Mutex<WinStartupTier>, Condvar)> = OnceLock::new();
+
+    const fn encode(tier: WinStartupTier) -> u8 {
+        match tier {
+            WinStartupTier::Untracked => 0,
+            WinStartupTier::AwaitingHandover => 1,
+            WinStartupTier::HardwareGpu => 2,
+            WinStartupTier::Software => 3,
+        }
+    }
+
+    pub(crate) fn gate() -> &'static (Mutex<WinStartupTier>, Condvar) {
+        GATE.get_or_init(|| (Mutex::new(WinStartupTier::Untracked), Condvar::new()))
+    }
+
+    #[inline]
+    pub(super) fn note_render_tier(tier: Option<rune::RenderTier>) {
+        let want = match tier {
+            None => 1,
+            Some(t) if t.is_software() => 3,
+            Some(_) => 2,
+        };
+        let cur = FAST_TIER.load(Ordering::Relaxed);
+        if cur == want || (tier.is_none() && cur != 0) {
+            return;
+        }
+        let (lock, cvar) = gate();
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = match tier {
+            None if *state == WinStartupTier::Untracked => WinStartupTier::AwaitingHandover,
+            None => *state,
+            Some(t) if t.is_software() => WinStartupTier::Software,
+            Some(_) => WinStartupTier::HardwareGpu,
+        };
+        let changed = *state != next;
+        *state = next;
+        FAST_TIER.store(encode(next), Ordering::Release);
+        drop(state);
+        if changed {
+            cvar.notify_all();
+        }
+    }
+}
+
+#[cfg(all(feature = "engine", windows))]
+pub(crate) use win_startup_luid::gate as win_startup_tier_gate;
 
 #[derive(Clone, Debug)]
 pub struct BrowserTab {
@@ -127,6 +192,54 @@ impl BrowserTab {
         self.has_engine_tab = false;
         self.fail_refusal(reason);
     }
+
+    /// Reclaims excess heap capacity on an already-hibernated tab while preserving its UI
+    /// metadata, downloads, and prompt state. Never modifies live/hidden/frozen tabs.
+    pub fn compact_hibernated(&mut self) {
+        if !self.residency.is_hibernated() {
+            return;
+        }
+        match &mut self.find {
+            crate::find::FindState::Closed { query }
+            | crate::find::FindState::Editing { query }
+            | crate::find::FindState::Searching { query }
+            | crate::find::FindState::Found { query, .. } => {
+                if query.capacity() > query.len() {
+                    query.shrink_to_fit();
+                }
+            }
+        }
+        self.prompts.visit_permissions.shrink_to_fit();
+        self.prompts.auth_attempts.shrink_to_fit();
+        self.prompts.auth_dismissed.shrink_to_fit();
+        if self.url.capacity() > self.url.len() {
+            self.url.shrink_to_fit();
+        }
+        if self.title.capacity() > self.title.len() {
+            self.title.shrink_to_fit();
+        }
+        if let Some(fav) = &mut self.favicon
+            && fav.capacity() > fav.len()
+        {
+            fav.shrink_to_fit();
+        }
+        if let Some(err) = &mut self.load_error
+            && err.capacity() > err.len()
+        {
+            err.shrink_to_fit();
+        }
+        if let Some(refusal) = &mut self.refusal
+            && refusal.capacity() > refusal.len()
+        {
+            refusal.shrink_to_fit();
+        }
+        if self.files.capacity() > self.files.len() {
+            self.files.shrink_to_fit();
+        }
+        if self.file_roots.capacity() > self.file_roots.len() {
+            self.file_roots.shrink_to_fit();
+        }
+    }
 }
 
 /// A tab's downloads at most (the engine's `downloads::MAX_TAB_FILES`).
@@ -144,6 +257,16 @@ pub struct CdpEvent {
 /// Bounded queue capacity for unconsumed CDP events so diagnostics never grow unboundedly.
 const MAX_QUEUED_CDP_EVENTS: usize = 2_048;
 
+/// Process-wide tab and request ID allocators so sibling `BrowserHost`s sharing one CEF sidecar
+/// never collide on `tab_id` or `request_id`.
+static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "engine")]
+pub(crate) fn bump_global_tab_id(min_next: u64) {
+    NEXT_TAB_ID.fetch_max(min_next, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub struct BrowserHost {
     pub(crate) tabs: Vec<BrowserTab>,
     pub(crate) focused_tab: Option<u64>,
@@ -152,16 +275,22 @@ pub struct BrowserHost {
     pub(crate) retained_hidden: VecDeque<u64>,
     pub(crate) surfaces: Arc<Mutex<HashMap<u64, TabSurface>>>,
     #[cfg(all(feature = "engine", target_os = "linux"))]
-    pub(crate) dmabuf_pools: Arc<Mutex<Option<Arc<Mutex<crate::dmabuf::Pools>>>>>,
+    pub(crate) dmabuf_pools: Arc<Mutex<Option<Arc<crate::dmabuf::SharedPools>>>>,
+    #[cfg(feature = "engine")]
+    pub(crate) cpu_slots: Arc<Mutex<Option<Arc<crate::transport::SharedCpuSlots>>>>,
     /// Shared sidecar connection state (`generation`, `status`, `outbox`, child PID, and early opens).
     pub(crate) shared: Arc<Mutex<SharedEngine>>,
+    /// Lock-free atomic mirror of `SharedEngine`'s hot poll flags and `status_seq`.
+    pub(crate) shared_probe: EngineProbe,
     /// Status last observed by `poll()`, for change detection in `quiet()` and `poll()`.
     pub(crate) last_polled_status: EngineStatus,
+    /// `SharedEngine::status_seq` at which `last_polled_status` was verified equal and not `RetryFresh`.
+    pub(crate) last_polled_seq: std::cell::Cell<u64>,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) inbox_tx: Sender<EngineMsg>,
-    inbox_rx: Receiver<EngineMsg>,
+    pub(crate) inbox_tx: Sender<(u64, EngineMsg)>,
+    inbox_rx: Receiver<(u64, EngineMsg)>,
     /// Messages quiet read off the inbox, which poll handles first.
-    held: std::cell::RefCell<VecDeque<EngineMsg>>,
+    held: std::cell::RefCell<VecDeque<(u64, EngineMsg)>>,
     pub(crate) waker: Option<Waker>,
     /// What the engine's messages wake, when the app gave one (set_message_waker).
     pub(crate) message_waker: Option<Waker>,
@@ -172,7 +301,6 @@ pub struct BrowserHost {
     /// Capabilities advertised by the running (or last run) engine's `Ready`.
     pub(crate) caps: EngineCaps,
     next_tab_id: u64,
-    pub(crate) next_req_id: u64,
     pub(crate) pending_opens: Vec<(u64, String)>,
     pub(crate) preview_fetches: Vec<crate::preview::PreviewFetchRequest>,
     /// Shared outbox back-pressure budget for streaming `HostMsg::PreviewResponseChunk` frames.
@@ -212,12 +340,24 @@ pub struct BrowserHost {
     pub(crate) keep_engine: bool,
     /// The scheme pages draw in: 0 not given yet, 1 light, 2 dark.
     color_scheme: std::sync::atomic::AtomicU8,
+    /// Settled Rune render tier encoded via `RenderTier::encode_opt` (0 = unknown/pending,
+    /// 1 = HardwareGpu, 2 = SoftwareCpu, 3 = SoftwareGpu).
+    pub(crate) render_tier: std::sync::atomic::AtomicU8,
+    /// Shared toggle mirrored into every tab/popup `TabSurface`: `true` only when the window has
+    /// settled on `RenderTier::SoftwareCpu` (so BGRA frames render through retained `Pixels`).
+    pub(crate) cpu_pixels_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when `set_render_tier` settles on a software tier while an engine is already running or
+    /// connecting so the next `poll_slice()` upgrades it to `--cpu-frames` cleanly.
+    pub(crate) software_downgrade_pending: std::sync::atomic::AtomicBool,
+    /// One-shot guard ensuring an accelerated sidecar is restarted to `--cpu-frames` at most once.
+    #[cfg(feature = "engine")]
+    pub(crate) software_restart_done: bool,
     /// Target OSR frame rate matching the window's display refresh rate in Hz (0 = not given yet).
-    display_fps: std::sync::atomic::AtomicU32,
+    pub(crate) display_fps: std::sync::atomic::AtomicU32,
     /// The last laid-out page size, so a new tab opens at it instead of 800 × 600 and a resize.
     pub(crate) last_viewport: ((f32, f32), f32),
-    #[cfg(all(feature = "engine", target_os = "macos"))]
-    pub(crate) mach: Option<MachReceiver>,
+    #[cfg(feature = "engine")]
+    pub(crate) mux_binding: Arc<Mutex<crate::transport::MuxBindingSlot>>,
     /// The engine download job, background or asked for: the process's one, which every
     /// window's host shares.
     #[cfg(feature = "engine")]
@@ -225,6 +365,9 @@ pub struct BrowserHost {
     /// Whether this run looked for a newer engine yet (`check_for_update_once`).
     #[cfg(feature = "engine")]
     pub(crate) update_check: UpdateCheck,
+    /// One automatic respawn from a transient engine fault per generation (`recover_transient_fault`).
+    #[cfg(feature = "engine")]
+    pub(crate) fault_recovery: crate::sidecar::FaultRecovery,
     /// Tabs opened so far, and `prepare` calls: an engine started for a page that didn't come
     /// stops once its hold ends with neither changed.
     pub(crate) opened: Arc<std::sync::atomic::AtomicU64>,
@@ -248,6 +391,8 @@ impl BrowserHost {
     pub fn new() -> Self {
         let (inbox_tx, inbox_rx) = mpsc::channel();
         let initial_status = Self::initial_status();
+        let shared_engine = SharedEngine::new(initial_status.clone());
+        let shared_probe = shared_engine.probe();
         Self {
             tabs: Vec::new(),
             focused_tab: None,
@@ -257,8 +402,12 @@ impl BrowserHost {
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(all(feature = "engine", target_os = "linux"))]
             dmabuf_pools: Arc::new(Mutex::new(None)),
-            last_polled_status: initial_status.clone(),
-            shared: Arc::new(Mutex::new(SharedEngine::new(initial_status))),
+            #[cfg(feature = "engine")]
+            cpu_slots: Arc::new(Mutex::new(None)),
+            last_polled_status: initial_status,
+            last_polled_seq: std::cell::Cell::new(0),
+            shared: Arc::new(Mutex::new(shared_engine)),
+            shared_probe,
             inbox_tx,
             inbox_rx,
             held: Default::default(),
@@ -269,7 +418,6 @@ impl BrowserHost {
             profile_dir: None,
             caps: EngineCaps::Unknown,
             next_tab_id: 1,
-            next_req_id: 1,
             pending_opens: Vec::new(),
             preview_fetches: Vec::new(),
             preview_chunk_budget: Arc::default(),
@@ -297,14 +445,21 @@ impl BrowserHost {
             site_zoom: SiteZoom::default(),
             keep_engine: false,
             color_scheme: std::sync::atomic::AtomicU8::new(0),
+            render_tier: std::sync::atomic::AtomicU8::new(0),
+            cpu_pixels_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            software_downgrade_pending: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "engine")]
+            software_restart_done: false,
             display_fps: std::sync::atomic::AtomicU32::new(0),
             last_viewport: ((800.0, 600.0), 2.0),
-            #[cfg(all(feature = "engine", target_os = "macos"))]
-            mach: None,
+            #[cfg(feature = "engine")]
+            mux_binding: Arc::new(Mutex::new(crate::transport::MuxBindingSlot::Empty)),
             #[cfg(feature = "engine")]
             prefetch: crate::prefetch::Prefetch::global(),
             #[cfg(feature = "engine")]
             update_check: UpdateCheck::Pending,
+            #[cfg(feature = "engine")]
+            fault_recovery: crate::sidecar::FaultRecovery::default(),
             opened: Arc::default(),
             #[cfg(feature = "engine")]
             prepared: Arc::default(),
@@ -328,6 +483,50 @@ impl BrowserHost {
         }
     }
 
+    /// Records the window's settled Rune render tier so sidecar launches negotiate software OSR
+    /// (`--cpu-frames`) on settled software tiers (`SoftwareCpu` / `SoftwareGpu`) and pure-CPU
+    /// windows render BGRA frames via retained `Pixels` instead of `El::native_surface`.
+    /// Cheap to call every frame (one atomic load when unchanged).
+    pub fn set_render_tier(&self, tier: Option<rune::RenderTier>) {
+        use std::sync::atomic::Ordering;
+        #[cfg(all(feature = "engine", windows))]
+        win_startup_luid::note_render_tier(tier);
+        let encoded = rune::RenderTier::encode_opt(tier);
+        if self.render_tier.load(Ordering::Relaxed) == encoded {
+            return;
+        }
+        self.render_tier.store(encoded, Ordering::Release);
+        let want_cpu_pixels = tier.is_some_and(rune::RenderTier::is_cpu);
+        let prev = self.cpu_pixels_mode.swap(want_cpu_pixels, Ordering::AcqRel);
+        if prev != want_cpu_pixels {
+            let surfaces = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+            for surface in surfaces.values() {
+                surface.clear_inactive_backing(want_cpu_pixels);
+            }
+        }
+        if tier.is_some_and(rune::RenderTier::is_software)
+            && (self.is_connected() || matches!(self.status(), EngineStatus::Connecting))
+        {
+            self.software_downgrade_pending.store(true, Ordering::Release);
+            self.rearm_message_waker();
+        }
+    }
+
+    /// Last settled Rune render tier reported for this host's window (`None` while pending).
+    pub fn render_tier(&self) -> Option<rune::RenderTier> {
+        match self.render_tier.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Some(rune::RenderTier::HardwareGpu),
+            2 => Some(rune::RenderTier::SoftwareCpu),
+            3 => Some(rune::RenderTier::SoftwareGpu),
+            _ => None,
+        }
+    }
+
+    /// Whether this host should negotiate software OSR (`--cpu-frames`) when spawning the engine.
+    pub fn prefers_software_frames(&self) -> bool {
+        self.render_tier().is_some_and(rune::RenderTier::is_software)
+    }
+
     /// Matches off-screen browser rendering to the window's display refresh rate (60..=240 Hz).
     pub fn set_display_hz(&self, hz: f64) {
         if !hz.is_finite() || hz < 30.0 {
@@ -335,7 +534,18 @@ impl BrowserHost {
         }
         let fps = (hz.round() as u32).clamp(60, 240);
         if self.display_fps.swap(fps, std::sync::atomic::Ordering::Relaxed) != fps {
-            self.send(HostMsg::SetFrameRate { fps });
+            self.send_display_fps(fps);
+        }
+    }
+
+    pub(crate) fn send_display_fps(&self, fps: u32) {
+        for tab in &self.tabs {
+            if tab.has_engine_tab {
+                self.send(HostMsg::SetFrameRate { tab_id: Some(tab.id), fps });
+            }
+        }
+        if let crate::extensions::PopupState::Open { tab_id, .. } = &self.extensions.popup {
+            self.send(HostMsg::SetFrameRate { tab_id: Some(*tab_id), fps });
         }
     }
 
@@ -469,29 +679,33 @@ impl BrowserHost {
     pub fn shutdown_sidecar(&mut self) {
         self.close_extension_popup_inner(false, false);
         let effect = self.lock_shared().step(EngineEvent::Shutdown);
+        self.preview_chunk_budget.reset_all();
         #[cfg(feature = "engine")]
         {
-            let active_sock = match &effect {
-                EngineEffect::Shutdown { sock, .. } => sock.clone(),
-                _ => None,
-            };
-            if let Some(sock) = active_sock.or_else(|| self.engine_socket().ok()) {
-                std::fs::remove_file(sock).ok();
-            }
+            let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take_bound();
+            let fallback_sock = self.engine_socket().ok();
+            let profile = crate::profile::for_spawn(self.profile_dir.as_deref());
+            crate::transport::shutdown_host(binding, effect, fallback_sock, profile.as_deref());
         }
+        #[cfg(not(feature = "engine"))]
         if let EngineEffect::Shutdown { outbox: Some(tx), .. } = effect {
             tx.send(HostMsg::Shutdown).ok();
         }
     }
 
     pub(crate) fn alloc_tab_id(&mut self) -> u64 {
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        use std::sync::atomic::Ordering;
+        if self.next_tab_id > 1 {
+            NEXT_TAB_ID.fetch_max(self.next_tab_id, Ordering::Relaxed);
+        }
+        let id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
+        self.next_tab_id = self.next_tab_id.max(id + 1);
         id
     }
 
-    pub(crate) fn alloc_tab_surface(&mut self, surface: TabSurface) -> (u64, TabSurface) {
+    pub(crate) fn alloc_tab_surface(&mut self, mut surface: TabSurface) -> (u64, TabSurface) {
         let id = self.alloc_tab_id();
+        surface.bind_cpu_pixels_mode(self.cpu_pixels_mode.clone());
         if let Some(w) = &self.waker {
             frame::wake_window(&surface, w);
         }
@@ -500,9 +714,7 @@ impl BrowserHost {
     }
 
     pub(crate) fn alloc_request_id(&mut self) -> u64 {
-        let id = self.next_req_id;
-        self.next_req_id += 1;
-        id
+        NEXT_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
@@ -510,14 +722,29 @@ impl BrowserHost {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[inline]
     pub(crate) fn is_connected(&self) -> bool {
-        self.lock_shared().is_connected()
+        self.shared_probe.load().connected
     }
 
     pub(crate) fn send(&self, msg: HostMsg) {
         let guard = self.lock_shared();
         if let Some(tx) = guard.outbox() {
             tx.send(msg).ok();
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+impl Drop for BrowserHost {
+    fn drop(&mut self) {
+        // Always advance the connection generation before closing the mux slot so any concurrent
+        // connect worker either fails `EngineEvent::Attach` or rejects binding publication.
+        self.lock_shared().step(EngineEvent::Shutdown);
+        self.preview_chunk_budget.reset_all();
+        let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).close_and_take();
+        if let Some(binding) = binding {
+            binding.detach_shutdown();
         }
     }
 }
@@ -530,6 +757,11 @@ impl BrowserHost {
 
     /// No engine runs on this platform yet: tabs stay mock-only and the status stays as it is.
     pub fn start_install(&mut self) {}
+
+    /// No engine to respawn without the `engine` feature.
+    pub fn recover_transient_fault(&mut self) -> bool {
+        false
+    }
 
     pub(crate) fn ensure_connected(&mut self) {}
 

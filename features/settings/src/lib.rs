@@ -28,7 +28,7 @@ pub mod types;
 use std::collections::BTreeMap;
 
 use rune::{Color, Key, KeyEvent, Tx};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub use host::{
     AboutInfo, CommandItem, HttpServer, PluginPageMeta, PluginSearchItem, PluginServerInfo, ProviderRow, ServerEntry, ServerKind, SettingsConfig, SettingsHost, build_channel,
@@ -38,8 +38,8 @@ pub use jobs::{SettingsJob, SettingsReply, SettingsRequest, apply_reply, execute
 pub use preferences::{PreferenceKey, PreferenceRow};
 pub use prefs::{BackgroundActivity, Choice, FileLinks, FollowUp, Navigation, Organize, QuestionSubmitKey, SOUNDS, Sounds, StartIn, TabGrouping, TimelineWidth, TitlebarPosition, Worktree};
 pub use types::{
-    CODE_FONTS, DockPlacement, Font, NotifyKind, NotifyKinds, ReduceMotion, Scheme, TERMINAL_FONTS, TabLayout, TerminalMarkShell, TextRenderer, UI_FONTS, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN,
-    css_family, custom_name, font_index, step_zoom,
+    CODE_FONTS, DockPlacement, FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, Font, NotifyKind, NotifyKinds, ReduceMotion, Renderer, RendererOverride, Scheme, TERMINAL_FONTS, TabLayout,
+    TerminalMarkShell, TextRenderer, UI_FONTS, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN, clamp_font_size, css_family, custom_name, font_index, step_zoom,
 };
 
 pub const OVERLAY_ID: &str = "dialog.settings";
@@ -78,6 +78,8 @@ pub struct Settings {
     pub reduce_motion: ReduceMotion,
     /// Appearance › Text rendering: how Rune rasterises text ([`TextRenderer`]).
     pub text_renderer: TextRenderer,
+    /// Appearance › Renderer: whether Rune draws on the GPU, CPU, or picks automatically ([`Renderer`]).
+    pub renderer: Renderer,
     /// The terminal's font, an index into [`TERMINAL_FONTS`].
     pub terminal_font: usize,
     /// Indexes into [`UI_FONTS`] and [`CODE_FONTS`], saved by name.
@@ -88,6 +90,8 @@ pub struct Settings {
     pub ui_font_name: String,
     pub code_font_name: String,
     pub terminal_font_name: String,
+    /// Desktop's base UI font size in px (`appearance.fontSize`, default 14, clamped 10..=24).
+    pub font_size: u16,
     /// Rune records the last minute of frames for ⌘⇧⌥R (`glitch`); on by default.
     pub record_glitches: bool,
     /// Desktop's Interface layout (`appearance.tabLayout`): top tabs unless changed. The shell
@@ -101,8 +105,7 @@ pub struct Settings {
     /// One side panel open state for every session tab instead of one per tab (`general.sharedSidePanel`, #64950).
     pub shared_side_panel: bool,
     /// Questions answer from the composer instead of Classic (Desktop's `general.questionComposer`,
-    /// Settings › Experimental › New question UI, `opencode#66825`). Only local and dev builds offer
-    /// it, on by default there.
+    /// Settings › Experimental › New question UI, `opencode#68047`), on by default in every build.
     pub question_composer: Option<bool>,
     /// Experimental side tab groups (`general.tabGroups`, #64407): opt-in (`false` by default).
     pub tab_groups: Option<bool>,
@@ -118,12 +121,16 @@ pub struct Settings {
     /// Experimental › Snooze tabs (`snoozeTabs`, Rune's own, off by default): a tab's menu puts it
     /// away for a while and it comes back on its own (`apps/desktop/src/shell/tabs/snooze`).
     pub snooze_tabs: Option<bool>,
-    /// Flatten Code Mode scripts into native rows (`newCodeModeTimeline`, `opencode#67515`).
+    /// Flatten Code Mode scripts into native rows (`newCodeModeTimeline`, default true, `opencode#67515`).
     pub new_code_mode_timeline: Option<bool>,
     /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
     pub transcript_media: Option<bool>,
     /// Experimental › Model favorites preset menu (`general.modelPresets`, `opencode#69456`).
     pub model_presets: Option<bool>,
+    /// Experimental › Model favorites in one list (`modelPresetsList`, Rune's own, on by default
+    /// while it is tried): the preset menu lists favorites, recent models and every model in one
+    /// list, with no Favorites and All views (`session_view::pickers::presets::list`).
+    pub model_presets_list: Option<bool>,
     /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›
     /// Roles page for assigning models to subagents and background tasks.
     pub model_roles: Option<bool>,
@@ -162,6 +169,8 @@ pub struct Settings {
     pub keep_service_running: bool,
     /// First-quit background-service notice answered/skipped (`background-notice-machine.ts`).
     pub background_notice_shown: bool,
+    /// Disable the local "This computer" OpenCode server (`rune.settings`: `disableLocalServer`).
+    pub disable_local_server: bool,
     /// The dictionaries a text field's Spellcheck Languages menu chose (Desktop's
     /// `spellcheckLanguages`); none follows the system languages.
     pub spellcheck_languages: Vec<String>,
@@ -211,12 +220,14 @@ impl Default for Settings {
             theme: opencode_ui::themes::DEFAULT.into(),
             reduce_motion: ReduceMotion::default(),
             text_renderer: TextRenderer::default(),
+            renderer: Renderer::default(),
             terminal_font: 3,
             ui_font: 0,
             code_font: 0,
             ui_font_name: String::new(),
             code_font_name: String::new(),
             terminal_font_name: String::new(),
+            font_size: FONT_SIZE_DEFAULT,
             record_glitches: true,
             tab_layout: TabLayout::default(),
             navigation: Navigation::default(),
@@ -232,6 +243,7 @@ impl Default for Settings {
             new_code_mode_timeline: None,
             transcript_media: None,
             model_presets: None,
+            model_presets_list: None,
             model_roles: None,
             timeline_tiles: None,
             terminal_option_meta: false,
@@ -247,6 +259,7 @@ impl Default for Settings {
             spellcheck: true,
             keep_service_running: true,
             background_notice_shown: false,
+            disable_local_server: false,
             spellcheck_languages: Vec::new(),
             // The Review plugin's store starts wrapping (`gui-plugins/src/review/index.ts:46-48`).
             mobile_diff_wrap: true,
@@ -274,6 +287,7 @@ impl Settings {
         if let Some(m) = v.as_object_mut() {
             m.insert("keepServiceRunning".into(), json!(self.keep_service_running));
             m.insert("backgroundNoticeShown".into(), json!(self.background_notice_shown));
+            m.insert("disableLocalServer".into(), json!(self.disable_local_server));
             if let Some(on) = self.tab_groups { m.insert("tabGroups".into(), json!(on)); }
             if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
             if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
@@ -284,6 +298,7 @@ impl Settings {
             if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
             if let Some(on) = self.transcript_media { m.insert("transcriptMedia".into(), json!(on)); }
             if let Some(on) = self.model_presets { m.insert("modelPresets".into(), json!(if on { "group" } else { "off" })); }
+            if let Some(on) = self.model_presets_list { m.insert("modelPresetsList".into(), json!(on)); }
             if let Some(on) = self.model_roles { m.insert("modelRoles".into(), json!(on)); }
             if let Some(on) = self.timeline_tiles { m.insert("timelineTiles".into(), json!(on)); }
         }
@@ -303,49 +318,51 @@ impl Settings {
     }
 
     fn to_json_base(&self) -> Value {
-        json!({
-            "showAgentPicker": self.show_agent,
-            "appearance": self.scheme.name(),
-            "foldUserMessages": self.fold_user,
-            "terminalPlacement": self.terminal_placement.name(),
-            "notifications": self.notify.to_json(),
-            "permissions": { "autoApprove": self.auto_accept, "projects": self.project_auto_accept },
-            "theme": self.theme,
-            "reduceMotion": self.reduce_motion.name(),
-            "textRenderer": self.text_renderer.name(),
-            "terminalFont": self.terminal_font,
-            "uiFont": if self.ui_font_name.is_empty() { UI_FONTS[self.ui_font.min(UI_FONTS.len() - 1)].name } else { self.ui_font_name.as_str() },
-            "codeFont": if self.code_font_name.is_empty() { CODE_FONTS[self.code_font.min(CODE_FONTS.len() - 1)].name } else { self.code_font_name.as_str() },
-            "terminalFontName": self.terminal_font_name,
-            "developer": { "rewind": self.record_glitches },
-            "tabLayout": self.tab_layout.name(),
-            "navigation": self.navigation.name(),
-            "tabGrouping": self.tab_grouping.name(),
-            "sharedSidePanel": self.shared_side_panel,
-            "terminal": { "optionAsMeta": self.terminal_option_meta, "marks": self.terminal_marks, "leaderKey": self.terminal_leader_key },
-            "language": self.language,
-            "workspaces": { "startIn": self.start_in.name(), "worktree": self.worktree.name(), "lastUsed": self.last_used },
-            "followUpBehavior": self.follow_up.name(),
-            "questionSubmitKey": self.question_submit.name(),
-            "pinchZoom": self.pinch_zoom,
-            "spellcheck": self.spellcheck,
-            "spellcheckLanguages": self.spellcheck_languages,
-            "mobileDiffWrap": self.mobile_diff_wrap,
-            "mobileTitlebarPosition": self.mobile_titlebar.name(),
-            "chatgptPlanWelcomeSeen": self.chatgpt_welcome_seen,
-            "sidebarOrganize": self.sidebar_organize.name(),
-            "sounds": self.sounds.to_json(),
-            "keybinds": self.keybinds,
-            "keepScreenActive": self.keep_screen_active,
-            "timelineDetail": self.timeline_detail.to_json(),
-            "timelineWidth": self.timeline_width.name(),
-            "backgroundActivity": self.background_activity.name(),
-            "showTurnDiffs": self.turn_diffs,
-            "wrapCodeBlocks": self.wrap_code_blocks,
-            "scrollToBottomOnSubmit": self.scroll_to_bottom_on_submit,
-            "fileLinks": self.file_links.name(),
-            "newNavigation": self.new_navigation.to_json(),
-        })
+        let mut m = Map::with_capacity(43);
+        m.insert("showAgentPicker".into(), json!(self.show_agent));
+        m.insert("appearance".into(), json!(self.scheme.name()));
+        m.insert("foldUserMessages".into(), json!(self.fold_user));
+        m.insert("terminalPlacement".into(), json!(self.terminal_placement.name()));
+        m.insert("notifications".into(), self.notify.to_json());
+        m.insert("permissions".into(), json!({ "autoApprove": self.auto_accept, "projects": self.project_auto_accept }));
+        m.insert("theme".into(), json!(self.theme));
+        m.insert("reduceMotion".into(), json!(self.reduce_motion.name()));
+        m.insert("textRenderer".into(), json!(self.text_renderer.name()));
+        m.insert("renderer".into(), json!(self.renderer.name()));
+        m.insert("terminalFont".into(), json!(self.terminal_font));
+        m.insert("uiFont".into(), json!(if self.ui_font_name.is_empty() { UI_FONTS[self.ui_font.min(UI_FONTS.len() - 1)].name } else { self.ui_font_name.as_str() }));
+        m.insert("codeFont".into(), json!(if self.code_font_name.is_empty() { CODE_FONTS[self.code_font.min(CODE_FONTS.len() - 1)].name } else { self.code_font_name.as_str() }));
+        m.insert("terminalFontName".into(), json!(self.terminal_font_name));
+        m.insert("fontSize".into(), json!(self.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)));
+        m.insert("developer".into(), json!({ "rewind": self.record_glitches }));
+        m.insert("tabLayout".into(), json!(self.tab_layout.name()));
+        m.insert("navigation".into(), json!(self.navigation.name()));
+        m.insert("tabGrouping".into(), json!(self.tab_grouping.name()));
+        m.insert("sharedSidePanel".into(), json!(self.shared_side_panel));
+        m.insert("terminal".into(), json!({ "optionAsMeta": self.terminal_option_meta, "marks": self.terminal_marks, "leaderKey": self.terminal_leader_key }));
+        m.insert("language".into(), json!(self.language));
+        m.insert("workspaces".into(), json!({ "startIn": self.start_in.name(), "worktree": self.worktree.name(), "lastUsed": self.last_used }));
+        m.insert("followUpBehavior".into(), json!(self.follow_up.name()));
+        m.insert("questionSubmitKey".into(), json!(self.question_submit.name()));
+        m.insert("pinchZoom".into(), json!(self.pinch_zoom));
+        m.insert("spellcheck".into(), json!(self.spellcheck));
+        m.insert("spellcheckLanguages".into(), json!(self.spellcheck_languages));
+        m.insert("mobileDiffWrap".into(), json!(self.mobile_diff_wrap));
+        m.insert("mobileTitlebarPosition".into(), json!(self.mobile_titlebar.name()));
+        m.insert("chatgptPlanWelcomeSeen".into(), json!(self.chatgpt_welcome_seen));
+        m.insert("sidebarOrganize".into(), json!(self.sidebar_organize.name()));
+        m.insert("sounds".into(), self.sounds.to_json());
+        m.insert("keybinds".into(), json!(self.keybinds));
+        m.insert("keepScreenActive".into(), json!(self.keep_screen_active));
+        m.insert("timelineDetail".into(), self.timeline_detail.to_json());
+        m.insert("timelineWidth".into(), json!(self.timeline_width.name()));
+        m.insert("backgroundActivity".into(), json!(self.background_activity.name()));
+        m.insert("showTurnDiffs".into(), json!(self.turn_diffs));
+        m.insert("wrapCodeBlocks".into(), json!(self.wrap_code_blocks));
+        m.insert("scrollToBottomOnSubmit".into(), json!(self.scroll_to_bottom_on_submit));
+        m.insert("fileLinks".into(), json!(self.file_links.name()));
+        m.insert("newNavigation".into(), self.new_navigation.to_json());
+        Value::Object(m)
     }
 
     pub fn from_json(v: &Value) -> Settings {
@@ -369,12 +386,18 @@ impl Settings {
             theme: theme_id(v["theme"].as_str().unwrap_or_default()),
             reduce_motion: ReduceMotion::parse(v["reduceMotion"].as_str()),
             text_renderer: TextRenderer::parse(v["textRenderer"].as_str()),
+            renderer: Renderer::parse(v["renderer"].as_str()),
             terminal_font: v["terminalFont"].as_u64().map_or(3, |i| (i as usize).min(TERMINAL_FONTS.len() - 1)),
             ui_font: font_index(&UI_FONTS, ui_font),
             code_font: font_index(&CODE_FONTS, code_font),
             ui_font_name: custom_name(&UI_FONTS, ui_font),
             code_font_name: custom_name(&CODE_FONTS, code_font),
             terminal_font_name: v["terminalFontName"].as_str().map(str::trim).filter(|&s| s != "JetBrainsMono Nerd Font Mono").unwrap_or("").to_owned(),
+            font_size: v["fontSize"]
+                .as_f64()
+                .or_else(|| v["appearance"]["fontSize"].as_f64())
+                .filter(|n| n.is_finite())
+                .map_or(FONT_SIZE_DEFAULT, clamp_font_size),
             record_glitches: v["developer"]["rewind"].as_bool().unwrap_or(true),
             tab_layout: TabLayout::parse(appearance_or("tabLayout")),
             navigation: Navigation::parse(appearance_or("navigation")),
@@ -390,6 +413,7 @@ impl Settings {
             new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
             transcript_media: v["transcriptMedia"].as_bool(),
             model_presets: v["modelPresets"].as_str().map(|s| s != "off").or_else(|| v["modelPresets"].as_bool()),
+            model_presets_list: v["modelPresetsList"].as_bool(),
             model_roles: v["modelRoles"].as_bool(),
             timeline_tiles: v["timelineTiles"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
@@ -420,6 +444,7 @@ impl Settings {
             spellcheck: v["spellcheck"].as_bool().unwrap_or(d.spellcheck),
             keep_service_running: v["keepServiceRunning"].as_bool().unwrap_or(d.keep_service_running),
             background_notice_shown: v["backgroundNoticeShown"].as_bool().unwrap_or(d.background_notice_shown),
+            disable_local_server: v["disableLocalServer"].as_bool().unwrap_or(d.disable_local_server),
             mobile_diff_wrap: v["mobileDiffWrap"].as_bool().unwrap_or(d.mobile_diff_wrap),
             mobile_titlebar: TitlebarPosition::parse(v["mobileTitlebarPosition"].as_str()),
             spellcheck_languages: strings(&v["spellcheckLanguages"]),
@@ -482,6 +507,12 @@ impl Settings {
     /// Where tabs sit under the prototype's Tabs mode (`tabPosition`), preserved while List forces side tabs.
     pub fn tab_position(&self) -> TabLayout {
         if self.tab_layout == TabLayout::Horizontal { TabLayout::Horizontal } else { TabLayout::Vertical }
+    }
+
+    /// UI scale multiplier derived from `appearance.fontSize` relative to the 14 px default.
+    pub fn font_scale(&self) -> f32 {
+        let px = self.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        if px == FONT_SIZE_DEFAULT { 1.0 } else { f32::from(px) / f32::from(FONT_SIZE_DEFAULT) }
     }
 
     /// The zoom as a whole percentage, as Appearance › Zoom names it.
@@ -594,25 +625,42 @@ pub fn save(settings: &Settings) { stored::save(settings); }
 pub fn open_settings(host: &mut dyn SettingsHost) { open_settings_at(host, pages::Page::General); }
 
 /// Opens Settings on `page`, as Desktop's `layout.settings(tab)` does.
-pub fn open_settings_at(host: &mut dyn SettingsHost, page: pages::Page) { open_settings_inner(host, page, None); }
+pub fn open_settings_at(host: &mut dyn SettingsHost, page: pages::Page) { open_settings_inner(host, page, None, None); }
 
 /// Opens Settings on `page`, capturing the current focus in `tx` for `OverlayStack` return focus.
 pub fn open_settings_tx(host: &mut dyn SettingsHost, page: pages::Page, tx: &mut Tx) {
     let return_focus = tx.focused().map(str::to_owned);
-    open_settings_inner(host, page, return_focus);
+    open_settings_inner(host, page, None, return_focus);
 }
 
-fn open_settings_inner(host: &mut dyn SettingsHost, page: pages::Page, return_focus: Option<String>) {
+/// Opens Settings on `page` scoped to `server` so per-server pages (like `Page::Project` opened
+/// from another server's sidebar heading) never snap back to Settings' previous server key.
+pub fn open_settings_on_server_tx(
+    host: &mut dyn SettingsHost,
+    server: opencode_kit::servers::ServerKey,
+    page: pages::Page,
+    tx: &mut Tx,
+) {
+    let return_focus = tx.focused().map(str::to_owned);
+    open_settings_inner(host, page, Some(server), return_focus);
+}
+
+fn open_settings_inner(
+    host: &mut dyn SettingsHost,
+    page: pages::Page,
+    server: Option<opencode_kit::servers::ServerKey>,
+    return_focus: Option<String>,
+) {
     host.before_settings_open();
-    // Settings' per-server pages start on the server of the page it opens over
-    // (`SettingsSurface.server`'s `sourceServer`).
+    // Settings' per-server pages start on `server` when explicitly requested, else on the server
+    // of the page it opens over (`SettingsSurface.server`'s `sourceServer`).
     let was_open = host.settings_open();
-    if !was_open {
+    if let Some(target) = server {
+        host.settings_pages_mut().server.key = target;
+    } else if !was_open {
         let desired = host.desired_server_key();
         host.settings_pages_mut().server.key = desired;
     }
-    // What plugins show in Settings (their rows on Plugins, their own pages) draws from their VMs.
-    host.wake_settings_plugins();
     host.set_settings_open(true);
     if !was_open {
         host.on_overlay_opened(OVERLAY_ID, return_focus);

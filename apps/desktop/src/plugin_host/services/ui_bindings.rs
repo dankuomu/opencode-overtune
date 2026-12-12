@@ -258,7 +258,6 @@ impl svc_bindings::layout::Service for LayoutHost {
     fn stored_panels(&self, _ctx: &mut HostCtx<'_>, session_id: Option<String>) -> JsResult<Encoded<Vec<String>>> {
         with_app("Layout.StoredPanels", |app| {
             let sid = session_id.as_deref().or(app.active_session_id()).unwrap_or_default().to_owned();
-            cx::read(Dep::StoredPanels(sid.clone()));
             let root = app.panel_root(&sid);
             let list: Vec<String> = app
                 .kernel
@@ -268,6 +267,8 @@ impl svc_bindings::layout::Service for LayoutHost {
                 .get(root)
                 .map(|st| st.tab_state.tabs.all.clone())
                 .unwrap_or_default();
+            // Records the same dependency as before the read, moving `sid` instead of cloning it.
+            cx::read(Dep::StoredPanels(sid));
             Ok(list.into())
         })
     }
@@ -322,23 +323,25 @@ impl svc_bindings::layout::Service for LayoutHost {
         cx::read(Dep::Sidebar);
         with_app("Layout.PanelSidebar", |app| {
             let pane_w = crate::plugin_host::native::sidebar::current_panel_width(app);
+            let tree = crate::plugin_host::native::sidebar::Tree::of_plugin(&self.0);
             let s = &app.workspace_panes.panel_sidebar;
             let width = s.width.unwrap_or(crate::plugin_host::native::sidebar::DEFAULT_W);
             let side = match s.side {
                 crate::plugin_host::native::sidebar::Side::Start => spec::PanelSidebarSide::Start,
                 crate::plugin_host::native::sidebar::Side::End => spec::PanelSidebarSide::End,
             };
-            Ok(spec::PanelSidebarInfo { opened: s.is_opened(pane_w), width: f64::from(width), side }.into())
+            Ok(spec::PanelSidebarInfo { opened: s.is_opened(tree, pane_w), width: f64::from(width), side }.into())
         })
     }
 
     fn toggle_panel_sidebar(&self, _ctx: &mut HostCtx<'_>) -> JsResult<()> {
+        let tree = crate::plugin_host::native::sidebar::Tree::of_plugin(&self.0);
         with_app("Layout.TogglePanelSidebar", |app| {
-            app.later(Box::new(|s: &mut App, tx: &mut rune::Tx| {
+            app.later(Box::new(move |s: &mut App, tx: &mut rune::Tx| {
                 tx.instant();
                 let pane_w = crate::plugin_host::native::sidebar::current_panel_width(s);
-                s.workspace_panes.panel_sidebar.toggle_for(pane_w);
-                crate::plugin_host::bump();
+                s.workspace_panes.panel_sidebar.toggle_for(tree, pane_w);
+                crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
             }));
             Ok(())
         })
@@ -482,7 +485,7 @@ pub(super) fn register_layout(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half,
             app.later(Box::new(move |s: &mut App, tx: &mut rune::Tx| {
                 tx.instant();
                 s.workspace_panes.panel_sidebar.move_to(crate::plugin_host::native::sidebar::Side::parse(&side));
-                crate::plugin_host::bump();
+                crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
             }));
             Ok(Val::UNDEFINED)
         })

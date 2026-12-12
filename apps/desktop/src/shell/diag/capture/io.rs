@@ -65,11 +65,41 @@ pub(super) enum WriteError {
     Io(std::io::Error),
 }
 
-pub(super) enum WriteFailure {
+pub(super) struct WriteFailure(Box<WriteFailureKind>);
+
+pub(super) enum WriteFailureKind {
     ExistsAfterExtension(PathBuf),
-    Io(String),
+    Io(Box<str>),
     WorkerStopped,
 }
+
+impl WriteFailure {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exists_after_extension(path: PathBuf) -> Self {
+        Self(Box::new(WriteFailureKind::ExistsAfterExtension(path)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn io(why: impl Into<Box<str>>) -> Self {
+        Self(Box::new(WriteFailureKind::Io(why.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn worker_stopped() -> Self {
+        Self(Box::new(WriteFailureKind::WorkerStopped))
+    }
+
+    #[inline]
+    pub(super) fn kind(&self) -> &WriteFailureKind {
+        &self.0
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<WriteFailure>() == 8);
 
 /// Invokes `waker()` on drop (including panic unwind) so an idle window never hangs after a
 /// `"runecap-encode"` or `"runecap-save"` worker exits or unwinds.
@@ -262,6 +292,13 @@ impl Drop for TempPartGuard {
     }
 }
 
+/// The shared privacy-gate failure message, outlined off the strict prepare/encode hot paths.
+#[cold]
+#[inline(never)]
+fn non_strict_report() -> String {
+    "capture privacy check rejected non-strict report".to_owned()
+}
+
 /// Snapshots an in-memory, privacy-filtered `Runecap` on the UI thread without running JSON
 /// serialization, byte-budget trimming, or BLAKE3 hashing.
 pub(super) fn prepare_strict(rt: &Runtime<App>, presented_frame: u64) -> PreparedResult {
@@ -274,7 +311,7 @@ pub(super) fn prepare_strict(rt: &Runtime<App>, presented_frame: u64) -> Prepare
     };
     let cap = prepare_from_runtime(rt, None, presented_frame, &opts);
     if !cap.privacy.is_strict() {
-        return Err("capture privacy check rejected non-strict report".to_owned());
+        return Err(non_strict_report());
     }
     Ok(Box::new(cap))
 }
@@ -284,12 +321,12 @@ pub(super) fn prepare_strict(rt: &Runtime<App>, presented_frame: u64) -> Prepare
 /// only a bounded `<= 512 KiB` buffer is held while the OS Save dialog or viewer handoff runs.
 pub(super) fn encode_strict(mut cap: Box<Runecap>) -> FrozenResult {
     if !cap.privacy.is_strict() {
-        return Err("capture privacy check rejected non-strict report".to_owned());
+        return Err(non_strict_report());
     }
     let bytes =
         encode_runecap(&mut cap, DEFAULT_CAPTURE_MAX_BYTES).map_err(|err| err.to_string())?;
     if !cap.privacy.is_strict() {
-        return Err("capture privacy check rejected non-strict report".to_owned());
+        return Err(non_strict_report());
     }
     let meta = FrozenMeta {
         retained_frames: cap.coverage.retained_frames,
@@ -439,15 +476,15 @@ fn display_file_name(path: &Path) -> String {
 }
 
 pub(super) fn format_write_failure(failure: &WriteFailure) -> String {
-    match failure {
-        WriteFailure::ExistsAfterExtension(path) => {
+    match failure.kind() {
+        WriteFailureKind::ExistsAfterExtension(path) => {
             t!(
                 "rune.diagCapture.existsAfterExtension",
                 file = display_file_name(path)
             )
         }
-        WriteFailure::Io(why) => status_toast::plain(why),
-        WriteFailure::WorkerStopped => t!("rune.diagCapture.workerStopped").to_owned(),
+        WriteFailureKind::Io(why) => status_toast::plain(why),
+        WriteFailureKind::WorkerStopped => t!("rune.diagCapture.workerStopped").to_owned(),
     }
 }
 

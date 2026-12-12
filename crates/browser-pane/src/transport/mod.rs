@@ -1,27 +1,44 @@
-//! The engine's socket (Unix domain, AF_UNIX on Windows too), launch and framing threads.
+//! The engine's socket (Unix domain, AF_UNIX on Windows too), launch, framing, and in-process
+//! sidecar multiplexing across sibling `BrowserHost` instances.
 
+mod answers;
+mod cpu_slots;
+#[cfg(not(target_os = "linux"))]
+mod line;
+mod mux;
+#[allow(unsafe_code)]
+mod os_proc;
+mod paint;
 mod proc;
 
-pub(crate) use proc::{kill_pid, spawn_and_attach};
+pub(crate) use cpu_slots::SharedCpuSlots;
+pub(crate) use mux::{MuxBinding, MuxBindingSlot, try_attach_existing};
+pub(crate) use os_proc::SidecarId;
+pub(crate) use paint::{PaintEvent, paint_event};
+pub(crate) use proc::{kill_sidecar, spawn_and_attach, wait_exit_or_kill};
 
 use std::collections::HashMap;
 #[cfg(not(target_os = "linux"))]
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use base64::Engine as _;
 use rune::Waker;
 use rune::time::Instant;
 
 use crate::engine_log;
-use crate::frame::{self, TabSurface};
+use crate::frame::TabSurface;
 use crate::installer::{Ended, EngineStatus, Fault};
-use crate::machine::{ConnectOrigin, EarlyOpensMap, EngineEffect, EngineEvent, SharedEngine};
+use crate::machine::{ConnectOrigin, EngineEffect, EngineEvent, SharedEngine, TxDone, TxState};
 use crate::protocol::{EngineMsg, HostMsg};
+
+use answers::{Answers, expects_answer};
+#[cfg(not(target_os = "linux"))]
+use line::{BoundedLine, read_bounded_wire_line};
+use paint::{WirePaint, WirePaintBytes, parse_cpu_frame_bytes, push_shared};
 
 #[cfg(unix)]
 pub(crate) use std::os::unix::net::UnixStream;
@@ -31,22 +48,125 @@ pub(crate) use uds_windows::UnixStream;
 /// Each tab's surface by tab id, which frames are pushed to off the UI thread.
 pub(crate) type Surfaces = Arc<Mutex<HashMap<u64, TabSurface>>>;
 
-/// How long a freshly attached engine may take to finish `CefRuntime::initialize()` and send
-/// its first `EngineMsg::Ready`.
-const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
+static CONNECT_GATES: OnceLock<Mutex<HashMap<MuxKey, Weak<Mutex<()>>>>> = OnceLock::new();
 
-/// How long an already-ready engine may take to answer a request before the pane says it isn't
-/// responding. Any message at all is an answer.
-const ANSWER_DEADLINE: Duration = Duration::from_secs(5);
+/// Normalized identity of one shared CEF sidecar process within this host process.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MuxKey {
+    sock: PathBuf,
+    profile: Option<PathBuf>,
+}
+
+impl MuxKey {
+    pub(crate) fn new(sock: &Path, profile: Option<&Path>) -> Self {
+        Self { sock: normalize_path(sock), profile: profile.map(normalize_path) }
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            std::fs::canonicalize(parent).map(|p| p.join(name)).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    });
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        PathBuf::from(stripped.replace('/', "\\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// Per-`(socket_path, profile_dir)` mutex serializing connect/spawn attempts across windows.
+pub(crate) fn connect_gate(key: &MuxKey) -> Arc<Mutex<()>> {
+    let map = CONNECT_GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut gates = map.lock().unwrap_or_else(PoisonError::into_inner);
+    gates.retain(|_, w| w.strong_count() > 0);
+    if let Some(existing) = gates.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let fresh = Arc::new(Mutex::new(()));
+    gates.insert(key.clone(), Arc::downgrade(&fresh));
+    fresh
+}
+
+/// Completes `BrowserHost::shutdown_sidecar`, detaching when bound to a shared session or tearing
+/// down an unbound connection without disturbing any sibling window's live sidecar socket.
+pub(crate) fn shutdown_host(
+    binding: Option<MuxBinding>,
+    effect: EngineEffect,
+    fallback_sock: Option<PathBuf>,
+    profile: Option<&Path>,
+) {
+    if let Some(binding) = binding {
+        binding.detach_shutdown();
+        if let EngineEffect::Shutdown { outbox: Some(tx), .. } = effect {
+            drop(tx);
+        }
+        return;
+    }
+    let EngineEffect::Shutdown { outbox, sock, unlink_default, tx_done, sidecar } = effect else { return };
+    let target = sock.or_else(|| unlink_default.then_some(fallback_sock).flatten());
+    if let Some(sock) = target
+        && !has_live_session_for_sock(&sock, profile)
+    {
+        std::fs::remove_file(sock).ok();
+    }
+    shutdown_raw_tx(outbox, tx_done, sidecar);
+}
+
+pub(crate) fn has_live_session_for_sock(sock: &Path, profile: Option<&Path>) -> bool {
+    mux::has_live_session(&MuxKey::new(sock, profile))
+}
+
+pub(super) fn signal_tx_done(done: &TxDone, state: TxState) {
+    let (lock, cvar) = &**done;
+    *lock.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    cvar.notify_all();
+}
+
+pub(super) fn shutdown_raw_tx(outbox: Option<Sender<HostMsg>>, tx_done: Option<TxDone>, sidecar: Option<SidecarId>) {
+    const SHUTDOWN_WAIT: Duration = Duration::from_millis(200);
+    let deadline = Instant::now() + SHUTDOWN_WAIT;
+    let mut shutdown_sent = false;
+    if let Some(tx) = outbox {
+        let queued = tx.send(HostMsg::Shutdown).is_ok();
+        drop(tx);
+        if queued && let Some(done) = tx_done {
+            let (lock, cvar) = &*done;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (state, _) = cvar
+                .wait_timeout_while(guard, remaining, |s| *s == TxState::Running)
+                .unwrap_or_else(PoisonError::into_inner);
+            shutdown_sent = *state == TxState::ShutdownSent;
+        }
+    }
+    if let Some(sidecar) = sidecar {
+        let wait = if shutdown_sent { deadline.saturating_duration_since(Instant::now()) } else { Duration::ZERO };
+        wait_exit_or_kill(sidecar, wait);
+    }
+}
 
 /// What the app shares with the threads that talk to its engine.
 #[derive(Clone)]
 pub(crate) struct Link {
     pub generation: u64,
     pub shared: Arc<Mutex<SharedEngine>>,
-    pub inbox_tx: Sender<EngineMsg>,
+    pub inbox_tx: Sender<(u64, EngineMsg)>,
     pub surfaces: Surfaces,
     pub waker: Option<Waker>,
+    /// Logical `(socket_path, profile_dir)` key for in-process sidecar multiplexing.
+    pub mux_key: MuxKey,
+    /// Host's live mux binding slot, populated on attach so `shutdown_sidecar` / `Drop` detach cleanly.
+    pub mux_binding: Arc<Mutex<MuxBindingSlot>>,
+    /// Session created by `wire_stream` for this connect attempt (read by `answers` and `proc` watcher).
+    pub mux_slot: Arc<Mutex<Option<Arc<mux::MuxSession>>>>,
     /// Its socket, removed once it's gone, so the next connect starts a new engine instead of
     /// reaching the old one while Windows still ends it.
     pub sock: PathBuf,
@@ -54,15 +174,19 @@ pub(crate) struct Link {
     pub profile: Option<PathBuf>,
     /// In-memory tail of this spawned engine's stderr (populated on spawn; `None` for reused sockets).
     pub stderr: Option<engine_log::StderrTail>,
-    /// The tabs that waited when the connect began, by id: sent the moment the engine is
-    /// connected, behind Hello, without waiting for the app's next turn.
+    /// Tabs that waited when the connect began, sent immediately behind `Hello`.
     pub opens: Vec<(u64, HostMsg)>,
     /// Verified `<id>:<sha256>:<dir>` specs passed as `--extension` arguments when spawning.
     pub extension_args: Vec<String>,
     pub profile_permissions: Vec<crate::prompts::SiteDecision>,
     pub preview_chunk_budget: Arc<crate::preview::PreviewChunkBudget>,
+    /// True when the host window settled on software presentation (`SoftwareCpu` / `SoftwareGpu`).
+    pub software_frames: bool,
+    /// Shared pure-CPU `Pixels` toggle inherited by surfaces recreated on `TabList` reconnect.
+    pub cpu_pixels_mode: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
-    pub dmabuf_pools: Arc<Mutex<Option<Arc<Mutex<crate::dmabuf::Pools>>>>>,
+    pub dmabuf_pools: Arc<Mutex<Option<Arc<crate::dmabuf::SharedPools>>>>,
+    pub cpu_slots: Arc<Mutex<Option<Arc<SharedCpuSlots>>>>,
 }
 
 impl Link {
@@ -71,8 +195,7 @@ impl Link {
     }
 
     fn step_wake(&self, event: EngineEvent) {
-        let effect = self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(event);
-        if matches!(effect, EngineEffect::Wake) {
+        if matches!(self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(event), EngineEffect::Wake) {
             self.wake();
         }
     }
@@ -82,11 +205,19 @@ impl Link {
     }
 
     fn mark_hung(&self) {
-        self.step_wake(EngineEvent::Hung { generation: self.generation });
+        if let Some(session) = self.mux_slot.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            session.mark_hung();
+        } else {
+            self.step_wake(EngineEvent::Hung { generation: self.generation });
+        }
     }
 
     fn recover_hung(&self) {
-        self.step_wake(EngineEvent::Recovered { generation: self.generation });
+        if let Some(session) = self.mux_slot.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            session.recover_hung();
+        } else {
+            self.step_wake(EngineEvent::Recovered { generation: self.generation });
+        }
     }
 
     pub(super) fn wake(&self) {
@@ -101,10 +232,61 @@ impl Link {
     }
 }
 
-/// The engine went away on its own (the app's `shutdown_sidecar` transitions out of `Connected`
-/// first): the pane says so, and Retry starts it again. Returns whether the transition applied for
-/// `link`'s generation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_lost_effect(
+    shared: &Mutex<SharedEngine>,
+    generation: u64,
+    profile: Option<&Path>,
+    waker: Option<&Waker>,
+    fault: &Fault,
+    ended: Option<Ended>,
+    ended_label: &str,
+    stderr_suffix: &str,
+    logged_ended: &mut bool,
+) -> (bool, bool) {
+    let effect = shared
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .step(EngineEvent::Lost { generation, fault: fault.clone() });
+    if !*logged_ended
+        && !matches!(effect, EngineEffect::IdleLost | EngineEffect::RetryFresh | EngineEffect::None)
+        && let Some(ended) = ended
+    {
+        eprintln!("browser engine: ended with {ended}");
+        *logged_ended = true;
+    }
+    let remove_sock = match effect {
+        EngineEffect::RetryFresh => {
+            engine_log::log(profile, &format!("gen={generation} retry-fresh (reused socket closed before ready)"));
+            true
+        }
+        EngineEffect::IdleLost => {
+            engine_log::log(profile, &format!("gen={generation} idle-exit"));
+            true
+        }
+        EngineEffect::LostFirst => {
+            engine_log::log(profile, &format!("gen={generation} lost fault={fault} ended={ended_label}{stderr_suffix}"));
+            rune::marks::mark("browser.engine.lost");
+            true
+        }
+        EngineEffect::Wake => {
+            engine_log::log(profile, &format!("gen={generation} lost-update fault={fault} ended={ended_label}"));
+            false
+        }
+        _ => return (false, false),
+    };
+    if let Some(w) = waker {
+        w();
+    }
+    (true, remove_sock)
+}
+
+/// The engine went away on its own: notifies the shared [`mux::MuxSession`] (if attached) or the
+/// single `link` when setup failed before a session existed.
 pub(super) fn lost(link: &Link, ended: Option<Ended>) -> bool {
+    if let Some(session) = link.mux_slot.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        return session.on_process_exited(ended);
+    }
     if !link.current() {
         return false;
     }
@@ -113,589 +295,394 @@ pub(super) fn lost(link: &Link, ended: Option<Ended>) -> bool {
     } else {
         Fault::Stopped { ended, stderr: link.stderr.as_ref().and_then(engine_log::StderrTail::brief) }
     };
-    let effect = link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Lost {
-        generation: link.generation,
-        fault: fault.clone(),
-    });
-    if !matches!(effect, EngineEffect::IdleLost | EngineEffect::RetryFresh)
-        && let Some(ended) = ended
-    {
-        eprintln!("browser engine: ended with {ended}");
-    }
-    let ended_label = || ended.map_or_else(|| "none".to_owned(), |e| e.to_string());
-    let remove_sock = match effect {
-        EngineEffect::RetryFresh => {
-            engine_log::log(
-                link.profile.as_deref(),
-                &format!("gen={} retry-fresh (reused socket closed before ready)", link.generation),
-            );
-            true
-        }
-        EngineEffect::IdleLost => {
-            engine_log::log(link.profile.as_deref(), &format!("gen={} idle-exit", link.generation));
-            true
-        }
-        EngineEffect::LostFirst => {
-            engine_log::log(
-                link.profile.as_deref(),
-                &format!("gen={} lost fault={fault} ended={}{}", link.generation, ended_label(), link.stderr_suffix()),
-            );
-            rune::marks::mark("browser.engine.lost");
-            true
-        }
-        EngineEffect::Wake => {
-            engine_log::log(
-                link.profile.as_deref(),
-                &format!("gen={} lost-update fault={fault} ended={}", link.generation, ended_label()),
-            );
-            false
-        }
-        _ => return false,
-    };
-    if remove_sock {
+    let ended_label = ended.map_or_else(|| "none".to_owned(), |e| e.to_string());
+    let mut logged = false;
+    let (applied, remove_sock) = apply_lost_effect(
+        &link.shared, link.generation, link.profile.as_deref(), link.waker.as_ref(),
+        &fault, ended, &ended_label, &link.stderr_suffix(), &mut logged,
+    );
+    if remove_sock && !mux::has_live_session(&link.mux_key) {
         std::fs::remove_file(&link.sock).ok();
     }
-    link.wake();
-    true
+    applied
 }
 
-/// Whether the engine answers `msg` with a message of its own soon.
-fn expects_answer(msg: &HostMsg) -> bool {
-    matches!(
-        msg,
-        HostMsg::Hello { .. }
-            | HostMsg::OpenTab { .. }
-            | HostMsg::Navigate { .. }
-            | HostMsg::Reload { .. }
-            | HostMsg::CdpCall { .. }
-            | HostMsg::SiteCookies { .. }
-            | HostMsg::ClearSite { .. }
-            | HostMsg::ListExtensions { .. }
-            | HostMsg::UninstallExtension { .. }
-            | HostMsg::ReloadExtension { .. }
-            | HostMsg::ClickExtension { .. }
-    )
+pub(super) enum Route { Tab(u64), Request(u64, Option<u64>), SingleActive, Broadcast, Ignore }
+
+pub(super) fn classify_engine_msg(msg: &EngineMsg) -> Route {
+    match msg {
+        EngineMsg::ProfileCookies { request_id, .. }
+        | EngineMsg::ProfileCookiesImported { request_id, .. }
+        | EngineMsg::ProfileProbeReady { request_id, .. }
+        | EngineMsg::ProfileActionDone { request_id, .. } => Route::Request(*request_id, None),
+        EngineMsg::CdpResponse { tab_id, request_id, .. } => Route::Request(*request_id, Some(*tab_id)),
+        EngineMsg::PreviewDenied { tab_id } | EngineMsg::Refused { tab_id, .. }
+        | EngineMsg::ControlledPermissionRefused { tab_id, .. } | EngineMsg::Dialog { tab_id, .. }
+        | EngineMsg::DialogsReset { tab_id } | EngineMsg::PermissionRequest { tab_id, .. }
+        | EngineMsg::PermissionDismissed { tab_id, .. } | EngineMsg::AuthRequest { tab_id, .. }
+        | EngineMsg::AuthReset { tab_id } | EngineMsg::AuthAgentRequired { tab_id, .. }
+        | EngineMsg::PopupOpen { tab_id, .. } | EngineMsg::PopupBlocked { tab_id, .. }
+        | EngineMsg::AppLinkBlocked { tab_id, .. } | EngineMsg::PasskeyRefused { tab_id, .. }
+        | EngineMsg::FileChooserBlocked { tab_id } | EngineMsg::CopiedImage { tab_id, .. }
+        | EngineMsg::CopyImageFailed { tab_id, .. } | EngineMsg::CopiedText { tab_id, .. }
+        | EngineMsg::DownloadOnlyTab { tab_id } | EngineMsg::FindResult { tab_id, .. }
+        | EngineMsg::ContextMenu { tab_id, .. } | EngineMsg::PageDiagnostic { tab_id, .. }
+        | EngineMsg::InspectState { tab_id, .. } | EngineMsg::CdpEvent { tab_id, .. }
+        | EngineMsg::Download { tab_id, .. } | EngineMsg::DownloadSaveRequest { tab_id, .. }
+        | EngineMsg::ExtensionFocusTab { tab_id } | EngineMsg::ExtensionWakeTab { tab_id, .. }
+        | EngineMsg::ImeCursor { tab_id, .. } => Route::Tab(*tab_id),
+        EngineMsg::ExtensionOpenTab { .. } | EngineMsg::ExtensionNotificationShow { .. } => Route::SingleActive,
+        EngineMsg::ExtensionReloaded { .. } | EngineMsg::ExtensionIntegrityFailed { .. }
+        | EngineMsg::ExtensionNotificationClear { .. } => Route::Broadcast,
+        _ => Route::Ignore,
+    }
 }
 
-/// Pending-answer deadline state for one sidecar socket connection.
-#[derive(Clone, Copy, Default)]
-enum AskState {
-    #[default]
-    BeforeHello,
-    Connecting { since: Instant },
-    Idle,
-    Waiting { since: Instant },
-    Hung,
-    Over,
+pub(super) fn host_request_id(msg: &HostMsg) -> Option<u64> {
+    match msg {
+        HostMsg::ListExtensions { request_id } | HostMsg::CdpCall { request_id, .. }
+        | HostMsg::TypedCdpCall { request_id, .. } | HostMsg::SiteCookies { request_id, .. }
+        | HostMsg::ClearSite { request_id, .. } | HostMsg::ClearSiteCache { request_id, .. }
+        | HostMsg::UploadFiles { request_id, .. } | HostMsg::DropFiles { request_id, .. }
+        | HostMsg::ProfileCookiesList { request_id, .. } | HostMsg::ProfileCookiesSet { request_id, .. }
+        | HostMsg::ProfileCookieDelete { request_id, .. } | HostMsg::ProfileProbeCookies { request_id }
+        | HostMsg::ClearProfileData { request_id, .. } | HostMsg::SyncRemoteCookies { request_id, .. } => Some(*request_id),
+        _ => None,
+    }
 }
 
-enum AskEvent {
-    Asked(Instant),
-    Heard,
-    DeadlinePassed,
-    Ended,
-}
-
-enum AskEffect {
-    None,
-    Notify,
-    RecoverAndNotify,
-    MarkHung { startup: bool },
-}
-
-impl AskState {
-    fn step(&mut self, event: AskEvent) -> AskEffect {
-        match (*self, event) {
-            (Self::BeforeHello, AskEvent::Asked(since)) => {
-                *self = Self::Connecting { since };
-                AskEffect::Notify
-            }
-            (Self::Connecting { .. } | Self::BeforeHello | Self::Waiting { .. }, AskEvent::Heard) => {
-                *self = Self::Idle;
-                AskEffect::Notify
-            }
-            (Self::Connecting { .. }, AskEvent::DeadlinePassed) => {
-                *self = Self::Hung;
-                AskEffect::MarkHung { startup: true }
-            }
-            (Self::Idle, AskEvent::Asked(since)) => {
-                *self = Self::Waiting { since };
-                AskEffect::Notify
-            }
-            (Self::Hung, AskEvent::Heard) => {
-                *self = Self::Idle;
-                AskEffect::RecoverAndNotify
-            }
-            (Self::Waiting { .. }, AskEvent::DeadlinePassed) => {
-                *self = Self::Hung;
-                AskEffect::MarkHung { startup: false }
-            }
-            (_, AskEvent::Ended) => {
-                *self = Self::Over;
-                AskEffect::Notify
-            }
-            _ => AskEffect::None,
+fn push_cpu_paint(
+    paint: WirePaintBytes<'_>,
+    surfaces: &Surfaces,
+    #[cfg(target_os = "linux")] frames: &mut crate::dmabuf::Frames,
+    #[cfg(target_os = "linux")] pools: &crate::dmabuf::SharedPools,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let (tab_id, frame_id) = (paint.tab_id, paint.frame_id);
+        frames.step(crate::dmabuf::Frames::Bgra);
+        pools.settle(|p| p.forget(tab_id));
+        if paint.push(surfaces) {
+            pools.settle(|p| {
+                p.ack_bgra(tab_id, frame_id);
+                None
+            });
         }
     }
-}
-
-#[derive(Default)]
-struct Answers {
-    state: Mutex<AskState>,
-    changed: Condvar,
-}
-
-impl Answers {
-    fn ask(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let eff = state.step(AskEvent::Asked(Instant::now()));
-        if matches!(eff, AskEffect::Notify) {
-            self.changed.notify_all();
-        }
-    }
-
-    /// Any message answers; one after the pane said the engine isn't responding takes that back.
-    fn heard(&self, link: &Link) {
-        let effect = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let effect = state.step(AskEvent::Heard);
-            if matches!(effect, AskEffect::Notify | AskEffect::RecoverAndNotify) {
-                self.changed.notify_all();
-            }
-            effect
-        };
-        if matches!(effect, AskEffect::RecoverAndNotify) {
-            engine_log::log(link.profile.as_deref(), &format!("gen={} recovered-from-hung", link.generation));
-            link.recover_hung();
-        }
-    }
-
-    fn end(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.step(AskEvent::Ended);
-        self.changed.notify_all();
-    }
-
-    /// Sleeps until a request is asked, then until it's answered or its deadline passes.
-    fn watch(&self, link: &Link) {
-        loop {
-            let (startup, deadline) = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                loop {
-                    let (since, deadline) = match *state {
-                        AskState::Over => return,
-                        AskState::BeforeHello | AskState::Idle | AskState::Hung => {
-                            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-                            continue;
-                        }
-                        AskState::Connecting { since } => (since, CONNECT_DEADLINE),
-                        AskState::Waiting { since } => (since, ANSWER_DEADLINE),
-                    };
-                    let left = deadline.saturating_sub(since.elapsed());
-                    if !left.is_zero() {
-                        state = self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
-                        continue;
-                    }
-                    if let AskEffect::MarkHung { startup } = state.step(AskEvent::DeadlinePassed) {
-                        break (startup, deadline);
-                    }
-                }
-            };
-            engine_log::log(
-                link.profile.as_deref(),
-                &format!(
-                    "gen={} hung stage={} deadline={}s{}",
-                    link.generation,
-                    if startup { "connecting" } else { "ready" },
-                    deadline.as_secs(),
-                    link.stderr_suffix(),
-                ),
-            );
-            rune::marks::mark("browser.engine.hung");
-            link.mark_hung();
-        }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = paint.push(surfaces);
     }
 }
 
-/// Outcome of attaching a connected `UnixStream` to [`SharedEngine`] (`Attached`, `Stale` when
-/// `link.generation` was superseded, or `Failed` when `try_clone` failed and reported via `lost`).
+/// Outcome of attaching a connected `UnixStream` to [`SharedEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireResult { Attached, Stale, Failed }
 
-pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link: &Link, origin: ConnectOrigin) -> WireResult {
+pub(crate) fn wire_stream(
+    stream: UnixStream,
+    mach_service: Option<String>,
+    link: &Link,
+    origin: ConnectOrigin,
+    sidecar: Option<SidecarId>,
+    spawned_pid: Option<u32>,
+) -> WireResult {
+    #[cfg(windows)]
+    let peer_process = cpu_slots::resolve_verified_peer_process(&stream, spawned_pid);
+    #[cfg(not(windows))]
+    let _ = spawned_pid;
     let Ok(reader_stream) = stream.try_clone() else {
         drop(stream);
         return if lost(link, None) { WireResult::Failed } else { WireResult::Stale };
     };
-    let (tx, rx) = mpsc::channel::<HostMsg>();
-    tx.send(HostMsg::Hello {
-        mach_service,
-        pid: std::process::id(),
-        prompts: true,
-        extensions: true,
-        download_save: true,
-        tab_lifecycle: true,
-    })
-    .ok();
-    let mut early = EarlyOpensMap::new();
-    for (id, open) in &link.opens {
-        let is_agent = matches!(open, HostMsg::OpenTab { agent_driven: true, .. });
-        if let HostMsg::OpenTab { url, width_pt, height_pt, scale, .. } = open {
-            early.insert(*id, (url.clone(), (*width_pt, *height_pt, *scale)));
-        }
-        tx.send(open.clone()).ok();
-        if is_agent {
-            tx.send(HostMsg::SetAgentDriven { tab_id: *id, agent_driven: true }).ok();
-        }
-    }
-    #[cfg(target_os = "linux")]
-    let frames_tx = tx.clone();
-    let attached = link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Attach {
-        generation: link.generation,
-        origin,
-        sock: link.sock.clone(),
-        outbox: tx,
-        early,
-    });
-    if matches!(attached, EngineEffect::Rejected) {
+    if !link.current() {
+        drop(reader_stream);
+        drop(stream);
         return WireResult::Stale;
     }
-    link.wake();
+
+    let (raw_tx, raw_rx) = mpsc::channel::<HostMsg>();
+    let tx_done: TxDone = Arc::new((Mutex::new(TxState::Running), Condvar::new()));
+    let shared_surfaces: Surfaces = Arc::new(Mutex::new(HashMap::new()));
+
+    #[cfg(target_os = "macos")]
+    let (mach_receiver, mach_service) = if mach_service.is_some() {
+        (None, mach_service)
+    } else {
+        let ack_shared = Arc::new(Mutex::new(SharedEngine::new(EngineStatus::Connecting)));
+        let ack_probe = ack_shared.lock().unwrap_or_else(PoisonError::into_inner).probe();
+        {
+            let mut s = ack_shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if let EngineEffect::Generation(gen_id) = s.step(EngineEvent::BeginConnect) {
+                s.step(EngineEvent::Attach {
+                    generation: gen_id,
+                    origin,
+                    sock: link.sock.clone(),
+                    outbox: raw_tx.clone(),
+                    tx_done: tx_done.clone(),
+                    sidecar: None,
+                    early: crate::machine::EarlyOpensMap::new(),
+                });
+                s.step(EngineEvent::Ready);
+            }
+        }
+        match crate::mach_pipe::MachReceiver::start_with_ack(
+            shared_surfaces.clone(),
+            Some((ack_shared, ack_probe)),
+            mux::next_receiver_tag(),
+        ) {
+            Ok(receiver) => {
+                let name = receiver.service_name.clone();
+                (Some(receiver), Some(name))
+            }
+            Err(_) => (None, None),
+        }
+    };
+
+    raw_tx
+        .send(HostMsg::Hello {
+            mach_service,
+            pid: std::process::id(),
+            prompts: true,
+            extensions: true,
+            download_save: true,
+            tab_lifecycle: true,
+            software_frames: link.software_frames,
+            cpu_shm_version: crate::protocol::CPU_SHM_PROTOCOL_VERSION,
+        })
+        .ok();
+
+    #[cfg(unix)]
+    let pending_grant_fds: cpu_slots::PendingGrantFds = Arc::default();
+    #[cfg(unix)]
+    let tx_grant_fds = pending_grant_fds.clone();
+    #[cfg(target_os = "linux")]
+    let pools = Arc::new(crate::dmabuf::SharedPools::new(crate::dmabuf::Pools::new(raw_tx.clone())));
+    let cpu_slots = Arc::new(SharedCpuSlots::new(
+        raw_tx.clone(),
+        #[cfg(unix)]
+        pending_grant_fds,
+        #[cfg(windows)]
+        peer_process,
+    ));
+
+    let session = mux::MuxSession::new(
+        link, origin, raw_tx, tx_done.clone(), sidecar, shared_surfaces, cpu_slots.clone(),
+        #[cfg(target_os = "linux")]
+        pools.clone(),
+    );
+    if !matches!(session.attach_client(link, origin), mux::AttachOutcome::Attached) {
+        #[cfg(target_os = "macos")]
+        drop(mach_receiver);
+        return WireResult::Stale;
+    }
+    *link.mux_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(session.clone());
+    mux::register_session(&session);
 
     let answers = Arc::new(Answers::default());
     let (watched, watcher) = (answers.clone(), link.clone());
     std::thread::Builder::new().name("rune-browser-answers".into()).spawn(move || watched.watch(&watcher)).ok();
 
     let asked = answers.clone();
-    let chunk_budget = link.preview_chunk_budget.clone();
-    std::thread::Builder::new()
-        .name("rune-browser-tx".into())
-        .spawn(move || {
-            let mut writer = stream;
-            while let Ok(msg) = rx.recv() {
-                let is_shutdown = matches!(msg, HostMsg::Shutdown);
-                if let Ok(mut line) = serde_json::to_string(&msg) {
-                    line.push('\n');
-                    if writer.write_all(line.as_bytes()).is_err() {
-                        break;
-                    }
-                    writer.flush().ok();
-                    if expects_answer(&msg) {
-                        asked.ask();
-                    }
-                }
-                if is_shutdown {
-                    break;
-                }
-            }
-            chunk_budget.reset();
-            asked.end();
-        })
-        .ok();
-
-    let link = link.clone();
-    std::thread::Builder::new()
-        .name("rune-browser-rx".into())
-        .spawn(move || {
-            #[cfg(target_os = "linux")]
-            let mut reader = crate::fd_lines::FdLines::new(reader_stream);
-            #[cfg(not(target_os = "linux"))]
-            let mut reader = BufReader::new(reader_stream);
-            #[cfg(target_os = "linux")]
-            let (pools, mut frames) = (
-                Arc::new(Mutex::new(crate::dmabuf::Pools::new(frames_tx))),
-                crate::dmabuf::Frames::None,
-            );
-            #[cfg(target_os = "linux")]
-            {
-                *link.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner) = Some(pools.clone());
-            }
-            #[cfg(not(target_os = "linux"))]
-            let (mut line, mut raw_buf, mut last_large_at) =
-                (String::new(), Vec::<u8>::new(), Option::<Instant>::None);
-            loop {
-                #[cfg(target_os = "linux")]
-                let (line_bytes, line_at) = {
-                    let Ok((bytes, at)) = reader.read_line_bytes() else { break };
-                    if bytes.is_empty() || !link.current() { break; }
-                    (bytes, at)
-                };
-                #[cfg(not(target_os = "linux"))]
-                let line_bytes: &[u8] = {
-                    const SHRINK_IDLE: Duration = Duration::from_secs(5);
-                    if line.len() > 64 * 1024 || raw_buf.len() > 64 * 1024 {
-                        last_large_at = Some(Instant::now());
-                    }
-                    let idle = last_large_at.is_none_or(|t| t.elapsed() >= SHRINK_IDLE);
-                    line.clear();
-                    raw_buf.clear();
-                    if idle {
-                        if line.capacity() > 256 * 1024 { line.shrink_to(64 * 1024); }
-                        if raw_buf.capacity() > 256 * 1024 { raw_buf.shrink_to(64 * 1024); }
-                        last_large_at = None;
-                    }
-                    match read_bounded_wire_line(&mut reader, &mut raw_buf, &mut line) {
-                        BoundedLine::Line => {
-                            if !link.current() { break; }
-                        }
-                        BoundedLine::Oversized => {
-                            if !link.current() { break; }
-                            continue;
-                        }
-                        BoundedLine::Eof => break,
-                    }
-                    line.as_bytes()
-                };
-                if line_bytes.starts_with(b"{\"type\":\"cpu_frame\",")
-                    && let Some(paint) = parse_cpu_frame_bytes(line_bytes).or_else(|| {
-                        serde_json::from_slice::<WirePaint>(line_bytes).ok().map(WirePaint::into_bytes)
-                    })
+    let tx_session = session.clone();
+    struct TxDoneGuard { done: TxDone, shutdown_sent: bool }
+    impl Drop for TxDoneGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.done;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) =
+                if self.shutdown_sent { TxState::ShutdownSent } else { TxState::Ended };
+            cvar.notify_all();
+        }
+    }
+    let tx_done_err = tx_done.clone();
+    let tx_spawn = std::thread::Builder::new().name("rune-browser-tx".into()).spawn(move || {
+        let mut tx_guard = TxDoneGuard { done: tx_done, shutdown_sent: false };
+        const MAX_TX_BATCH: usize = 64;
+        const TX_BATCH_INIT_CAP: usize = 16;
+        const TX_BUF_CAP: usize = 8 * 1024;
+        const TX_SHRINK_ABOVE: usize = 64 * 1024;
+        let mut writer = stream;
+        let mut batch: Vec<HostMsg> = Vec::with_capacity(TX_BATCH_INIT_CAP);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(TX_BUF_CAP);
+        while let Ok(first) = raw_rx.recv() {
+            let mut is_shutdown = matches!(first, HostMsg::Shutdown);
+            batch.push(first);
+            while !is_shutdown && batch.len() < MAX_TX_BATCH {
+                let Ok(next) = raw_rx.try_recv() else { break };
+                if let (Some(HostMsg::Resize { tab_id: a, .. }), HostMsg::Resize { tab_id: b, .. }) = (batch.last(), &next)
+                    && *a == *b
                 {
-                    answers.heard(&link);
-                    #[cfg(target_os = "linux")]
-                    {
-                        frames.step(crate::dmabuf::Frames::Bgra);
-                        pools.lock().unwrap_or_else(PoisonError::into_inner).forget(paint.tab_id);
-                    }
-                    paint.push(&link.surfaces);
+                    if let Some(slot) = batch.last_mut() { *slot = next; }
                     continue;
                 }
-                let Ok(msg) = serde_json::from_slice::<EngineMsg>(line_bytes) else { continue };
-                answers.heard(&link);
-                #[cfg(target_os = "linux")]
-                match msg {
-                    EngineMsg::DmabufPool { tab_id, pool, buffers, width, height, stride, offset, modifier } => {
-                        let info = crate::dmabuf::PoolInfo { tab_id, pool, buffers, size: [width, height], stride, offset, modifier };
-                        pools.lock().unwrap_or_else(PoisonError::into_inner).add(info, reader.take_fds(line_at));
-                        continue;
+                is_shutdown = matches!(next, HostMsg::Shutdown);
+                batch.push(next);
+            }
+            raw_buf.clear();
+            let mut needs_answer = false;
+            #[cfg(unix)]
+            let mut write_failed = false;
+            for msg in batch.drain(..) {
+                #[cfg(unix)]
+                if let HostMsg::CpuShmGrant { tab_id, generation, slots, .. } = &msg {
+                    if !raw_buf.is_empty() {
+                        if writer.write_all(&raw_buf).is_err() || writer.flush().is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                        if needs_answer { asked.ask(); needs_answer = false; }
+                        raw_buf.clear();
                     }
-                    EngineMsg::DmabufFrame { tab_id, frame_id, pool, slot } => {
-                        frames.step(crate::dmabuf::Frames::Dmabuf);
-                        paint_event(PaintEvent::Frame);
-                        let surface = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&tab_id).cloned();
-                        pools.lock().unwrap_or_else(PoisonError::into_inner).show(surface.as_ref(), tab_id, frame_id, pool, slot);
-                        continue;
+                    let fds = tx_grant_fds.lock().unwrap_or_else(PoisonError::into_inner)
+                        .remove(&(*tab_id, *generation)).unwrap_or_default();
+                    if fds.len() == *slots as usize && let Ok(mut line) = serde_json::to_vec(&msg) {
+                        line.push(b'\n');
+                        if cpu_slots::write_with_fds(&writer, &line, &fds).is_err() || writer.flush().is_err() {
+                            write_failed = true;
+                            break;
+                        }
                     }
-                    EngineMsg::TabClosed { tab_id } => pools.lock().unwrap_or_else(PoisonError::into_inner).close(tab_id),
-                    _ => {}
+                    continue;
                 }
-                match msg {
-                    EngineMsg::SharedFrame { tab_id, frame_id, width, height, texture, release_fence } => {
+                let mark = raw_buf.len();
+                if serde_json::to_writer(&mut raw_buf, &msg).is_ok() {
+                    raw_buf.push(b'\n');
+                    needs_answer |= expects_answer(&msg);
+                } else {
+                    raw_buf.truncate(mark);
+                }
+            }
+            #[cfg(unix)]
+            if write_failed { break; }
+            if batch.capacity() > MAX_TX_BATCH { batch.shrink_to(TX_BATCH_INIT_CAP); }
+            if !raw_buf.is_empty() {
+                if writer.write_all(&raw_buf).is_err() || writer.flush().is_err() { break; }
+                if needs_answer { asked.ask(); }
+            }
+            raw_buf.clear();
+            if raw_buf.capacity() > TX_SHRINK_ABOVE { raw_buf.shrink_to(TX_BUF_CAP); }
+            if is_shutdown { tx_guard.shutdown_sent = true; break; }
+        }
+        #[cfg(unix)]
+        tx_grant_fds.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        tx_session.reset_all_preview_budgets();
+        asked.end();
+    });
+    if tx_spawn.is_err() {
+        signal_tx_done(&tx_done_err, TxState::Ended);
+    }
+
+    let rx_link = link.clone();
+    std::thread::Builder::new().name("rune-browser-rx".into()).spawn(move || {
+        #[cfg(target_os = "linux")]
+        let mut reader = crate::fd_lines::FdLines::new(reader_stream);
+        #[cfg(not(target_os = "linux"))]
+        let mut reader = BufReader::new(reader_stream);
+        #[cfg(target_os = "linux")]
+        let mut frames = crate::dmabuf::Frames::None;
+        #[cfg(not(target_os = "linux"))]
+        let (mut raw_buf, mut last_large_at) = (Vec::<u8>::new(), Option::<Instant>::None);
+        loop {
+            #[cfg(target_os = "linux")]
+            let (line_bytes, line_at) = {
+                let Ok((bytes, at)) = reader.read_line_bytes() else { break };
+                if bytes.is_empty() || !session.is_live() { break; }
+                (bytes, at)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let line_bytes: &[u8] = {
+                const SHRINK_IDLE: Duration = Duration::from_secs(5);
+                if raw_buf.len() > 64 * 1024 { last_large_at = Some(Instant::now()); }
+                let idle = last_large_at.is_none_or(|t| t.elapsed() >= SHRINK_IDLE);
+                raw_buf.clear();
+                if idle {
+                    if raw_buf.capacity() > 256 * 1024 { raw_buf.shrink_to(64 * 1024); }
+                    last_large_at = None;
+                }
+                match read_bounded_wire_line(&mut reader, &mut raw_buf) {
+                    BoundedLine::Line if !session.is_live() => break,
+                    BoundedLine::Line => {}
+                    BoundedLine::Oversized if !session.is_live() => break,
+                    BoundedLine::Oversized => continue,
+                    BoundedLine::Eof => break,
+                }
+                raw_buf.as_slice()
+            };
+            if line_bytes.starts_with(b"{\"type\":\"cpu_frame\",")
+                && let Some(paint) = parse_cpu_frame_bytes(line_bytes)
+                    .or_else(|| serde_json::from_slice::<WirePaint>(line_bytes).ok().map(WirePaint::into_bytes))
+            {
+                answers.heard(&rx_link);
+                let surfaces = session.surfaces_for_tab(paint.tab_id);
+                push_cpu_paint(paint, &surfaces, #[cfg(target_os = "linux")] &mut frames, #[cfg(target_os = "linux")] &pools);
+                continue;
+            }
+            let Ok(msg) = serde_json::from_slice::<EngineMsg>(line_bytes) else { continue };
+            answers.heard(&rx_link);
+            #[cfg(target_os = "linux")]
+            match msg {
+                EngineMsg::DmabufPool { tab_id, pool, buffers, width, height, stride, offset, modifier } => {
+                    let info = crate::dmabuf::PoolInfo { tab_id, pool, buffers, size: [width, height], stride, offset, modifier };
+                    let fds = reader.take_fds(line_at);
+                    pools.settle(|p| p.add(info, fds));
+                    continue;
+                }
+                EngineMsg::DmabufFrame { tab_id, frame_id, pool, slot } => {
+                    frames.step(crate::dmabuf::Frames::Dmabuf);
+                    let surface = session.surface_for_tab(tab_id);
+                    let target = surface.as_ref().filter(|s| s.allows_gpu_frame());
+                    let mut accepted = false;
+                    pools.settle(|p| { accepted = p.show(target, tab_id, frame_id, pool, slot); None });
+                    if accepted { paint_event(PaintEvent::Frame); }
+                    continue;
+                }
+                EngineMsg::TabClosed { tab_id } => pools.settle(|p| p.close(tab_id)),
+                _ => {}
+            }
+            match msg {
+                EngineMsg::SharedFrame { tab_id, frame_id, width, height, texture, release_fence } => {
+                    paint_event(PaintEvent::Frame);
+                    let surfaces = session.surfaces_for_tab(tab_id);
+                    push_shared(&surfaces, tab_id, frame_id, width, height, texture, release_fence);
+                }
+                EngineMsg::CpuFrame { tab_id, frame_id, width, height, bgra_b64, downscaled } => {
+                    let paint = WirePaintBytes { tab_id, frame_id, width, height, bgra_b64: bgra_b64.as_bytes(), downscaled };
+                    let surfaces = session.surfaces_for_tab(tab_id);
+                    push_cpu_paint(paint, &surfaces, #[cfg(target_os = "linux")] &mut frames, #[cfg(target_os = "linux")] &pools);
+                }
+                EngineMsg::CpuShmRequest { tab_id, request_id, width, height, format } => {
+                    let surfaces = session.surfaces_for_tab(tab_id);
+                    cpu_slots.on_request(&surfaces, tab_id, request_id, width, height, format);
+                }
+                EngineMsg::CpuShmFrame { tab_id, generation, slot, seq, predecessor, width, height, stride, format, full, dirty_rects } => {
+                    let surfaces = session.surfaces_for_tab(tab_id);
+                    if cpu_slots.on_frame(&surfaces, tab_id, generation, slot, seq, predecessor, width, height, stride, format, full, &dirty_rects) {
                         paint_event(PaintEvent::Frame);
-                        push_shared(&link.surfaces, tab_id, frame_id, width, height, texture, release_fence);
-                        continue;
-                    }
-                    EngineMsg::CpuFrame { tab_id, frame_id, width, height, bgra_b64 } => {
                         #[cfg(target_os = "linux")]
                         {
                             frames.step(crate::dmabuf::Frames::Bgra);
-                            pools.lock().unwrap_or_else(PoisonError::into_inner).forget(tab_id);
+                            pools.settle(|p| p.forget(tab_id));
+                            pools.settle(|p| { p.ack_bgra(tab_id, seq); None });
                         }
-                        WirePaintBytes { tab_id, frame_id, width, height, bgra_b64: bgra_b64.as_bytes() }.push(&link.surfaces);
-                        continue;
                     }
-                    EngineMsg::PreviewCredit { req_id, bytes, cancel } => {
-                        link.preview_chunk_budget.on_credit(req_id, bytes as usize, cancel);
-                        continue;
-                    }
-                    ref other => match other {
-                        EngineMsg::Ready { preview_credit, os_sandbox, .. } => {
-                            engine_log::log(link.profile.as_deref(), &format!("gen={} ready os_sandbox={os_sandbox}", link.generation));
-                            link.preview_chunk_budget.set_credit_enabled(*preview_credit);
-                        }
-                        EngineMsg::PreviewFetch { req_id, tab_id, .. } => link.preview_chunk_budget.on_fetch(*req_id, *tab_id),
-                        EngineMsg::TabClosed { tab_id } => link.preview_chunk_budget.cancel_tab(*tab_id),
-                        EngineMsg::TabList { tabs } => {
-                            let mut surfaces = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
-                            for tab in tabs {
-                                surfaces.entry(tab.tab_id).or_default();
-                            }
-                        }
+                }
+                EngineMsg::CpuShmRelease { tab_id, generation } => cpu_slots.on_release(tab_id, generation),
+                EngineMsg::PreviewCredit { req_id, bytes, cancel } => session.on_preview_credit(req_id, bytes as usize, cancel),
+                other => {
+                    match &other {
+                        EngineMsg::Ready { cpu_shm_version, .. } => cpu_slots.on_ready(*cpu_shm_version),
+                        EngineMsg::TabClosed { tab_id } => cpu_slots.on_tab_closed(*tab_id),
                         _ => {}
-                    },
-                }
-                link.inbox_tx.send(msg).ok();
-                link.wake();
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let mut slot = link.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &pools)) {
-                    *slot = None;
+                    }
+                    session.dispatch_engine_msg(other);
                 }
             }
-            link.preview_chunk_budget.reset();
-            answers.end();
-            lost(&link, None);
-        })
-        .ok();
+        }
+        session.on_rx_exit();
+        cpu_slots.clear_all();
+        answers.end();
+        #[cfg(target_os = "macos")]
+        drop(mach_receiver);
+    }).ok();
     WireResult::Attached
-}
-
-#[derive(serde::Deserialize)]
-struct WirePaint<'a> {
-    tab_id: u64,
-    frame_id: u64,
-    width: u32,
-    height: u32,
-    bgra_b64: &'a str,
-}
-
-struct WirePaintBytes<'a> {
-    tab_id: u64,
-    frame_id: u64,
-    width: u32,
-    height: u32,
-    bgra_b64: &'a [u8],
-}
-
-impl<'a> WirePaint<'a> {
-    fn into_bytes(self) -> WirePaintBytes<'a> {
-        WirePaintBytes {
-            tab_id: self.tab_id,
-            frame_id: self.frame_id,
-            width: self.width,
-            height: self.height,
-            bgra_b64: self.bgra_b64.as_bytes(),
-        }
-    }
-}
-
-impl WirePaintBytes<'_> {
-    fn push(self, surfaces: &Surfaces) {
-        let surface = surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&self.tab_id).cloned();
-        if let Some(surface) = surface && let Some(bytes) = decode_frame(self.width, self.height, self.bgra_b64) {
-            frame::push_bgra(&surface, self.width, self.height, bytes, self.frame_id);
-            paint_event(PaintEvent::Frame);
-        }
-    }
-}
-
-fn take_ascii_u64(input: &[u8]) -> Option<(u64, &[u8])> {
-    let digits = input.iter().take_while(|b| b.is_ascii_digit()).count();
-    (digits > 0).then_some(())?;
-    Some((std::str::from_utf8(&input[..digits]).ok()?.parse::<u64>().ok()?, &input[digits..]))
-}
-
-fn take_field<'a>(s: &'a [u8], key: &[u8]) -> Option<(u64, &'a [u8])> {
-    take_ascii_u64(s.strip_prefix(key)?)
-}
-
-/// Parses the canonical `serde_json` layout emitted by `opencode-browser-engine` for `CpuFrame`
-/// without scanning the multi-megabyte base64 payload for escapes (`base64::decode` validates it).
-fn parse_cpu_frame_bytes(line: &[u8]) -> Option<WirePaintBytes<'_>> {
-    let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
-    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-    let (tab_id, rest) = take_field(trimmed, b"{\"type\":\"cpu_frame\",\"tab_id\":")?;
-    let (frame_id, rest) = take_field(rest, b",\"frame_id\":")?;
-    let (width, rest) = take_field(rest, b",\"width\":")?;
-    let (height, rest) = take_field(rest, b",\"height\":")?;
-    let bgra_b64 = rest.strip_prefix(b",\"bgra_b64\":\"")?.strip_suffix(b"\"}")?;
-    let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-    let raw_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-    (raw_len > 0 && base64::encoded_len(raw_len, true)? == bgra_b64.len())
-        .then_some(WirePaintBytes { tab_id, frame_id, width, height, bgra_b64 })
-}
-
-pub(crate) enum PaintEvent { Navigate, Frame }
-
-#[derive(Clone, Copy)]
-enum PaintTrace { Start, NavigatedBeforeFirst, AwaitNavigation, AwaitPaint, Complete }
-
-impl PaintTrace {
-    fn step(&mut self, event: PaintEvent) -> &'static [&'static str] {
-        use PaintTrace::*;
-        let (next, marks): (_, &[_]) = match (*self, event) {
-            (Start, PaintEvent::Navigate) => (NavigatedBeforeFirst, &[]),
-            (Start, PaintEvent::Frame) => (AwaitNavigation, &["browser.page.first_frame"]),
-            (NavigatedBeforeFirst, PaintEvent::Frame) => {
-                (Complete, &["browser.page.first_frame", "browser.page.painted"])
-            }
-            (AwaitNavigation, PaintEvent::Navigate) => (AwaitPaint, &[]),
-            (AwaitPaint, PaintEvent::Frame) => (Complete, &["browser.page.painted"]),
-            _ => return &[],
-        };
-        *self = next;
-        marks
-    }
-}
-
-pub(crate) fn paint_event(event: PaintEvent) {
-    static TRACE: Mutex<PaintTrace> = Mutex::new(PaintTrace::Start);
-    let mut trace = TRACE.lock().unwrap_or_else(PoisonError::into_inner);
-    for mark in trace.step(event) {
-        rune::marks::mark(mark);
-    }
-}
-
-/// `on_paint` sends one tightly packed, top-down BGRA plane with standard padded base64.
-fn decode_frame(width: u32, height: u32, encoded: &[u8]) -> Option<Vec<u8>> {
-    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-    if len == 0 || base64::encoded_len(len, true)? != encoded.len() {
-        return None;
-    }
-    base64::engine::general_purpose::STANDARD.decode(encoded).ok().filter(|b| b.len() == len)
-}
-
-#[cfg(windows)]
-fn push_shared(surfaces: &Surfaces, tab_id: u64, frame_id: u64, width: u32, height: u32, texture: String, release_fence: String) {
-    let surface = surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&tab_id).cloned();
-    if let Some(surface) = surface {
-        let frame = rune::native_surface::windows::SharedTexture::named(texture, width, height)
-            .release_fence(release_fence, frame_id);
-        surface.push_shared(frame, frame_id).ok();
-    }
-}
-
-#[cfg(not(windows))]
-fn push_shared(_: &Surfaces, _: u64, _: u64, _: u32, _: u32, _: String, _: String) {}
-
-#[cfg(not(target_os = "linux"))]
-enum BoundedLine {
-    Line,
-    Oversized,
-    Eof,
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_bounded_wire_line<R: BufRead>(reader: &mut R, raw: &mut Vec<u8>, out: &mut String) -> BoundedLine {
-    const MAX_WIRE_LINE_BYTES: usize = 32 * 1024 * 1024;
-    raw.clear();
-    let mut oversized = false;
-    loop {
-        let Ok(avail) = reader.fill_buf() else { return BoundedLine::Eof };
-        if avail.is_empty() {
-            if raw.is_empty() && !oversized {
-                return BoundedLine::Eof;
-            }
-            break;
-        }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            if !oversized && raw.len() + pos <= MAX_WIRE_LINE_BYTES {
-                raw.extend_from_slice(&avail[..pos]);
-            } else {
-                oversized = true;
-            }
-            reader.consume(pos + 1);
-            break;
-        }
-        let n = avail.len();
-        if !oversized && raw.len() + n <= MAX_WIRE_LINE_BYTES {
-            raw.extend_from_slice(avail);
-        } else {
-            oversized = true;
-            raw.clear();
-        }
-        reader.consume(n);
-    }
-    if oversized {
-        return BoundedLine::Oversized;
-    }
-    match std::str::from_utf8(raw) {
-        Ok(s) => {
-            out.push_str(s);
-            BoundedLine::Line
-        }
-        Err(_) => BoundedLine::Oversized,
-    }
 }

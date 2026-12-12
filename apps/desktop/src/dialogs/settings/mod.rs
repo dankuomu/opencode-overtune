@@ -4,6 +4,7 @@ pub use opencode_feature_settings::*;
 
 mod feature;
 mod updater_fallback;
+#[cfg(not(target_arch = "wasm32"))]
 mod stories;
 
 pub use feature::SettingsFeature;
@@ -51,7 +52,7 @@ fn make_server_entry(
         connection: connection.as_ref(),
         source,
         health: health.as_ref(),
-        signed_out: false,
+        signed_out: crate::servers::runtime::signed_out(&key),
     });
     // A plugin's server has its connection only while it's ready.
     let connection = connection.filter(|c| !matches!(c, ServerConn::Plugin { status: PluginStatus::Stage(_), .. }));
@@ -147,7 +148,10 @@ impl SettingsHost for App {
         fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx);
         fn set_reduce_motion(&mut self, mode: ReduceMotion);
         fn set_text_renderer(&mut self, renderer: TextRenderer);
-        fn integrations(&self, dir: Option<&str>) -> Option<&[Integration]>;
+        fn set_renderer(&mut self, renderer: Renderer);
+        fn active_renderer(&self) -> rune::RendererKind;
+        fn render_tier(&self) -> Option<rune::RenderTier>;
+        fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]>;
         fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx);
         fn sync_mcp(&mut self, dir: &str);
         fn mcp_servers(&self, dir: &str) -> Option<&[McpServer]>;
@@ -159,12 +163,9 @@ impl SettingsHost for App {
         fn touch_project(&mut self, id: &str);
         fn project_has_unread(&self, project: &Project) -> bool;
         fn clear_project_notifications(&mut self, project: &Project, tx: &mut Tx);
-        fn open_project_dialog(&mut self, tx: &mut Tx);
     }
-    crate::kernel::forward_self_to!(session_view::copied =>
-        fn is_copied(&self, key: &str) -> bool = is_copied;
-        fn mark_copied(&mut self, key: &str, tx: &mut Tx) = mark_copied;
-    );
+    fn is_copied(&self, key: &str) -> bool { App::copied(self, key) }
+    fn mark_copied(&mut self, key: &str, tx: &mut Tx) { App::mark_copied(self, key, tx); }
     crate::kernel::forward_self_to!(crate::servers::registry =>
         fn server_is_hidden(&self, key: &ServerKey) -> bool = is_hidden;
         fn server_can_hide(&self, key: &ServerKey) -> bool = can_hide;
@@ -175,6 +176,10 @@ impl SettingsHost for App {
         fn page_sign_out(&mut self) = sign_out;
     );
 
+    fn open_project_dialog(&mut self, tx: &mut Tx) {
+        crate::projects::open_project_dialog_in_settings(self, tx);
+    }
+
     fn server_directory(&self) -> Option<&str> {
         crate::start_location::server_directory(self)
     }
@@ -183,8 +188,20 @@ impl SettingsHost for App {
         crate::session::meta::flags::server_flag_state(self, server, "env_secrets")
     }
 
+    fn go_onboarding_enabled(&self) -> bool {
+        crate::session::meta::flags::go_onboarding(self)
+    }
+
+    fn open_go_onboarding(&mut self, tx: &mut Tx) {
+        self.open_go_onboarding_at(None, true, tx);
+    }
+
     fn narrow_sm(&self) -> bool {
         self.layout.narrow.sm()
+    }
+
+    fn zoom_level(&self) -> f32 {
+        *self.zoom
     }
 
     fn live_server_base(&self) -> Option<String> {
@@ -213,6 +230,34 @@ impl SettingsHost for App {
             crate::text_rendering::Rendering::FellBack { reason, .. } if !reason.is_empty() => Some(reason),
             _ => None,
         }
+    }
+
+    fn launch_renderer(&self) -> Renderer {
+        crate::appearance::launch_renderer()
+    }
+
+    fn renderer_override(&self) -> Option<RendererOverride> {
+        crate::appearance::renderer_override()
+    }
+
+    fn relaunch(&mut self, tx: &mut Tx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.persists() {
+                crate::status_toast::say(
+                    self,
+                    opencode_i18n::t!("rune.renderer.restartUnavailable.title"),
+                    opencode_i18n::t!("rune.renderer.restartUnavailable.description"),
+                );
+                return;
+            }
+            crate::storage::flush(opencode_storage::FlushReason::Close, true);
+            crate::appearance::sync_renderer_boot_marker_on_save(self.settings.renderer, self.persists());
+            crate::background_notice::mark_relaunch();
+            tx.relaunch();
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = tx;
     }
 
     fn play_sound(&mut self, id: &str) {
@@ -328,6 +373,10 @@ impl SettingsHost for App {
             .collect()
     }
 
+    fn commands_catalog_version(&self) -> u64 {
+        crate::plugin_host::contrib::epoch()
+    }
+
     fn has_command(&self, id: &str) -> bool {
         self.commands().iter().any(|c| c.id == id)
     }
@@ -399,6 +448,22 @@ impl SettingsHost for App {
                 Some(make_server_entry(key, name, kind, Some(conn), None))
             })
             .collect();
+        if self.live() && crate::servers::local_server_disabled() {
+            out.insert(
+                0,
+                ServerEntry {
+                    key: ServerKey::sidecar(),
+                    name: opencode_i18n::t!("server.thisComputer").to_owned(),
+                    kind: ServerKind::Own { address: String::new() },
+                    connection: None,
+                    health: None,
+                    availability: opencode_servers::settings::Availability::Unreachable {
+                        reason: opencode_servers::settings::Reason::Stopped,
+                        connection: None,
+                    },
+                },
+            );
+        }
         for c in contributed.iter().filter(|c| !c.by_address() && !c.rec.listed) {
             let key = ServerKey::new(&c.key);
             let stage = (c.rec.state != opencode_plugin_spec::ServerState::Ready).then(|| crate::plugin_host::servers_stage(c.rec.state));
@@ -438,13 +503,33 @@ impl SettingsHost for App {
         crate::servers::dialog::open(self, edit_url, tx);
     }
 
-    fn remove_http_server(&mut self, url: &str, tx: &mut Tx) {
-        crate::servers::remove_offering(self, url);
-        crate::servers::dialog::sync(self, tx);
+    fn recover_signed_out_server(&mut self, key: &ServerKey, tx: &mut Tx) -> bool {
+        crate::view::server_unavailable::recover_signed_out(self, key, tx);
+        true
+    }
+
+    fn ask_remove_http_server(&mut self, url: &str, tx: &mut Tx) {
+        crate::servers::remove::ask(self, url, tx);
     }
 
     fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool, tx: &mut Tx) {
         self.set_server_hidden_tx(key, hidden, tx);
+    }
+
+    fn can_toggle_local_server(&self) -> bool {
+        self.live() && crate::servers::has_local_server_slot()
+    }
+
+    fn local_server_disabled(&self) -> bool {
+        self.live() && crate::servers::local_server_disabled()
+    }
+
+    fn local_server_forced_disabled(&self) -> bool {
+        self.live() && crate::servers::local_server_forced_disabled()
+    }
+
+    fn set_disable_local_server(&mut self, disabled: bool, tx: &mut Tx) {
+        App::set_disable_local_server(self, disabled, tx);
     }
 
     fn server_add_menu_items(&self) -> Vec<(String, String)> {
@@ -483,6 +568,9 @@ impl SettingsHost for App {
     }
 
     fn restore_focus_after_settings_close(&mut self, tx: &mut Tx) {
+        if self.window.focused {
+            crate::notifications::seen_routed(self);
+        }
         if self.has_composer() && crate::auto_focus_composer(tx) {
             self.composer.focused = true;
         } else {
@@ -506,6 +594,8 @@ impl SettingsHost for App {
 
     fn on_settings_changed(&mut self) {
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
+        crate::servers::sync_local_server_disabled(self.settings.disable_local_server, self.persists());
+        crate::appearance::sync_renderer_boot_marker_on_save(self.settings.renderer, self.persists());
         if !self.window.id.is_empty() {
             crate::windows::sync_settings(&self.window.id, &self.settings);
         }

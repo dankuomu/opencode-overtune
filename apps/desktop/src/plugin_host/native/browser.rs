@@ -20,7 +20,7 @@ use {
     },
     opencode_plugin_spec as spec,
     rune::time::Instant,
-    rune::{El, Ime, Tx, col},
+    rune::{El, Ime, Tx, WakeKey, col},
     rune_psychoscript::NodeArgs,
     std::hash::{Hash, Hasher},
     std::rc::Rc,
@@ -53,7 +53,7 @@ mod viewport;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(target_arch = "wasm32")]
-pub use web::{build, engine_state_hash, has_pages, ime, pages, version, view};
+pub use web::version;
 
 /// `Browser.Prepare`: how long the engine it starts waits for a page by default, and at most.
 #[cfg(not(target_arch = "wasm32"))]
@@ -84,6 +84,11 @@ fn resolve_tab_handle(
         Ok(find(app, &scope).filter(|&id| scope.check_tab(app, id, false).is_ok()))
     })?;
     found.map(|id| tab(ctx, id).map(HostHandle::new)).transpose()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_tab(app: &App, id: u64) -> bool {
+    app.workspace_panes.browser.host.tab(id).is_some()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -134,18 +139,12 @@ impl binding::Service for BrowserServiceHost {
                     .collect(),
             })
         })?;
-        let mut tabs = Vec::with_capacity(ids.len());
-        for id in ids {
-            tabs.push(HostHandle::new(tab(ctx, id)?));
-        }
+        let tabs: Vec<_> = ids.into_iter().map(|id| tab(ctx, id).map(HostHandle::new)).collect::<JsResult<_>>()?;
         Ok(tabs.into())
     }
     fn get(&self, ctx: &mut HostCtx<'_>, id: String) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         resolve_tab_handle(ctx, "Browser.Get", |app, _| {
-            id.parse::<u64>().ok().filter(|&id| {
-                !super::embeds::is_embed_tab(app, id)
-                    && app.workspace_panes.browser.host.tab(id).is_some()
-            })
+            id.parse::<u64>().ok().filter(|&id| !super::embeds::is_embed_tab(app, id) && has_tab(app, id))
         })
     }
     fn list(
@@ -184,23 +183,13 @@ impl binding::Service for BrowserServiceHost {
     fn active(&self, ctx: &mut HostCtx<'_>, sid: String) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         resolve_tab_handle(ctx, "Browser.Active", |app, scope| {
             let sid = scope.target_session(app, Some(&sid))?;
-            app.default_browser_tab_for_session(&sid)
-                .filter(|&id| app.workspace_panes.browser.host.tab(id).is_some())
+            app.default_browser_tab_for_session(&sid).filter(|&id| has_tab(app, id))
         })
     }
-    fn selected(
-        &self,
-        ctx: &mut HostCtx<'_>,
-        sid: Option<String>,
-    ) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
+    fn selected(&self, ctx: &mut HostCtx<'_>, sid: Option<String>) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         resolve_tab_handle(ctx, "Browser.Selected", |app, scope| {
             let sid = scope.target_session(app, sid.as_deref())?;
-            let open = app
-                .kernel
-                .slots
-                .get(&crate::panels::SIDE)
-                .sessions
-                .get(app.panel_root(&sid))
+            let open = app.kernel.slots.get(&crate::panels::SIDE).sessions.get(app.panel_root(&sid))
                 .is_some_and(|st| st.visibility.open())
                 && !app.narrow();
             // An agent's tool hears of its own session's tab; the pane's chrome of the tab on the page,
@@ -210,7 +199,7 @@ impl binding::Service for BrowserServiceHost {
             } else {
                 app.shown_browser_tab_for_session(&sid)
             };
-            selected.filter(|&id| open && app.workspace_panes.browser.host.tab(id).is_some())
+            selected.filter(|&id| open && has_tab(app, id))
         })
     }
     fn focused(&self, ctx: &mut HostCtx<'_>) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
@@ -438,6 +427,32 @@ pub(super) fn hash_engine_status(status: &EngineStatus, h: &mut impl Hasher) {
     }
 }
 
+/// O(1) untracked guard covering `Dep::Browser` (`version(app)`) when no comment overlay or
+/// active app-link review is open; returns `None` when callers must fall back to full stamping.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn dep_fast_stamp(
+    app: &App,
+) -> Option<crate::surfaces::browser::poll_fast::BrowserVersionStamp> {
+    let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
+    let can_cache = matches!(browser.overlay.state, crate::surfaces::browser::comment::Overlay::Idle)
+        && browser.active_app_reviews.borrow().is_empty();
+    if !can_cache {
+        return None;
+    }
+    let gh_gen = github_pr::generation();
+    let editor_focused = super::super::editors::plugin_focused(app, "browser");
+    Some(crate::surfaces::browser::poll_fast::browser_version_stamp(
+        app,
+        gh_gen,
+        editor_focused,
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn dep_fast_stamp(_: &crate::App) -> Option<()> {
+    None
+}
+
 /// What `Dep::Browser` reads now, as a number that changes with it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn version(app: &App) -> u64 {
@@ -492,9 +507,10 @@ pub fn version(app: &App) -> u64 {
             t.rejected,
         )
             .hash(&mut h);
+        // `t.cursor` is intentionally omitted: `plugins/browser/panel.js` never reads it, and
+        // `browser-surface` pushes engine cursor changes straight to Rune via `Tx::set_cursor`.
         (
             browser.openers.is_unnamed(t.id),
-            t.cursor as u8,
             host.surface_ime_stamp("browser-surface", t.id),
             t.preview.map(|p| p as u8),
         )
@@ -616,10 +632,37 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
     .ok_or_else(|| "ui.browserSurface draws only in a render".to_owned())?
 }
 
+/// Keyed Rune frame wake for browser polling deadlines (prompts, DevTools timeouts, cookie jobs,
+/// close-slide grace, and tab residency freeze/hibernate timers).
+#[cfg(not(target_arch = "wasm32"))]
+const BROWSER_POLL_WAKE_KEY: WakeKey = WakeKey::new(0x6272_7773_706f_6c6c);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_browser_hovered_cursor(app: &App, tx: &mut Tx) {
+    let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
+    if browser.host.tabs().is_empty() && !browser.host.has_pending_hovered_cursor_update() {
+        return;
+    }
+    let cursor_occluded = !matches!(browser.overlay.state, crate::surfaces::browser::comment::Overlay::Idle)
+        || browser.host.popup_tab_id().is_some();
+    browser.host.sync_hovered_cursor(tx, cursor_occluded, |tid| {
+        browser.host.visible_tabs().contains(&tid)
+            || (super::embeds::is_embed_tab(app, tid)
+                && super::embeds::active_mounted_tab_ids(app).contains(&tid))
+            || (crate::surfaces::files::pdf::is_pdf_tab(app, tid)
+                && crate::surfaces::files::pdf::active_visible_tab_ids(app).contains(&tid))
+    });
+}
+
 /// The engine's messages, DevTools answers and picks.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let now = Instant::now();
+    let now_clock = tx.clock();
+    if crate::surfaces::browser::poll_fast::is_browser_poll_quiet(app, now, now_clock) {
+        sync_browser_hovered_cursor(app, tx);
+        return false;
+    }
     let (mut changed, connected, ready) = app.poll_browser_at(now);
     changed |= devtools::poll_pending(app, now, connected);
     let (prompts_changed, prompts_wake) = crate::surfaces::browser::prompts::poll(app, tx, now, ready);
@@ -627,40 +670,47 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         | crate::surfaces::browser::context_menu::poll(app, tx)
         | crate::surfaces::browser::comment::poll(app, tx)
         | crate::surfaces::browser::extensions::poll_popup_focus(app, tx);
+    sync_browser_hovered_cursor(app, tx);
+    let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
     let earliest = [
         prompts_wake,
-        rune::Tracked::untracked(&app.workspace_panes.browser).devtools.values().map(|p| p.deadline).min(),
+        browser.host.filter_gate_deadline(),
+        browser.devtools.values().map(|p| p.deadline).min(),
         app.cookie_jobs_deadline(),
         app.browser_visibility_wake_at(now, connected),
     ]
     .into_iter()
     .flatten()
     .min();
-    let wake_cell = &rune::Tracked::untracked(&app.workspace_panes.browser).visibility.poll_wake;
+    let wake_cell = &browser.visibility.poll_wake;
     let mut wake = wake_cell.get();
-    if let Some(delay) = wake.step(now, earliest) {
-        tx.wake_after(delay);
+    match wake.step(now, now_clock, earliest) {
+        crate::surfaces::browser::poll::BrowserPollWakeEffect::None => {}
+        crate::surfaces::browser::poll::BrowserPollWakeEffect::Arm(due) => {
+            tx.wake_at_key(BROWSER_POLL_WAKE_KEY, due);
+        }
+        crate::surfaces::browser::poll::BrowserPollWakeEffect::Cancel => {
+            tx.cancel_wake(BROWSER_POLL_WAKE_KEY);
+        }
     }
     wake_cell.set(wake);
-    let picks: Vec<_> = if app.workspace_panes.browser.host.has_picked() {
-        app.workspace_panes.browser.host.drain_picked_elements().collect()
-    } else {
-        Vec::new()
-    };
-    for pick in picks {
-        app.open_browser_element_comment(pick.clone());
-        let third_party_ok = scope::tab_visible_to_third_party(app, pick.tab_id);
-        let payload = map([
-            ("tabId", Data::String(pick.tab_id.to_string())),
-            ("ref", Data::String(pick.eref)),
-            ("selector", Data::String(pick.selector)),
-        ]);
-        for i in 0..app.plugins.list.len() {
-            if third_party_ok || app.plugins.list[i].half.is_builtin("browser") {
-                let _ = super::super::fire_named(app, i, "Browser.Picked", payload.clone());
+    if app.workspace_panes.browser.host.has_picked() {
+        let picks: Vec<_> = app.workspace_panes.browser.host.drain_picked_elements().collect();
+        for pick in picks {
+            app.open_browser_element_comment(pick.clone());
+            let third_party_ok = scope::tab_visible_to_third_party(app, pick.tab_id);
+            let payload = map([
+                ("tabId", Data::String(pick.tab_id.to_string())),
+                ("ref", Data::String(pick.eref)),
+                ("selector", Data::String(pick.selector)),
+            ]);
+            for i in 0..app.plugins.list.len() {
+                if third_party_ok || app.plugins.list[i].half.is_builtin("browser") {
+                    let _ = super::super::fire_named(app, i, "Browser.Picked", payload.clone());
+                }
             }
+            changed = true;
         }
-        changed = true;
     }
     changed
 }

@@ -12,7 +12,7 @@ use crate::App;
 use crate::palette::Pal;
 use crate::plugin_host::plugin::{Contrib, Contribs};
 use crate::plugin_host::services::{self, map};
-use crate::plugin_host::{Life, console, cx, dormant, epoch, icons, reload};
+use crate::plugin_host::{Life, console, cx, dormant, epoch, icons, reload, surface_epoch_for_key};
 use crate::view::UI_MED;
 
 pub(crate) use super::slots::{PillAnswerCache, TitlebarAnswerCache};
@@ -69,10 +69,29 @@ pub(super) fn render_opt_lazy(
     let reduced_motion = *app.appearance_state.reduced_motion;
     let dep_stamp = {
         let reads = half.reads.borrow();
-        reads.get(surface).map_or_else(|| stamp_surface_deps(app, plugins, &[]), |deps| stamp_surface_deps(app, plugins, deps))
+        let deps = reads.get(surface).map_or(&[][..], Vec::as_slice);
+        (stamp_surface_deps(app, plugins, deps), settings_page.then(|| page_progress(app, deps)).flatten())
     };
     let mut h = std::hash::DefaultHasher::new();
-    (half.surface_version(Some(script)), f.vm_id(), epoch(), p.theme, p.generation, p.dark, reduced_motion, dep_stamp, props_hash).hash(&mut h);
+    let settings_layout = settings_page.then(|| {
+        (
+            crate::settings::rows_wrap(),
+            crate::settings::compact(),
+            crate::settings::search::reveal_stamp(app),
+        )
+    });
+    (
+        (half.surface_version(Some(script)), f.vm_id(), surface_epoch_for_key(surface)),
+        (p.theme, p.generation, p.dark, reduced_motion),
+        (
+            opencode_ui::scroller::device_scale().to_bits(),
+            opencode_ui::style::touch_controls(),
+            opencode_ui::style::hover_none(),
+            settings_layout,
+        ),
+        (dep_stamp, props_hash),
+    )
+        .hash(&mut h);
     let version = h.finish();
     enum Miss { Hit, Present, Absent, LoggedError, Errored }
     let (mut executed, mut outcome, mut read) = (false, Miss::Hit, Vec::new());
@@ -134,6 +153,7 @@ pub(super) fn render_opt_lazy(
         memo_key.push_str(surface);
         rune::memo::memo_with_hash(memo_key, version, run_miss)
     };
+    super::dep_stamps::lookup(matches!(outcome, Miss::Hit));
     if matches!(outcome, Miss::LoggedError | Miss::Errored) && (chrome || settings_page) {
         half.failed.borrow_mut().insert(surface.to_owned());
         if chrome { half.empty.borrow_mut().remove(surface); }
@@ -167,7 +187,16 @@ pub(super) fn render_opt_lazy(
 /// Hashes `dep` without registering `Tracked` reads on `app.plugins`, `app.composer`, or `UPDATER`.
 /// All other deps run through `services::dep_version`, preserving region `Tracked` subscriptions
 /// and accounting for every non-`Tracked` dep (`Console`, `Office`, `Perf`, `Contract`, `Browser`).
+/// Opt-in [`super::dep_stamps`] measures it per caller (`#[track_caller]`).
+#[track_caller]
+#[inline]
 pub(crate) fn hash_dep_scoped(app: &App, plugins: &crate::plugin_host::PluginHost, dep: &cx::Dep, h: &mut impl Hasher) {
+    let _probe = super::dep_stamps::probe(dep);
+    hash_dep_unprobed(app, plugins, dep, h);
+}
+
+/// [`hash_dep_scoped`]'s hashing, unchanged, without the measurement probe.
+fn hash_dep_unprobed(app: &App, plugins: &crate::plugin_host::PluginHost, dep: &cx::Dep, h: &mut impl Hasher) {
     match dep {
         cx::Dep::Resource(plugin, path) => plugins.half(plugin).and_then(|half| half.resources.borrow().get(path).map(|r| r.ticket.generation())).hash(h),
         cx::Dep::Editor(plugin, index) => {
@@ -200,13 +229,22 @@ pub(crate) fn hash_dep_scoped(app: &App, plugins: &crate::plugin_host::PluginHos
     }
 }
 
+/// A Settings page that reads the updater says how far a check someone waits on is (Settings ›
+/// Updates): its stamp follows that progress too, which `Dep::Updater` elsewhere never does.
+fn page_progress(app: &App, deps: &[cx::Dep]) -> Option<u64> {
+    deps.iter().any(|d| matches!(d, cx::Dep::Updater)).then(|| crate::updater::progress_revision_untracked(app))
+}
+
 /// Computes a surface/callback dep stamp without subscribing callers to `Tracked<PluginHost>`.
+/// Opt-in [`super::dep_stamps`] measures each dep per caller (`#[track_caller]`).
+#[track_caller]
 pub(crate) fn stamp_surface_deps(app: &App, plugins: &crate::plugin_host::PluginHost, deps: &[cx::Dep]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     for dep in deps {
+        let _probe = super::dep_stamps::probe(dep);
         match dep {
             cx::Dep::TimelineActive => services::timeline::active_message(app).hash(&mut h),
-            _ => hash_dep_scoped(app, plugins, dep, &mut h),
+            _ => hash_dep_unprobed(app, plugins, dep, &mut h),
         }
     }
     h.finish()
@@ -319,6 +357,51 @@ pub use super::slots::{
 pub(crate) use super::window_slots::WINDOW_SLOT_REGIONS;
 pub use super::window_slots::{WindowSlotRender, invalidate_perf_window_slots, window_slot};
 
+#[inline]
+fn concat2(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    s
+}
+
+#[inline]
+fn with_join2<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
+    let len = a.len().saturating_add(b.len());
+    if len <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..a.len()].copy_from_slice(a.as_bytes());
+        buf[a.len()..len].copy_from_slice(b.as_bytes());
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            return f(s);
+        }
+    }
+    let owned = concat2(a, b);
+    f(&owned)
+}
+
+#[inline]
+fn with_join3<R>(a: &str, b: &str, c: &str, f: impl FnOnce(&str) -> R) -> R {
+    let len = a.len().saturating_add(b.len()).saturating_add(c.len());
+    if len <= 128 {
+        let mut buf = [0u8; 128];
+        let mut pos = 0;
+        buf[..a.len()].copy_from_slice(a.as_bytes());
+        pos += a.len();
+        buf[pos..pos + b.len()].copy_from_slice(b.as_bytes());
+        pos += b.len();
+        buf[pos..pos + c.len()].copy_from_slice(c.as_bytes());
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            return f(s);
+        }
+    }
+    let mut owned = String::with_capacity(len);
+    owned.push_str(a);
+    owned.push_str(b);
+    owned.push_str(c);
+    f(&owned)
+}
+
 // ---- Popovers and dialogs ----------------------------------------------------------------------
 
 pub use super::overlays::{dialog_card, dialog_view_in, popover_view};
@@ -330,14 +413,14 @@ pub fn server_row(app: &App, p: &Pal, key: &str, rec: &crate::plugin_host::Serve
     let Some((i, f)) = app.plugins.running().find_map(|(i, pl)| {
         (pl.manifest.id == plugin).then(|| pl.half.contribs.borrow().server_sources.iter().find(|c| c.spec.id == rec.source).and_then(|c| c.f("row").cloned())).flatten().map(|f| (i, f))
     }) else {
-        if crate::plugin_host::dormant::recorded_fn(app, plugin, "server_sources", &format!("{plugin}.{}", rec.source), "row") {
+        if with_join3(plugin, ".", &rec.source, |k| crate::plugin_host::dormant::recorded_fn(app, plugin, "server_sources", k, "row")) {
             crate::plugin_host::dormant::want_now(app, plugin);
         }
         return None;
     };
     let health = health_data(crate::servers::health::get(&opencode_kit::servers::ServerKey::new(key)).as_ref());
     let props = map([("id", Data::String(rec.id.clone())), ("key", Data::String(key.to_owned())), ("health", health)]);
-    Some(render(app, p, i, &format!("server:{key}"), &f, props))
+    Some(with_join2("server:", key, |surf| render(app, p, i, surf, &f, props)))
 }
 
 /// A server's health as plugins read it (`ServerHealth`, `toPluginHealth`): it has no stages,
@@ -361,11 +444,11 @@ pub fn server_cover(app: &App, p: &Pal, key: &str, rec: &crate::plugin_host::Ser
     let Some((i, f)) = app.plugins.running().find_map(|(i, pl)| {
         (pl.manifest.id == plugin).then(|| pl.half.contribs.borrow().server_sources.iter().find(|c| c.spec.id == rec.source).and_then(|c| c.f("cover").cloned())).flatten().map(|f| (i, f))
     }) else {
-        if crate::plugin_host::dormant::recorded_fn(app, plugin, "server_sources", &format!("{plugin}.{}", rec.source), "cover") {
+        if with_join3(plugin, ".", &rec.source, |k| crate::plugin_host::dormant::recorded_fn(app, plugin, "server_sources", k, "cover")) {
             crate::plugin_host::dormant::want_now(app, plugin);
             // Keep the tab covered with the same base fill while the dormant window VM wakes on
             // the next available host turn, preventing a flash of the disconnected tab underneath.
-            return Some(col().key(format!("plugin-server-cover-{key}")).fill(p.bg_base).on_press(|_: &mut App| {}));
+            return Some(col().key(concat2("plugin-server-cover-", key)).fill(p.bg_base).on_press(|_: &mut App| {}));
         }
         return None;
     };
@@ -376,9 +459,9 @@ pub fn server_cover(app: &App, p: &Pal, key: &str, rec: &crate::plugin_host::Ser
         ("visit", Data::Integer(app.plugins.cover_visit.visit())),
         ("dialog", Data::Bool(crate::plugin_host::servers::dialog_shows(app))),
     ]);
-    let body = render(app, p, i, &format!("cover:{key}"), &f, props);
+    let body = with_join2("cover:", key, |surf| render(app, p, i, surf, &f, props));
     // Sized by the edges `view` pins it to (the main area under the titlebar), not the window's.
-    Some(col().key(format!("plugin-server-cover-{key}")).fill(p.bg_base).on_press(|_: &mut App| {}).child(body))
+    Some(col().key(concat2("plugin-server-cover-", key)).fill(p.bg_base).on_press(|_: &mut App| {}).child(body))
 }
 
 // ---- Settings ----------------------------------------------------------------------------------
@@ -389,8 +472,13 @@ pub fn setting_rows(app: &App, p: &Pal, i: usize) -> Vec<(String, String, String
     let rows: Vec<_> = plugin.half.contribs.borrow().settings.iter().map(|c| (c.spec.clone(), c.f("render").cloned())).collect();
     rows.into_iter()
         .map(|(spec, f)| {
-            let control = f.map_or_else(el, |f| render(app, p, i, &format!("setting:{}", spec.id), &f, Data::Nil));
-            (format!("plugin-{}-{}", plugin.manifest.id, spec.id), spec.title, spec.description.unwrap_or_default(), control)
+            let control = f.map_or_else(el, |f| with_join2("setting:", &spec.id, |surf| render(app, p, i, surf, &f, Data::Nil)));
+            let mut row_key = String::with_capacity(8 + plugin.manifest.id.len() + spec.id.len());
+            row_key.push_str("plugin-");
+            row_key.push_str(&plugin.manifest.id);
+            row_key.push('-');
+            row_key.push_str(&spec.id);
+            (row_key, spec.title, spec.description.unwrap_or_default(), control)
         })
         .collect()
 }
@@ -408,12 +496,14 @@ fn page_specs(app: &App, page: Option<&str>) -> Vec<(usize, &'static str, openco
 /// What page `spec` of plugin `i` draws at the end of its header, when it draws anything.
 fn page_actions(app: &App, p: &Pal, i: usize, spec: &opencode_plugin_spec::SettingsPageSpec) -> Option<El> {
     let f = app.plugins.list[i].half.contribs.borrow().settings_pages.iter().find(|c| c.spec.id == spec.id).and_then(|c| c.f("renderActions").cloned())?;
-    Some(render(app, p, i, &format!("page-actions:{}", spec.id), &f, Data::Nil))
+    Some(with_join2("page-actions:", &spec.id, |surf| render(app, p, i, surf, &f, Data::Nil)))
 }
 
 fn page_body(app: &App, p: &Pal, i: usize, spec: &opencode_plugin_spec::SettingsPageSpec, f: &JsFn) -> El {
     let target = crate::settings::search::revealed_target(app).map(str::to_owned);
-    render(app, p, i, &format!("page:{}", spec.id), f, map([("target", target.map_or(Data::Nil, Data::String))]))
+    with_join2("page:", &spec.id, |surf| {
+        render(app, p, i, surf, f, map([("target", target.map_or(Data::Nil, Data::String))]))
+    })
 }
 
 /// Whether plugin `plugin_id` is currently running and contributing a live `SettingsPage` on host
@@ -429,14 +519,47 @@ pub fn has_live_settings_section(app: &App, plugin_id: &str, page: &str) -> bool
 
 /// The settings pages plugins add on host page `page` (`general`, `servers`), as sections of
 /// that page (`PluginSettingsSections`). A section draws its own title and list
-/// (`ui.settingsList`), as Desktop's do.
+/// (`ui.settingsList`), as Desktop's do. Each contributed section sits in its own `region_with`
+/// keyed strictly on that plugin's surface version and recorded deps so one plugin's update
+/// rebuilds only its own card.
 pub fn settings_pages(app: &App, p: &Pal, page: &str) -> Vec<El> {
     let found = page_specs(app, Some(page));
     let indices: Vec<(usize, ())> = found.iter().map(|(i, ..)| (*i, ())).collect();
     want_asleep(app, &indices, true);
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let reduced_motion = *app.appearance_state.reduced_motion;
+    let scale_bits = opencode_ui::scroller::device_scale().to_bits();
+    let pointer = (opencode_ui::style::touch_controls(), opencode_ui::style::hover_none());
+    let layout = (crate::settings::rows_wrap(), crate::settings::compact());
+    let pal_key = (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp());
+    let locale = opencode_i18n::locale().id();
+    let target = crate::settings::search::revealed_target(app);
+    let reveal = crate::settings::search::reveal_stamp(app);
     found
         .into_iter()
-        .filter_map(|(i, key, spec, f)| Some(col().key(format!("plugin-page-{key}")).w_full().child(page_body(app, p, i, &spec, f.as_ref()?))))
+        .filter_map(|(i, key, spec, f)| {
+            let f = f?;
+            let plugin = &plugins.list[i];
+            let half = &plugin.half;
+            let (dep_stamp, failed, tooltip_ver) = with_join2("page:", &spec.id, |surf| {
+                let reads = half.reads.borrow();
+                let deps = reads.get(surf).map_or(&[][..], Vec::as_slice);
+                let dep = (stamp_surface_deps(app, plugins, deps), page_progress(app, deps));
+                let failed = half.failed.borrow().contains(surf);
+                let tip = super::tooltip::slot_version_any(app, &[surf]);
+                (dep, failed, tip)
+            });
+            let region_key = concat2("plugin-page-", key);
+            let inputs = (
+                (half.surface_version(plugin.adopted_script()), f.vm_id(), epoch(), failed),
+                (dep_stamp, tooltip_ver),
+                (pal_key, reduced_motion, scale_bits, pointer),
+                (locale, layout, target, reveal),
+            );
+            Some(rune::region_with(region_key.clone(), inputs, || {
+                col().key(region_key).w_full().child(page_body(app, p, i, &spec, &f))
+            }))
+        })
         .collect()
 }
 
@@ -473,15 +596,15 @@ pub fn settings_page_icon(app: &App, key: &str) -> Option<rune::IconSource> {
 /// Error card with Reload shown when a plugin Settings page fails to render or its plugin errored.
 fn page_error_card(p: &Pal, id: &str, name: &str, why: Option<&str>) -> El {
     let plugin_id = id.to_owned();
-    let title = format!("{name} settings failed to render");
+    let title = opencode_i18n::t!("rune.plugins.settingsError.title", name = name);
     let desc = why
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| "This settings page stopped after a script error. Reload the plugin to try again.".to_owned());
+        .unwrap_or_else(|| opencode_i18n::t!("rune.plugins.settingsError.description").to_owned());
     let btn = row()
         .key(format!("plugin-page-reload-{id}"))
         .role("button")
-        .label("Reload")
+        .label(opencode_i18n::t!("rune.plugins.reload"))
         .h(28.0)
         .px(10.0)
         .center()
@@ -499,7 +622,7 @@ fn page_error_card(p: &Pal, id: &str, name: &str, why: Option<&str>) -> El {
                 reload(app, idx, None);
             }
         })
-        .child(text("Reload").font(UI_MED).color(p.text));
+        .child(text(opencode_i18n::t!("rune.plugins.reload")).font(UI_MED).color(p.text));
     crate::settings::settings_card(
         p,
         &format!("plugin-page-error-{id}"),
@@ -518,7 +641,7 @@ pub fn settings_page(app: &App, p: &Pal, key: &str) -> Option<(String, String, E
                 page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, plugin.life.why())
             } else {
                 want_asleep(app, &[(i, ())], true);
-                return None;
+                el()
             }
         }
     };
@@ -545,6 +668,18 @@ fn code_block_of(app: &App, language: &str) -> Option<(usize, opencode_plugin_sp
         .collect();
     want_asleep(app, &found, true);
     let plugins = rune::Tracked::untracked(&app.plugins);
+    if found.is_empty() && !plugins.boot.later().is_empty() {
+        for f in plugins.boot.later() {
+            let id = f.manifest.id.as_str();
+            let matches = f.tier != crate::plugin_host::Tier::Bundled
+                || (crate::plugin_host::sources::contributions(id).contains(&"CodeBlock")
+                    && crate::plugin_host::sources::code_languages(id)
+                        .is_none_or(|langs| langs.iter().any(|l| l.eq_ignore_ascii_case(language))));
+            if matches {
+                dormant::want_now(app, id);
+            }
+        }
+    }
     found.into_iter().find(|(i, _)| plugins.list[*i].running()).map(|(i, (spec, f))| (i, spec, f))
 }
 
@@ -563,7 +698,15 @@ pub fn code_block(app: &App, p: &Pal, language: &str, key: &str, code: &str, str
     struct RestoreNative(Option<El>);
     impl Drop for RestoreNative { fn drop(&mut self) { NATIVE.set(self.0.take()); } }
     let _restore_native = RestoreNative(NATIVE.replace(Some(native)));
-    let built = render_lazy(app, p, i, &format!("code:{}:{}:{key}", spec.id, sid.unwrap_or_default()), &f, ph.finish(), || {
+    let sid_str = sid.unwrap_or_default();
+    let mut surf = String::with_capacity(7 + spec.id.len() + sid_str.len() + key.len());
+    surf.push_str("code:");
+    surf.push_str(&spec.id);
+    surf.push(':');
+    surf.push_str(sid_str);
+    surf.push(':');
+    surf.push_str(key);
+    let built = render_lazy(app, p, i, &surf, &f, ph.finish(), || {
         map([
             ("code", Data::String(code.to_owned())),
             ("language", Data::String(language.to_ascii_lowercase())),
@@ -575,16 +718,52 @@ pub fn code_block(app: &App, p: &Pal, language: &str, key: &str, code: &str, str
     Some(built)
 }
 
+fn record_matches_ext(rec: &dormant::Record, ext: &str) -> bool {
+    let Some(viewers) = rec.window.get("file_viewers").filter(|es| !es.is_empty()) else {
+        return false;
+    };
+    viewers.iter().any(|entry| {
+        let Some(exts) = entry
+            .spec
+            .get("extensions")
+            .and_then(serde_json::Value::as_array)
+            .filter(|a| !a.is_empty())
+        else {
+            return true;
+        };
+        exts.iter().any(|v| {
+            v.as_str()
+                .map(|s| s.trim_start_matches('.'))
+                .filter(|s| !s.is_empty())
+                .is_none_or(|wanted| wanted.eq_ignore_ascii_case(ext))
+        })
+    })
+}
+
 /// A plugin's view of file `path`, when a file viewer takes its extension.
 pub fn file_viewer(app: &App, p: &Pal, session: &str, directory: &str, path: &str) -> Option<El> {
     let ext = std::path::Path::new(path).extension()?.to_string_lossy().to_ascii_lowercase();
     let found: Vec<_> = each::<(), _>(app, |c| take(&c.file_viewers, "render")).into_iter().filter(|(_, (_, s, _))| s.extensions.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext))).collect();
     want_asleep(app, &found, true);
-    let (i, (key, spec, f)) = found.into_iter().find(|(i, _)| rune::Tracked::untracked(&app.plugins).list[*i].running())?;
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    if found.is_empty() && !plugins.boot.later().is_empty() {
+        for f in plugins.boot.later() {
+            let id = f.manifest.id.as_str();
+            let matches = f.tier != crate::plugin_host::Tier::Bundled
+                || (crate::plugin_host::sources::contributions(id).contains(&"FileViewer")
+                    && crate::plugin_host::sources::files_hash(id, &f.origin, f.tier)
+                        .and_then(|h| plugins.dormant.kept(id, &h))
+                        .is_none_or(|rec| record_matches_ext(rec, &ext)));
+            if matches {
+                dormant::want_now(app, id);
+            }
+        }
+    }
+    let (i, (key, spec, f)) = found.into_iter().find(|(i, _)| plugins.list[*i].running())?;
     let abs = if opencode_kit::path::is_absolute(path) { path.to_owned() } else { format!("{}/{path}", directory.trim_end_matches(['/', '\\'])) };
     let props = map([("path", Data::String(abs.clone())), ("sessionId", Data::String(session.to_owned())), ("directory", Data::String(directory.to_owned()))]);
     let body = render(app, p, i, &format!("file:{}:{session}:{abs}", spec.id), &f?, props);
     // `artifact-view.tsx:168`: a `flex min-h-0 flex-1 flex-col` container so the viewer owns its
     // scrollport, pinned zoom controls and centred placeholders (`office-scroll`, `office-workbook`).
-    Some(col().key(format!("plugin-file-{key}")).w_full().grow(1.0).min_h(0.0).child(body))
+    Some(col().key(concat2("plugin-file-", key)).w_full().grow(1.0).min_h(0.0).child(body))
 }

@@ -89,6 +89,11 @@ impl NewWorktree {
         self.listed.contains_key(project)
     }
 
+    /// Whether `dir` (trimmed) is in `project`'s loaded worktree inventory.
+    pub fn has_listed_worktree(&self, project: &str, dir: &str) -> bool {
+        self.listed.get(project).is_some_and(|dirs| dirs.contains(dir))
+    }
+
     pub fn has_refreshed(&self, server: &str, target: &str) -> bool {
         self.refreshed.iter().any(|(s, t)| s == server && t == target)
     }
@@ -168,9 +173,18 @@ const TRIGGER: &str = "location-branch";
 // NUL is not valid in a git ref, so the checkout row has its own stable typeahead key.
 const CHECKOUT: &str = "\0checkout";
 
-/// The open draft starts its session in a new worktree.
+/// The open draft starts its session in a new worktree. Only where its folder can have one:
+/// Desktop resolves the destination to the local checkout whenever the folder isn't Git
+/// (`resolveNewSessionWorktree({ enabled: visible() })`, `new-session/workspace/controller.ts`),
+/// so Settings › Worktree's New worktree never sends `POST /api/worktree` from a plain folder.
 pub fn draft_creates(host: &dyn NewWorktreeHost) -> bool {
-    host.draft_id().is_some_and(|id| host.new_worktree().drafts.contains_key(id))
+    host.draft_id().is_some_and(|id| host.new_worktree().drafts.contains_key(id)) && draft_git(host)
+}
+
+/// The open draft's folder is a Git checkout: its project is Git, or `/api/vcs` gave it a
+/// branch (`resolveNewSessionGit`, `new-session/workspace/controller.ts`).
+fn draft_git(host: &dyn NewWorktreeHost) -> bool {
+    host.draft_project().is_some_and(|p| project_git(&p.id)) || host.checkout_branch(host.draft_dir()).is_some()
 }
 
 /// The branch the open draft's new worktree starts from, once one is picked.
@@ -234,7 +248,7 @@ fn cycle_location(host: &mut dyn NewWorktreeHost, project: &str, root: String) {
         .new_worktree()
         .existing
         .get(project)
-        .filter(|d| project_worktrees(host, project, &root).iter().any(|w| path::trim(w) == path::trim(d)))
+        .filter(|d| project_worktrees(host, project, &root).iter().any(|w| path::same(path::trim(w), path::trim(d))))
         .cloned();
     // A new target closes the picker (`retarget`).
     if host.new_worktree().picker.is_open() {
@@ -254,7 +268,7 @@ fn draft_place(host: &dyn NewWorktreeHost, project: &str, root: &str) -> Place {
     if draft_creates(host) {
         return Place::New;
     }
-    if project_worktrees(host, project, root).iter().any(|w| path::trim(w) == path::trim(dir)) {
+    if project_worktrees(host, project, root).iter().any(|w| path::same(path::trim(w), path::trim(dir))) {
         return Place::Existing(dir.to_owned());
     }
     Place::Checkout

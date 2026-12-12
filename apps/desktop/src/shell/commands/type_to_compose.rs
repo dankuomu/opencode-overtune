@@ -1,10 +1,10 @@
 //! Typing or pasting on a page with a composer when nothing that takes text has focus goes to the
 //! composer, as Desktop's `session/composer/region.tsx` does: a printable key focuses it and lands
-//! at the end, and ⌘V / Ctrl+V (or Shift+Insert off macOS) pastes there (files and images attach).
+//! at the end, and ⌘V / Ctrl+V (or Shift+Insert off macOS) pastes there (files and media attach).
 //! Every other handler sees the key first, so shortcuts, focused fields and open menus keep theirs.
 //!
 //! Native focused-composer and context-menu pastes also enter through [`request_paste_focused`] /
-//! [`request_paste_menu`] so the composer still attaches images when Rune's `Purpose::Paste` would
+//! [`request_paste_menu`] so the composer still attaches media when Rune's `Purpose::Paste` would
 //! otherwise drop a `None` read (for example non-PNG formats like `image/jpeg` / `image/webp` /
 //! `image/gif`, Windows Qt `"image/png"`, or packed Windows `CF_DIBV5` / `CF_DIB` screenshots that
 //! fail `arboard` + `image` 0.25.10 decoding; `#2502`).
@@ -110,37 +110,52 @@ fn request_paste(s: &App, require_focused: bool, tx: &mut Tx) {
 /// Whether the composer targeted by `draft` is still mounted and eligible to receive an async paste.
 pub(crate) fn can_paste_in(s: &App, draft: &Option<String>, require_focused: bool) -> bool {
     s.has_composer()
+        && !s.settings_open()
         && !crate::free_limit::replaces_composer(s)
         && !crate::location_missing::replaces_composer(s)
+        && !crate::plugin_host::services::ui::any_dialog_open(s)
         && crate::restore::draft_key(&s.route) == *draft
         && (!require_focused || s.composer.focused)
 }
 
-/// The composer's own paste: files and images attach, text lands at the caret.
+/// The composer's own paste: files and media attach, text lands at the caret.
 fn paste(s: &mut App, content: &ClipboardContent, draft: Option<String>, require_focused: bool, tx: &mut Tx) {
     if !can_paste_in(s, &draft, require_focused) {
         return;
     }
-    if attachments::is_rich_text_paste(content) {
+    // Shell mode (`!`) and rich-text Office pastes only paste plain text, never files/images.
+    if s.composer_shell_mode() || attachments::is_rich_text_paste(content) {
         if let Some(fb) = FallbackText::from_content(content) {
             fb.apply(s, tx);
         }
         return;
     }
-    if attachments::paste_immediate(s, content) {
-        tx.animated();
-        tx.follow_edge();
-        return;
+    match attachments::paste_immediate_outcome(s, content) {
+        attachments::PasteOutcome::Attached => {
+            tx.animated();
+            tx.follow_edge();
+            return;
+        }
+        attachments::PasteOutcome::Rejected => {
+            tx.instant();
+            return;
+        }
+        attachments::PasteOutcome::Unhandled => {}
     }
     let fallback = FallbackText::from_content(content);
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some((raw_fmt, mime, ext)) = attachments::clipboard_image_format(content.offered_types()) {
-            read_named_image(raw_fmt, mime, ext, draft, require_focused, fallback, tx);
+        if let Some(format @ (_, mime, _)) = clipboard_media(content.offered_types()) {
+            // Hex offers a transcript alongside lazy audio. Use the text paste from
+            // `packages/app/src/composer/editor/interaction.ts` before requesting audio we can't send.
+            match fallback {
+                Some(text) if mime.starts_with("audio/") && !s.attachment_input().audio => text.apply(s, tx),
+                fallback => read_named_media(format, draft, require_focused, fallback, tx),
+            }
             return;
         }
-        // When only an image format that Rune's standard read doesn't decode is on the clipboard,
+        // When only a media format that Rune's standard read doesn't decode is on the clipboard,
         // `read_clipboard` yields an empty `ClipboardContent` with no `offered_types`. Probe the
         // advertised formats directly (and fall back to Win32 `CF_DIBV5`/`CF_DIB` on Windows).
         if content.is_empty() {
@@ -148,8 +163,8 @@ fn paste(s: &mut App, content: &ClipboardContent, draft: Option<String>, require
                 if !can_paste_in(s, &draft, require_focused) {
                     return;
                 }
-                if let Some((raw_fmt, mime, ext)) = attachments::clipboard_image_format(&formats) {
-                    read_named_image(raw_fmt, mime, ext, draft, require_focused, None, tx);
+                if let Some(format) = clipboard_media(&formats) {
+                    read_named_media(format, draft, require_focused, None, tx);
                 } else {
                     #[cfg(target_os = "windows")]
                     if crate::session::composer::win_clipboard::has_dib() {
@@ -172,10 +187,34 @@ fn paste(s: &mut App, content: &ClipboardContent, draft: Option<String>, require
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_named_image(
-    raw_fmt: String,
-    mime: &'static str,
-    ext: &'static str,
+fn clipboard_media(formats: &[String]) -> Option<(String, &'static str, &'static str)> {
+    attachments::clipboard_image_format(formats).or_else(|| attachments::audio::clipboard_format(formats))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paste_audio(s: &mut App, mime: &str, ext: &str, bytes: Vec<u8>) -> attachments::PasteOutcome {
+    if !crate::dropzone::accepts_attachments(s) || !attachments::audio::has_magic(mime, &bytes) {
+        return attachments::PasteOutcome::Unhandled;
+    }
+    let a = &s.composer_ext.attach;
+    let name = attachments::next_pasted_name("audio", ext, |name| {
+        a.files.iter().any(|f| f.name == name)
+            || a.paths.iter().any(|p| p.name == name)
+            || a.uploads.list().iter().any(|u| u.name == name)
+    });
+    if bytes.len() > attachments::MAX_BYTES || !s.attachment_input().audio {
+        crate::attachments::upload_clipboard(s, name, mime, bytes);
+    } else if !s.composer_paste_attachment(opencode_kit::model::Attachment {
+        mime: mime.to_owned(), name, bytes: bytes.into(), media: None,
+    }) {
+        return attachments::PasteOutcome::Unhandled;
+    }
+    attachments::PasteOutcome::Attached
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_named_media(
+    (raw_fmt, mime, ext): (String, &'static str, &'static str),
     draft: Option<String>,
     require_focused: bool,
     fallback: Option<FallbackText>,
@@ -185,12 +224,32 @@ fn read_named_image(
         if !can_paste_in(s, &draft, require_focused) {
             return;
         }
-        if let Some(bytes) = data.filter(|b| attachments::valid_image_bytes(mime, b)) {
-            if attachments::attach_pasted_image(s, mime, ext, bytes) {
-                tx.animated();
-                tx.follow_edge();
+        if s.composer_shell_mode() {
+            if let Some(fb) = fallback {
+                fb.apply(s, tx);
             }
             return;
+        }
+        if let Some(bytes) = data {
+            let outcome = if mime.starts_with("audio/") {
+                paste_audio(s, mime, ext, bytes)
+            } else if attachments::has_image_magic(mime, &bytes) {
+                attachments::try_attach_pasted_image(s, mime, ext, bytes)
+            } else {
+                attachments::PasteOutcome::Unhandled
+            };
+            match outcome {
+                attachments::PasteOutcome::Attached => {
+                    tx.animated();
+                    tx.follow_edge();
+                    return;
+                }
+                attachments::PasteOutcome::Rejected => {
+                    tx.instant();
+                    return;
+                }
+                attachments::PasteOutcome::Unhandled => {}
+            }
         }
         #[cfg(target_os = "windows")]
         if crate::session::composer::win_clipboard::has_dib() {

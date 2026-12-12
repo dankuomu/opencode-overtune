@@ -1,12 +1,11 @@
-//! Explicit dormancy state machine, workspace-scoped retained badge tracking, and server-event
-//! wake routing for dormant bundled plugins (`goal` and `usage`).
-//!
-//! Keeps `goal` asleep on sessions confirmed to have no `/goal` (bounded by entry count, byte
-//! ceiling, and TTL) and keeps `usage` asleep while the Model Picker is closed, waking either on
-//! matching SSE events so live `/goal` pills and `opencode#66845` low-credit / Go usage indicators
-//! stay current.
+//! Dormancy state machine, workspace-scoped badge tracking, and server-event wake routing for
+//! dormant bundled `goal` (asleep on sessions confirmed to have no `/goal`, bounded by count,
+//! bytes, and TTL) and `usage` (asleep while the Model Picker is closed), waking on matching SSE
+//! events so live `/goal` pills and `opencode#66845` low-credit / Go usage indicators stay current.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::App;
 use crate::plugin_host::services;
@@ -17,8 +16,7 @@ const MAX_GOAL_EMPTY_ENTRIES: usize = 64;
 const MAX_GOAL_EMPTY_BYTES: usize = 16 * 1024;
 /// Minimum capacity retained after shrink hysteresis.
 const GOAL_EMPTY_MIN_CAP: usize = 16;
-/// Bounded TTL (seconds) for confirmed no-goal entries so a transient failed RPC while SSE stays
-/// up cannot hide a goal indefinitely.
+/// TTL (seconds) of a no-goal entry, so a transient failed RPC cannot hide a goal indefinitely.
 const GOAL_EMPTY_TTL_SECS: f64 = 600.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,16 +38,87 @@ impl EmptyGoalEntry {
     }
 }
 
-/// Explicit state machine tracking confirmed no-goal `(server_id, session_id)` entries for
-/// dormant `goal` window-VM suppression.
+#[derive(Debug)]
+struct PendingGoalSettlement {
+    server_id: String,
+    session_id: String,
+    epoch: u64,
+    is_empty: bool,
+}
+
+/// Thread-safe, untracked completion queue delivering background `opencode.goal/get` outcomes
+/// into `GoalDormancy` during `poll_plugins` or `goal_needs_wake` with zero redraw-forcing jobs.
 #[derive(Default)]
-pub(super) enum GoalDormancy {
+pub(crate) struct GoalSettlementQueue {
+    has_pending: AtomicBool,
+    pending: Mutex<Vec<PendingGoalSettlement>>,
+}
+
+impl GoalSettlementQueue {
+    pub(crate) fn push(&self, server_id: String, session_id: String, epoch: u64, is_empty: bool) {
+        if let Ok(mut queue) = self.pending.lock() {
+            if queue.len() >= MAX_GOAL_EMPTY_ENTRIES {
+                queue.remove(0);
+            }
+            queue.push(PendingGoalSettlement { server_id, session_id, epoch, is_empty });
+            self.has_pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn drain(&self) -> Vec<PendingGoalSettlement> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(mut queue) = self.pending.lock() else {
+            return Vec::new();
+        };
+        self.has_pending.store(false, Ordering::Release);
+        std::mem::take(&mut *queue)
+    }
+
+    fn clear(&self) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut queue) = self.pending.lock() {
+            self.has_pending.store(false, Ordering::Release);
+            queue.clear();
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        if !self.has_pending.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let Ok(queue) = self.pending.try_lock() else {
+            return 0;
+        };
+        queue.iter().fold(
+            queue.capacity().saturating_mul(std::mem::size_of::<PendingGoalSettlement>()),
+            |acc, item| {
+                acc.saturating_add(item.server_id.capacity())
+                    .saturating_add(item.session_id.capacity())
+            },
+        )
+    }
+}
+
+#[derive(Default)]
+enum GoalDormancyState {
     #[default]
     Empty,
     Tracking {
         entries: VecDeque<EmptyGoalEntry>,
         bytes: usize,
     },
+}
+
+/// Confirmed no-goal `(server_id, session_id)` state machine and background settlement queue
+/// suppressing the dormant `goal` window VM.
+#[derive(Default)]
+pub(super) struct GoalDormancy {
+    state: GoalDormancyState,
+    queue: Arc<GoalSettlementQueue>,
 }
 
 pub(super) enum GoalEvent<'a> {
@@ -65,8 +134,8 @@ pub(super) enum GoalEffect {
     Changed,
 }
 
-impl GoalDormancy {
-    pub(super) fn is_confirmed_empty(&self, server_id: &str, session_id: &str, now: f64) -> bool {
+impl GoalDormancyState {
+    fn is_confirmed_empty(&self, server_id: &str, session_id: &str, now: f64) -> bool {
         match self {
             Self::Empty => false,
             Self::Tracking { entries, .. } => entries
@@ -75,14 +144,11 @@ impl GoalDormancy {
         }
     }
 
-    pub(super) fn step(&mut self, event: GoalEvent<'_>) -> GoalEffect {
+    fn step(&mut self, event: GoalEvent<'_>) -> GoalEffect {
         match event {
-            GoalEvent::Clear => match self {
+            GoalEvent::Clear => match std::mem::take(self) {
                 Self::Empty => GoalEffect::None,
-                Self::Tracking { .. } => {
-                    *self = Self::Empty;
-                    GoalEffect::Changed
-                }
+                Self::Tracking { .. } => GoalEffect::Changed,
             },
             GoalEvent::InvalidateSession { server_id, session_id } => {
                 self.retain_entries(|e| !(e.server_id == server_id && e.session_id == session_id))
@@ -148,30 +214,44 @@ impl GoalDormancy {
         GoalEffect::Changed
     }
 
-    pub(super) fn estimated_bytes(&self) -> usize {
+    fn estimated_bytes(&self) -> usize {
         match self {
             Self::Empty => 0,
             Self::Tracking { entries, bytes } => {
-                let extra_slots = entries
-                    .capacity()
-                    .saturating_sub(entries.len())
-                    .saturating_mul(std::mem::size_of::<EmptyGoalEntry>());
-                bytes.saturating_add(extra_slots)
+                let spare = entries.capacity().saturating_sub(entries.len());
+                bytes.saturating_add(spare.saturating_mul(std::mem::size_of::<EmptyGoalEntry>()))
             }
         }
     }
 }
 
-/// Monotonic invalidation epoch for `GoalDormancy`, bumped on SSE `rpc.opencode.goal.changed`,
-/// reconnect invalidations, server switches, non-null goal responses, and plugin resets so stale
-/// in-flight `opencode.goal/get` RPC replies cannot overwrite newer state.
+impl GoalDormancy {
+    pub(super) fn is_confirmed_empty(&self, server_id: &str, session_id: &str, now: f64) -> bool {
+        self.state.is_confirmed_empty(server_id, session_id, now)
+    }
+
+    pub(super) fn step(&mut self, event: GoalEvent<'_>) -> GoalEffect {
+        if matches!(event, GoalEvent::Clear) {
+            self.queue.clear();
+        }
+        self.state.step(event)
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.state
+            .estimated_bytes()
+            .saturating_add(self.queue.estimated_bytes())
+    }
+}
+
+/// Invalidation epoch of `GoalDormancy` (bumped on `rpc.opencode.goal.changed`, reconnects, server
+/// switches, non-null goals, and resets) so stale `opencode.goal/get` replies never win.
 pub(crate) fn goal_epoch(app: &App) -> u64 {
     rune::Tracked::untracked(&app.plugins).dormant.active.goal_epoch.get()
 }
 
 pub(crate) fn bump_goal_epoch(app: &App) {
-    let plugins = rune::Tracked::untracked(&app.plugins);
-    bump_goal_epoch_host(plugins);
+    bump_goal_epoch_host(rune::Tracked::untracked(&app.plugins).as_ref());
 }
 
 fn bump_goal_epoch_host(plugins: &crate::plugin_host::PluginHost) {
@@ -179,12 +259,57 @@ fn bump_goal_epoch_host(plugins: &crate::plugin_host::PluginHost) {
     cell.set(cell.get().wrapping_add(1));
 }
 
-/// Whether dormant bundled `goal` needs to wake to probe `session` on the active server.
-/// Offline/fixture windows, disconnected links (`reconnect::down`), sessions whose rapid-repeat
-/// route side effects are still settling, and sessions with a fresh confirmed no-goal entry stay
-/// asleep until an SSE event, reconnect, settle timer, or TTL expiry invalidates them.
+/// Steps the confirmed no-goal `GoalDormancy` machine (its `GoalEffect` is informational).
+fn goal_step(plugins: &crate::plugin_host::PluginHost, event: GoalEvent<'_>) {
+    plugins.dormant.active.goal_empty.borrow_mut().step(event);
+}
+
+/// A live window whose server link is up (not `reconnect::down`).
+fn connected(app: &App) -> bool {
+    app.live() && !crate::reconnect::down(app)
+}
+
+fn active_server_id(app: &App) -> String {
+    services::session::server_id(crate::servers::runtime::active(app))
+}
+
+fn desired_server_id(app: &App) -> String {
+    services::session::server_id(&crate::servers::runtime::desired(app))
+}
+
+fn push_unique(ids: &mut Vec<String>, id: &str) {
+    if !ids.iter().any(|p| p == id) {
+        ids.push(id.to_owned());
+    }
+}
+
+/// Clones this window's thread-safe background `opencode.goal/get` settlement queue.
+pub(crate) fn goal_settlement_queue(app: &App) -> Arc<GoalSettlementQueue> {
+    Arc::clone(&rune::Tracked::untracked(&app.plugins).dormant.active.goal_empty.borrow().queue)
+}
+
+/// Drains any background `opencode.goal/get` outcomes into `GoalDormancy` without touching
+/// tracked cells or forcing a redraw.
+pub(crate) fn drain_goal_settlements(app: &App) {
+    let queue = {
+        let plugins = rune::Tracked::untracked(&app.plugins);
+        let empty = plugins.dormant.active.goal_empty.borrow();
+        if !empty.queue.has_pending.load(Ordering::Acquire) {
+            return;
+        }
+        Arc::clone(&empty.queue)
+    };
+    for item in queue.drain() {
+        note_goal_settled(app, &item.server_id, &item.session_id, item.epoch, item.is_empty);
+    }
+}
+
+/// Whether dormant bundled `goal` needs to wake to probe `session` on the active server: not
+/// offline, disconnected, while route side effects settle, or with a fresh no-goal entry (until an
+/// SSE event, reconnect, settle timer, or TTL expiry invalidates it).
 pub(crate) fn goal_needs_wake(app: &App, session: &str) -> bool {
-    if !app.live() || crate::reconnect::down(app) {
+    drain_goal_settlements(app);
+    if !connected(app) {
         return false;
     }
     let active = crate::servers::runtime::active(app);
@@ -192,20 +317,13 @@ pub(crate) fn goal_needs_wake(app: &App, session: &str) -> bool {
         return false;
     }
     let srv = services::session::server_id(active);
-    let now = *app.clock;
-    !rune::Tracked::untracked(&app.plugins)
-        .dormant
-        .active
-        .goal_empty
-        .borrow()
-        .is_confirmed_empty(&srv, session, now)
+    let empty = rune::Tracked::untracked(&app.plugins).dormant.active.goal_empty.borrow();
+    !empty.is_confirmed_empty(&srv, session, *app.clock)
 }
 
-/// Records an authoritative `POST /api/rpc/opencode.goal/get` outcome as soon as it settles so
-/// cycling across confirmed no-goal sessions keeps `goal` dormant without waiting for the 45 s
-/// active-sleep sweep, while preserving the `reconnect::down` gate, active-server scope, TTL,
-/// capacity caps, and epoch guard against newer SSE or reconnect invalidations.
-pub(crate) fn note_goal_settled(
+/// Records a settled `opencode.goal/get` RPC outcome at once (no 45 s active-sleep sweep wait),
+/// keeping the `reconnect::down` gate, active-server scope, TTL, caps, and epoch guard.
+fn note_goal_settled(
     app: &App,
     server_id: &str,
     session_id: &str,
@@ -218,62 +336,41 @@ pub(crate) fn note_goal_settled(
     }
     if !is_empty {
         bump_goal_epoch_host(plugins);
-        let _ = plugins
-            .dormant
-            .active
-            .goal_empty
-            .borrow_mut()
-            .step(GoalEvent::InvalidateSession { server_id, session_id });
-        return;
+        goal_step(plugins, GoalEvent::InvalidateSession { server_id, session_id });
+    } else if connected(app) && active_server_id(app) == server_id {
+        goal_step(plugins, GoalEvent::NoteEmpty { server_id, session_id, now: *app.clock });
     }
-    if !app.live() || crate::reconnect::down(app) {
-        return;
-    }
-    let active_srv = services::session::server_id(crate::servers::runtime::active(app));
-    if active_srv != server_id {
-        return;
-    }
-    let _ = plugins
-        .dormant
-        .active
-        .goal_empty
-        .borrow_mut()
-        .step(GoalEvent::NoteEmpty { server_id, session_id, now: *app.clock });
 }
 
-fn collect_file_viewers(app: &App, file_instances: &[&str], plugins: &mut Vec<String>) {
+pub(super) fn collect_file_viewers(app: &App, file_instances: &[&str], plugins: &mut Vec<String>) {
     if file_instances.is_empty() {
         return;
     }
-    if !plugins.iter().any(|p| p == "review") {
-        plugins.push("review".to_owned());
-    }
     let host = rune::Tracked::untracked(&app.plugins);
     for (id, a) in &host.dormant.asleep {
-        if super::first_screen::needs_file_viewer(&a.record, file_instances) && !plugins.contains(id) {
-            plugins.push(id.clone());
+        if super::first_screen::needs_file_viewer(&a.record, file_instances) {
+            push_unique(plugins, id);
         }
     }
-    let has_file_path = file_instances.iter().any(|inst| inst.starts_with("//") && inst.len() > 2);
-    if has_file_path {
-        for f in host.boot.later() {
-            let id = &f.manifest.id;
-            if !super::sources::contributions(id).contains(&"FileViewer") || plugins.contains(id) {
-                continue;
-            }
-            let matches = super::sources::files_hash(id, &f.origin, f.tier)
-                .and_then(|h| host.dormant.kept(id, &h))
-                .is_none_or(|rec| super::first_screen::needs_file_viewer(rec, file_instances));
-            if matches {
-                plugins.push(id.clone());
-            }
+    if !file_instances.iter().any(|inst| inst.starts_with("//") && inst.len() > 2) {
+        return;
+    }
+    for f in host.boot.later() {
+        let id = &f.manifest.id;
+        if !super::sources::contributions(id).contains(&"FileViewer") || plugins.contains(id) {
+            continue;
+        }
+        let matches = super::sources::files_hash(id, &f.origin, f.tier)
+            .and_then(|h| host.dormant.kept(id, &h))
+            .is_none_or(|rec| super::first_screen::needs_file_viewer(rec, file_instances));
+        if matches {
+            plugins.push(id.clone());
         }
     }
 }
 
-/// Wakes dormant or deferred plugins owning stored tabs (plus `review` and matching file viewers
-/// when a `file` tab is present) in `session`'s side/split (`bottom == false`) or bottom
-/// (`bottom == true`) pane before it opens.
+/// Wakes dormant or deferred plugins owning stored tabs (plus matching file viewers
+/// for `file` tabs) in `session`'s side/split or (`bottom`) bottom pane before it opens.
 pub(crate) fn wake_for_pane(app: &mut App, session: &str, bottom: bool) {
     let side_state = app.kernel.slots.untracked(&crate::panels::SIDE);
     let Some(side) = side_state.sessions.get(app.panel_root(session)) else {
@@ -289,9 +386,7 @@ pub(crate) fn wake_for_pane(app: &mut App, session: &str, bottom: bool) {
             continue;
         }
         if let Some((owner, inst)) = crate::panels::tabs::split_panel_key(k) {
-            if !plugins.iter().any(|p| p == owner) {
-                plugins.push(owner.to_owned());
-            }
+            push_unique(&mut plugins, owner);
             if owner == "file" {
                 file_instances.push(inst.to_owned());
             }
@@ -306,12 +401,11 @@ pub(crate) fn wake_for_pane(app: &mut App, session: &str, bottom: bool) {
     }
 }
 
-/// Fast untracked check for whether any dormant plugin owns a currently visible side/split/bottom
-/// pane tab on the active session (catch-all safety net for pane opens outside `features/panels`,
-/// such as `shared_side_panel` toggles, `restore_rest`, or browser openers).
+/// Untracked: whether a dormant plugin owns a visible side/split/bottom pane tab on the active
+/// session (safety net for pane opens outside `features/panels`, e.g. `restore_rest`).
 pub(super) fn has_shown_dormant_pane(app: &App) -> bool {
     let asleep = &rune::Tracked::untracked(&app.plugins).dormant.asleep;
-    if asleep.is_empty() || app.narrow() {
+    if asleep.is_empty() || app.narrow() || app.settings_open() {
         return false;
     }
     let crate::Route::Session { id: session, .. } = rune::Tracked::untracked(&app.route) else {
@@ -344,9 +438,6 @@ pub(super) fn has_shown_dormant_pane(app: &App) -> bool {
                 return true;
             }
             if owner == "file" {
-                if asleep.contains_key("review") {
-                    return true;
-                }
                 file_instances.push(inst);
             }
         }
@@ -356,7 +447,7 @@ pub(super) fn has_shown_dormant_pane(app: &App) -> bool {
 }
 
 /// Wakes any dormant plugin owning a currently visible side/split/bottom pane tab on the active
-/// session (including `review` and matching `file_viewers` when a `file` tab is visible).
+/// session (including matching `file_viewers` when a `file` tab is visible).
 pub(super) fn wake_shown_pane_plugins(app: &mut App) -> bool {
     if !has_shown_dormant_pane(app) {
         return false;
@@ -370,33 +461,26 @@ pub(super) fn wake_shown_pane_plugins(app: &mut App) -> bool {
     let mut ids: Vec<String> = Vec::new();
     let mut file_instances: Vec<&str> = Vec::new();
     for (owner, inst) in shown {
-        if asleep.contains_key(owner) && !ids.iter().any(|p| p == owner) {
-            ids.push(owner.to_owned());
+        if asleep.contains_key(owner) {
+            push_unique(&mut ids, owner);
         }
         if owner == "file" {
-            if asleep.contains_key("review") && !ids.iter().any(|p| p == "review") {
-                ids.push("review".to_owned());
-            }
             file_instances.push(inst);
         }
     }
     if !file_instances.is_empty() {
         for (id, a) in asleep {
-            if super::first_screen::needs_file_viewer(&a.record, &file_instances) && !ids.contains(id) {
-                ids.push(id.clone());
+            if super::first_screen::needs_file_viewer(&a.record, &file_instances) {
+                push_unique(&mut ids, id);
             }
         }
     }
-    let mut woke = false;
-    for id in ids {
-        woke |= super::dormant::wake(app, &id, super::dormant::Why::Use);
-    }
-    woke
+    let wake = |app: &mut App, id: &str| super::dormant::wake(app, id, super::dormant::Why::Use);
+    ids.iter().fold(false, |woke, id| wake(app, id) | woke)
 }
 
-/// Whether a panel launcher surface (`+` menu, empty side pane, or an open New tab view) is
-/// currently visible for `session`. Prevents `panels::asleep_launchers` from waking dormant
-/// plugins when `resolve_side_region` runs while side/bottom panes are closed.
+/// Whether a panel launcher (`+` menu, empty side pane, or open New tab view) shows for `session`,
+/// so `panels::asleep_launchers` never wakes dormant plugins while side/bottom panes are closed.
 pub(crate) fn launchers_visible(app: &App, session: &str) -> bool {
     if app.narrow() {
         return false;
@@ -417,20 +501,15 @@ pub(crate) fn launchers_visible(app: &App, session: &str) -> bool {
 /// Records the active session as confirmed no-goal when `goal` sleeps after sitting idle on a
 /// live, connected session with a fresh evaluated `None` pill answer.
 pub(super) fn note_goal_slept(app: &App) {
-    if !app.live() || crate::reconnect::down(app) {
+    if !connected(app) {
         return;
     }
     let crate::Route::Session { id: session, .. } = rune::Tracked::untracked(&app.route) else {
         return;
     };
-    let srv = services::session::server_id(crate::servers::runtime::active(app));
-    let now = *app.clock;
-    let _ = rune::Tracked::untracked(&app.plugins)
-        .dormant
-        .active
-        .goal_empty
-        .borrow_mut()
-        .step(GoalEvent::NoteEmpty { server_id: &srv, session_id: session, now });
+    let srv = active_server_id(app);
+    let event = GoalEvent::NoteEmpty { server_id: &srv, session_id: session, now: *app.clock };
+    goal_step(rune::Tracked::untracked(&app.plugins).as_ref(), event);
 }
 
 /// Discards pre-reconnect buffered `rpc.opencode.goal.changed` events for `server`, clears cached
@@ -445,15 +524,9 @@ pub(crate) fn invalidate_goal_server(app: &App, server: &opencode_kit::servers::
             .borrow_mut()
             .retain(|(s, ty, _)| !(s == &srv && ty == "rpc.opencode.goal.changed"));
     }
-    let _ = plugins
-        .dormant
-        .active
-        .goal_empty
-        .borrow_mut()
-        .step(GoalEvent::InvalidateServer { server_id: &srv });
+    goal_step(plugins, GoalEvent::InvalidateServer { server_id: &srv });
     if plugins.dormant.asleep.contains_key("goal")
-        && app.live()
-        && !crate::reconnect::down(app)
+        && connected(app)
         && app.active_session_id().is_some()
         && server == crate::servers::runtime::active(app)
     {
@@ -463,14 +536,10 @@ pub(crate) fn invalidate_goal_server(app: &App, server: &opencode_kit::servers::
 
 /// Approximate heap bytes retained by `badge_scopes`.
 pub(super) fn badge_scopes_bytes(scopes: &BTreeMap<String, (String, String)>) -> usize {
-    let mut total = scopes.len().saturating_mul(std::mem::size_of::<(String, (String, String))>());
-    for (id, (srv, dir)) in scopes {
-        total = total
-            .saturating_add(id.capacity())
-            .saturating_add(srv.capacity())
-            .saturating_add(dir.capacity());
-    }
-    total
+    let base = scopes.len().saturating_mul(std::mem::size_of::<(String, (String, String))>());
+    scopes.iter().fold(base, |total, (id, (srv, dir))| {
+        [id, srv, dir].into_iter().fold(total, |t, s| t.saturating_add(s.capacity()))
+    })
 }
 
 /// Records or clears the `(server_id, composer_directory)` scope for `plugin`'s published model
@@ -480,9 +549,8 @@ pub(crate) fn note_badge_scope(app: &App, plugin: &str) {
     let has_any = plugins.model_badges.contains_key(plugin) || plugins.go_usage.contains_key(plugin);
     let mut scopes = plugins.dormant.active.badge_scopes.borrow_mut();
     if has_any {
-        let srv = services::session::server_id(crate::servers::runtime::active(app));
-        let dir = app.composer_directory().to_owned();
-        scopes.insert(plugin.to_owned(), (srv, dir));
+        let scope = (active_server_id(app), app.composer_directory().to_owned());
+        scopes.insert(plugin.to_owned(), scope);
     } else {
         scopes.remove(plugin);
     }
@@ -492,16 +560,13 @@ pub(crate) fn note_badge_scope(app: &App, plugin: &str) {
 /// `(server_id, directory)` scope no longer matches the active composer workspace.
 pub(crate) fn prune_mismatched_badges(app: &mut App) {
     let plugins = rune::Tracked::untracked(&app.plugins);
-    if plugins.dormant.active.badge_scopes.borrow().is_empty() {
+    let scopes = plugins.dormant.active.badge_scopes.borrow();
+    if scopes.is_empty() {
         return;
     }
-    let cur_srv = services::session::server_id(crate::servers::runtime::active(app));
+    let cur_srv = active_server_id(app);
     let cur_dir = app.composer_directory();
-    let stale: Vec<String> = plugins
-        .dormant
-        .active
-        .badge_scopes
-        .borrow()
+    let stale: Vec<String> = scopes
         .iter()
         .filter(|(id, (srv, dir))| {
             plugins.dormant.asleep.contains_key(id.as_str())
@@ -509,6 +574,7 @@ pub(crate) fn prune_mismatched_badges(app: &mut App) {
         })
         .map(|(id, _)| id.clone())
         .collect();
+    drop(scopes);
     for id in stale {
         app.plugins.clear_model_badges(&id, None);
     }
@@ -579,51 +645,75 @@ fn usage_should_wake_on_execution(app: &App) -> bool {
         || plugins.go_usage.contains_key("usage")
 }
 
-/// Handles dormant wake triggers for `rpc.opencode.goal.changed` and `session.execution.succeeded`.
-pub(crate) fn on_server_event(app: &App, srv: &str, ty: &str, data: &serde_json::Value) {
+/// Buffers server event `(server_id, ty, data)` in `dormant.catch_up[id]` for a deferred plugin
+/// still queued in `boot.later()` (bounded to `MAX_DEFERRED_EVENTS`), so a live event that wakes
+/// the plugin (such as `rpc.opencode.goal.changed`) is delivered once it starts.
+pub(crate) fn buffer_deferred_event(
+    app: &mut App,
+    id: &str,
+    server_id: &str,
+    ty: &str,
+    data: &std::sync::Arc<serde_json::Value>,
+) {
+    const MAX_DEFERRED_EVENTS: usize = 256;
+    if rune::Tracked::untracked(&app.plugins).is_disabled(id) {
+        return;
+    }
+    let entry = app.plugins.dormant.catch_up.entry(id.to_owned()).or_default();
+    if entry.len() >= MAX_DEFERRED_EVENTS {
+        let (_, _, old) = entry.remove(0);
+        crate::plugin_host::drop_arc_value_off_ui(old);
+    }
+    entry.push((server_id.to_owned(), ty.to_owned(), std::sync::Arc::clone(data)));
+}
+
+/// Handles dormant wake and invalidation triggers for `rpc.opencode.goal.changed`,
+/// `session.execution.succeeded`, and credential/integration changes.
+pub(crate) fn on_server_event(app: &mut App, srv: &str, ty: &str, data: &serde_json::Value) {
     match ty {
         "rpc.opencode.goal.changed" => {
             let payload = event_payload(data);
             let sid = payload.get("sessionID").and_then(serde_json::Value::as_str);
             let is_null_goal = matches!(payload.get("goal"), Some(serde_json::Value::Null));
             let plugins = rune::Tracked::untracked(&app.plugins);
-            let goal_asleep = plugins.dormant.asleep.contains_key("goal");
+            let goal_waiting = plugins.dormant.asleep.contains_key("goal") || plugins.is_deferred("goal");
             bump_goal_epoch_host(plugins);
-            let mut empty = plugins.dormant.active.goal_empty.borrow_mut();
-            match (sid, is_null_goal) {
-                (Some(s), true) if app.live() && !crate::reconnect::down(app) => {
-                    let _ = empty.step(GoalEvent::NoteEmpty { server_id: srv, session_id: s, now: *app.clock });
+            let event = match (sid, is_null_goal) {
+                (Some(s), true) if connected(app) => {
+                    GoalEvent::NoteEmpty { server_id: srv, session_id: s, now: *app.clock }
                 }
-                (Some(s), _) => {
-                    let _ = empty.step(GoalEvent::InvalidateSession { server_id: srv, session_id: s });
-                }
-                (None, _) => {
-                    let _ = empty.step(GoalEvent::InvalidateServer { server_id: srv });
-                }
-            }
-            drop(empty);
-            if !goal_asleep || is_null_goal {
-                return;
-            }
-            let window_srv = services::session::server_id(&crate::servers::runtime::desired(app));
-            let on_routed = srv == window_srv && sid.is_none_or(|s| app.active_session_id() == Some(s));
-            if on_routed {
+                (Some(s), _) => GoalEvent::InvalidateSession { server_id: srv, session_id: s },
+                (None, _) => GoalEvent::InvalidateServer { server_id: srv },
+            };
+            goal_step(plugins, event);
+            if goal_waiting
+                && !is_null_goal
+                && srv == desired_server_id(app)
+                && sid.is_none_or(|s| app.active_session_id() == Some(s))
+            {
                 super::dormant::want_now(app, "goal");
             }
         }
         "session.execution.succeeded" => {
-            let plugins = rune::Tracked::untracked(&app.plugins);
-            if !plugins.dormant.asleep.contains_key("usage") || !usage_should_wake_on_execution(app) {
-                return;
-            }
-            let window_srv = services::session::server_id(&crate::servers::runtime::desired(app));
-            if srv != window_srv {
-                return;
-            }
-            let payload = event_payload(data);
-            let sid = payload.get("sessionID").and_then(serde_json::Value::as_str);
-            if sid.is_some() && sid == app.active_session_id() {
+            let sid = event_payload(data).get("sessionID").and_then(serde_json::Value::as_str);
+            if rune::Tracked::untracked(&app.plugins).dormant.asleep.contains_key("usage")
+                && usage_should_wake_on_execution(app)
+                && srv == desired_server_id(app)
+                && sid.is_some()
+                && sid == app.active_session_id()
+            {
                 super::dormant::want_now(app, "usage");
+            }
+        }
+        "credential.switched" | "credential.updated" | "integration.updated"
+            if srv == desired_server_id(app) =>
+        {
+            let plugins = rune::Tracked::untracked(&app.plugins);
+            let asleep_with_badges = plugins.dormant.asleep.contains_key("usage")
+                && (plugins.model_badges.contains_key("usage")
+                    || plugins.go_usage.contains_key("usage"));
+            if asleep_with_badges {
+                app.plugins.clear_model_badges("usage", None);
             }
         }
         _ => {}

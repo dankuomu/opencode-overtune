@@ -4,6 +4,8 @@
 //! Any provider can send an error body, so only HTTPS actions pointing at `opencode.ai` (or a
 //! subdomain of `opencode.ai`) without embedded credentials are accepted.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 
 /// The next step OpenCode Console offers on a Go refusal; clients label it by kind and open its URL.
@@ -100,6 +102,46 @@ impl GoWindow {
     }
 }
 
+/// The plan a Go refusal's `product` names (`GoRefusal.planName`,
+/// `packages/schema/src/go-refusal.ts`): `Go`, `Go Plus`, or `Go Teams`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GoProduct {
+    #[default]
+    Go,
+    GoPlus,
+    GoTeams,
+}
+
+impl GoProduct {
+    /// Parses a refusal's `product` field (`"go-plus"`, `"go-teams"`, or default `Go`).
+    pub fn from_product(product: Option<&str>) -> Self {
+        match product {
+            Some("go-teams") => Self::GoTeams,
+            Some("go-plus") => Self::GoPlus,
+            _ => Self::Go,
+        }
+    }
+
+    /// Short plan name as notices and action buttons say it: `"Go"`, `"Go Plus"`, or `"Go Teams"`.
+    pub fn plan_name(self) -> &'static str {
+        match self {
+            Self::Go => "Go",
+            Self::GoPlus => "Go Plus",
+            Self::GoTeams => "Go Teams",
+        }
+    }
+
+    /// Full plan name prefixed with `OpenCode`: `"OpenCode Go"`, `"OpenCode Go Plus"`, or
+    /// `"OpenCode Go Teams"`.
+    pub fn opencode_name(self) -> &'static str {
+        match self {
+            Self::Go => "OpenCode Go",
+            Self::GoPlus => "OpenCode Go Plus",
+            Self::GoTeams => "OpenCode Go Teams",
+        }
+    }
+}
+
 /// Decoded `metadata` from OpenCode Console's Go refusal envelope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GoRefusal {
@@ -149,7 +191,8 @@ pub fn has_raw_go_action(body: Option<&str>) -> bool {
 }
 
 /// Legacy Go usage-limit metadata (`decodeGoLimitBody` in
-/// `packages/app/src/session/composer/go-limit-tray.tsx:16-23`), used when `go_notices` is off.
+/// `packages/app/src/session/composer/go-limit-tray.tsx:16-23`), used as a fallback when no
+/// structured refusal notice applies.
 pub fn decode_go_limit_legacy(body: Option<&str>) -> Option<(Option<String>, Option<String>)> {
     let parsed: Value = serde_json::from_str(body?).ok()?;
     let meta = parsed.get("metadata")?.as_object()?;
@@ -164,7 +207,7 @@ pub fn decode_go_limit_legacy(body: Option<&str>) -> Option<(Option<String>, Opt
     Some((workspace, limit_name))
 }
 
-/// Legacy Extra Usage link (`go-limit-tray.tsx:60`): falls back to `https://opencode.ai/console`
+/// Legacy Use balance link (`go-limit-tray.tsx:122`): falls back to `https://opencode.ai/console`
 /// when the refusal names no workspace.
 pub fn legacy_go_link(workspace: Option<&str>) -> String {
     match workspace.filter(|w| !w.is_empty()) {
@@ -232,7 +275,7 @@ fn sanitize_console_https_url(raw: &str) -> Option<String> {
     out.push_str(&host);
     if let Some(p) = port {
         out.push(':');
-        out.push_str(&p.to_string());
+        write!(out, "{p}").ok();
     }
     if tail.is_empty() || tail.starts_with('?') || tail.starts_with('#') {
         out.push('/');

@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use opencode_kit::model::OptParentId;
 use opencode_kit::servers::ServerKey;
 
 use super::groups::{GroupsDoc, NavGroup};
@@ -26,19 +27,18 @@ pub struct FamilyRequest {
 
 #[derive(Clone, Debug)]
 pub struct NavSession {
-    pub key: String,
-    pub uid: String,
-    pub vkey: String,
+    pub key: Box<str>,
+    pub uid: Box<str>,
     pub server: ServerKey,
     pub id: String,
-    pub parent_id: Option<String>,
-    pub title: String,
-    pub directory: String,
-    pub project_id: Option<String>,
-    pub project_name: String,
-    pub branch: Option<String>,
+    pub parent_id: OptParentId,
+    pub title: Box<str>,
+    pub directory: Box<str>,
+    pub project_id: Option<Box<str>>,
+    pub project_name: Box<str>,
+    pub branch: Option<Box<str>>,
     pub detached: bool,
-    pub worktree: Option<String>,
+    pub worktree: Option<Box<str>>,
     pub running_children: usize,
     pub status: Status,
     pub request_since: Option<i64>,
@@ -49,16 +49,22 @@ pub struct NavSession {
     pub hidden_at: Option<i64>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NavSession>() <= 264);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavDraft {
-    pub key: String,
-    pub uid: String,
-    pub id: String,
+    pub key: Box<str>,
+    pub uid: Box<str>,
+    pub id: Box<str>,
     pub server: ServerKey,
-    pub project_id: Option<String>,
-    pub preview: String,
+    pub project_id: Option<Box<str>>,
+    pub preview: Box<str>,
     pub updated: i64,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NavDraft>() <= 104);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavServer {
@@ -69,9 +75,12 @@ pub struct NavServer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavProject {
     pub server: ServerKey,
-    pub id: String,
-    pub name: String,
+    pub id: Box<str>,
+    pub name: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NavProject>() <= 48);
 
 pub struct ViewInput {
     pub sessions: Vec<Rc<NavSession>>,
@@ -127,11 +136,18 @@ pub enum StatusBucket {
 pub enum SectionHeading {
     Pinned,
     Status(StatusBucket),
-    Project { project_id: Option<String>, name: String },
+    Project { server: Option<ServerKey>, project_id: Option<String>, name: String, shelf: Option<RunningLink> },
     Server { name: String },
     Group(NavGroup),
     Running,
     Archived,
+}
+
+/// When all of a project's rows moved to Running, its heading links there instead of folding.
+#[derive(Clone, Debug)]
+pub struct RunningLink {
+    pub first_uid: Box<str>,
+    pub count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +181,7 @@ impl SubagentMore {
 
 #[derive(Clone, Debug)]
 pub struct SessionRow {
+    pub vkey: Box<str>,
     pub session: Rc<NavSession>,
     pub status: Status,
     pub depth: usize,
@@ -213,7 +230,7 @@ impl Row {
     }
 
     pub fn vkey(&self) -> &str {
-        match self { Self::Draft(d) => &d.vkey, Self::Session(s) => &s.session.vkey }
+        match self { Self::Draft(d) => &d.vkey, Self::Session(s) => &s.vkey }
     }
 
     pub fn element_key(&self) -> String {

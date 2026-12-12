@@ -9,6 +9,7 @@
 //! - `packages/ui/src/theme/context.tsx:31-37` (`opencode-theme-id`, `opencode-color-scheme`)
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
@@ -37,8 +38,6 @@ const ELECTRON_KEYBIND_RENAMES: &[(&str, &str)] = &[
 ];
 
 pub(super) struct ExtractedSettings {
-    /// Canonical validated & migrated `settings.v3` object (if present in Electron).
-    pub(super) raw_v3: Option<Value>,
     /// Final serialized `settings.v3` string to write into `opencode.global.dat`.
     pub(super) v3_json: Option<String>,
     /// Synthesized `rune.settings` JSON string (only when at least one field was extracted).
@@ -57,7 +56,7 @@ pub(super) struct ExtractedSettings {
 /// Collects all raw HTTP server URL strings from `server.list` so collision detection spans
 /// `server.list` and `autoApproveProjects` in one shared raw-to-canonical map.
 fn raw_server_list_urls(state: &OfficialState<'_>) -> Vec<String> {
-    let Ok(Some(raw)) = state.get("opencode.global.dat", "server", 512 * 1024) else {
+    let Ok(Some(raw)) = super::server::read_server(state) else {
         return Vec::new();
     };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else { return Vec::new() };
@@ -77,6 +76,7 @@ fn raw_server_list_urls(state: &OfficialState<'_>) -> Vec<String> {
 /// Extracts and transforms all global settings rows without ever splicing partial fields from a
 /// stale secondary `settings.v3` copy.
 pub(super) fn extract_settings(
+    dir: &Path,
     state: &OfficialState<'_>,
     native_settings: &Value,
     renderer: &RendererStorage,
@@ -91,7 +91,7 @@ pub(super) fn extract_settings(
         v3_obj = read_valid_object(state, "opencode.global.dat", "settings.v3", MAX_SETTINGS_V3_BYTES, notes)?;
     }
 
-    let raw_v3 = v3_obj.as_ref().map(|m| Value::Object(m.clone()));
+    let has_v3 = v3_obj.is_some();
 
     // Check `plugin.review.mobileDiff` (`{ wrap: bool }`, fallback `extension.review.mobileDiff`).
     let plugin_mobile_diff_wrap =
@@ -114,6 +114,7 @@ pub(super) fn extract_settings(
             migrate_keybinds(&mut map);
             migrate_legacy_timeline_detail(&mut map);
             normalize_scoped_project_maps(&mut map, &server_urls);
+            sanitize_font_size(&mut map);
             if let Some(wrap) = plugin_mobile_diff_wrap {
                 let general = map.entry("general".to_owned()).or_insert_with(|| Value::Object(Map::new()));
                 if let Some(gm) = general.as_object_mut() {
@@ -143,11 +144,18 @@ pub(super) fn extract_settings(
     if let Some(ns) = native_settings.as_object() {
         copy_bool_keys(ns, &mut rune, &["keepServiceRunning", "backgroundNoticeShown"]);
     }
-    if let Some(raw) = state.get("opencode.global.dat", "chatgpt-plan-welcome.v1", 512)?
-        && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        && v.get("seen").and_then(Value::as_bool) == Some(true)
-    {
-        rune.insert("chatgptPlanWelcomeSeen".into(), Value::Bool(true));
+    match state.get("opencode.global.dat", "chatgpt-plan-welcome.v1", 512)? {
+        Some(raw) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && v.get("seen").and_then(Value::as_bool) == Some(true)
+            {
+                rune.insert("chatgptPlanWelcomeSeen".into(), Value::Bool(true));
+            }
+        }
+        None if state.is_oversized("opencode.global.dat", "chatgpt-plan-welcome.v1", 512) => {
+            notes.push("skipped oversized opencode.global.dat/chatgpt-plan-welcome.v1 (> 512 B)".into());
+        }
+        None => {}
     }
     if let Some(on) = effective_code_mode_timeline {
         rune.insert("newCodeModeTimeline".into(), Value::Bool(on));
@@ -171,15 +179,21 @@ pub(super) fn extract_settings(
         .map(|z| json!(z).to_string());
 
     // 5. Onboarding completion: respect explicit boolean in `opencode.settings`; if absent on an
-    //    existing Electron profile (`install-state.ts:1-13`), treat as complete when any settings
-    //    or state exist so returning users never get a surprise `Documents/Default Project`.
-    let onboarding_complete = native_settings
-        .get("firstLaunchOnboardingComplete")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| raw_v3.is_some() || state.has_any());
+    //    existing Electron profile (`packages/desktop/src/main/storage/install-state.ts:1-13`),
+    //    treat as complete when `opencode.settings` (even empty or malformed), `settings.v3`,
+    //    state rows, or `window-state-*.json` exist so returning users never get a surprise
+    //    Default Project.
+    let onboarding_complete = match native_settings.get("firstLaunchOnboardingComplete").and_then(Value::as_bool) {
+        Some(explicit) => explicit,
+        None => {
+            dir.join("opencode.settings").exists()
+                || has_v3
+                || state.has_any()
+                || super::snapshot::has_window_state_files(dir)?
+        }
+    };
 
     Ok(ExtractedSettings {
-        raw_v3,
         v3_json,
         rune_settings_json,
         language_json,
@@ -220,7 +234,7 @@ fn extract_language(state: &OfficialState<'_>, renderer: &RendererStorage) -> Re
 }
 
 fn parse_locale_json(raw: &str) -> Option<String> {
-    let v = serde_json::from_str::<Value>(raw).ok()?;
+    let v = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()?;
     let loc = v.get("locale")?.as_str()?.trim();
     is_valid_locale(loc).then(|| loc.to_owned())
 }
@@ -292,6 +306,22 @@ fn normalize_scoped_project_maps(v3: &mut Map<String, Value>, server_urls: &[Str
             }
         }
         ws.insert("lastUsed".into(), Value::Object(clean));
+    }
+}
+
+/// Clamps `appearance.fontSize` to safe px bounds (`10..=24`), removing non-finite/invalid values.
+fn sanitize_font_size(v3: &mut Map<String, Value>) {
+    let Some(app) = v3.get_mut("appearance").and_then(Value::as_object_mut) else { return };
+    if let Some(val) = app.get("fontSize").map(|raw| raw.as_f64().filter(|n| n.is_finite())) {
+        match val {
+            Some(px) => {
+                let clamped = px.round().clamp(10.0, 24.0) as u64;
+                app.insert("fontSize".into(), json!(clamped));
+            }
+            None => {
+                app.remove("fontSize");
+            }
+        }
     }
 }
 

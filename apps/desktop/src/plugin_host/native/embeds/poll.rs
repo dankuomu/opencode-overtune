@@ -10,7 +10,7 @@ use rune_psychoscript::Data;
 
 use super::machine::{self, EMBEDS, EmbedPhase, PendingEmbedCdpKind};
 #[cfg(not(target_arch = "wasm32"))]
-use super::machine::EmbedEvent;
+use super::machine::{EmbedEvent, EngineSyncPayload};
 use super::cancel_pending_for_tab;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{dispatch_html_injection, run_effects};
@@ -91,7 +91,7 @@ pub fn on_engine_tab_closed(app: &mut App, tab_id: u64) -> bool {
         let _ = machine::step(&mut entry.phase, machine::EmbedEvent::EngineClosed);
     }
     embeds.entries.remove(&embed_id);
-    crate::plugin_host::bump();
+    crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
     true
 }
 
@@ -152,7 +152,7 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
         .retain(|(p, _), _| &**p != plugin_id);
     #[cfg(not(target_arch = "wasm32"))]
     app.sync_visible_browser_tabs();
-    crate::plugin_host::bump();
+    crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
 }
 
 /// Closes every embed owned by this window (called on window close/quit).
@@ -245,14 +245,14 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 if !entry.phase.matches_engine(&tab.url, &tab.title, tab.loading, tab.can_go_back, tab.can_go_forward, err) {
                     snapshots.push((
                         id.clone(),
-                        EmbedEvent::EngineSync {
+                        EmbedEvent::EngineSync(Box::new(EngineSyncPayload {
                             url: tab.url.clone(),
                             title: tab.title.clone(),
                             loading: tab.loading,
                             can_go_back: tab.can_go_back,
                             can_go_forward: tab.can_go_forward,
                             error: err.map(str::to_owned),
-                        },
+                        })),
                     ));
                 }
             }
@@ -363,7 +363,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
         wake_cell.set(wake);
         if changed {
-            crate::plugin_host::bump();
+            crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
         }
         changed
     }

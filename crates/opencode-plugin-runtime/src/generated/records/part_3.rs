@@ -13,6 +13,30 @@ use rune_psychoscript::{Data, JsError, JsResult};
 use crate::bindings::{EncodeData, EncodeVal};
 use crate::js::record;
 
+/// Static property keys for `ServerHealth` (zero dynamic key interning).
+pub mod server_health {
+    use rune_psychoscript::bridge::Key;
+    pub const KEY_HEALTHY: Key = Key::new("healthy");
+    pub const KEY_VERSION: Key = Key::new("version");
+    pub const KEY_INCOMPATIBLE: Key = Key::new("incompatible");
+    pub const KEY_CHECKING: Key = Key::new("checking");
+}
+
+impl EncodeVal for spec::ServerHealth {
+    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {
+        let v_healthy = self.healthy.encode_val(ctx);
+        let v_version = self.version.map(|v| v.encode_val(ctx));
+        let v_incompatible = self.incompatible.map(|v| v.encode_val(ctx));
+        let v_checking = self.checking.map(|v| v.encode_val(ctx));
+        record(ctx, 4, |out| {
+            out.key_val(server_health::KEY_HEALTHY, v_healthy);
+            if let Some(v) = v_version { out.key_val(server_health::KEY_VERSION, v); }
+            if let Some(v) = v_incompatible { out.key_val(server_health::KEY_INCOMPATIBLE, v); }
+            if let Some(v) = v_checking { out.key_val(server_health::KEY_CHECKING, v); }
+        })
+    }
+}
+
 /// Static property keys for `ServerInfo` (zero dynamic key interning).
 pub mod server_info {
     use rune_psychoscript::bridge::Key;
@@ -403,44 +427,5 @@ impl EncodeVal for spec::TurnSummary {
             out.key_val(turn_summary::KEY_STEPS, v_steps);
             out.key_val(turn_summary::KEY_COMPLETED, v_completed);
         })
-    }
-}
-
-/// Static property keys for `UpdaterState` (zero dynamic key interning).
-pub mod updater_state {
-    use rune_psychoscript::bridge::Key;
-    pub const KEY_PHASE: Key = Key::new("phase");
-    pub const KEY_VERSION: Key = Key::new("version");
-    pub const KEY_PROGRESS: Key = Key::new("progress");
-    pub const KEY_NOTES: Key = Key::new("notes");
-    pub const KEY_ERROR: Key = Key::new("error");
-}
-
-impl EncodeVal for spec::UpdaterState {
-    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {
-        let v_phase = self.phase.encode_val(ctx);
-        let v_version = self.version.map(|v| v.encode_val(ctx));
-        let v_progress = self.progress.map(|v| v.encode_val(ctx));
-        let v_notes = self.notes.map(|v| v.encode_val(ctx));
-        let v_error = self.error.map(|v| v.encode_val(ctx));
-        record(ctx, 5, |out| {
-            out.key_val(updater_state::KEY_PHASE, v_phase);
-            if let Some(v) = v_version { out.key_val(updater_state::KEY_VERSION, v); }
-            if let Some(v) = v_progress { out.key_val(updater_state::KEY_PROGRESS, v); }
-            if let Some(v) = v_notes { out.key_val(updater_state::KEY_NOTES, v); }
-            if let Some(v) = v_error { out.key_val(updater_state::KEY_ERROR, v); }
-        })
-    }
-}
-
-impl EncodeData for spec::UpdaterState {
-    fn encode_data(self) -> Data {
-        let mut out = BTreeMap::new();
-        out.insert(updater_state::KEY_PHASE.as_str().to_owned(), self.phase.encode_data());
-        if let Some(v) = self.version { out.insert(updater_state::KEY_VERSION.as_str().to_owned(), v.encode_data()); }
-        if let Some(v) = self.progress { out.insert(updater_state::KEY_PROGRESS.as_str().to_owned(), v.encode_data()); }
-        if let Some(v) = self.notes { out.insert(updater_state::KEY_NOTES.as_str().to_owned(), v.encode_data()); }
-        if let Some(v) = self.error { out.insert(updater_state::KEY_ERROR.as_str().to_owned(), v.encode_data()); }
-        Data::Map(out)
     }
 }

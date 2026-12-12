@@ -47,8 +47,9 @@ impl ProjectSwitcherHost for App {
         self.fixture_run.stage.is_some()
     }
 
-    fn open_draft_tab(&mut self) {
-        App::open_draft_tab(self);
+    fn open_draft_tab(&mut self, tx: &mut Tx) {
+        let draft_id = App::open_draft_tab(self);
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
     }
 
     fn set_composer_focused(&mut self, focused: bool) {
@@ -93,8 +94,12 @@ impl ProjectSwitcherHost for App {
         App::set_draft_base(self, base);
     }
 
-    fn set_draft_dir(&mut self, directory: String) {
+    fn set_draft_dir(&mut self, directory: String, tx: &mut Tx) {
+        let changed = self.draft_dir() != directory.as_str();
         App::set_draft_dir(self, directory);
+        if changed {
+            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
+        }
     }
 
     fn note_existing_worktree(&mut self, project_id: &str, directory: String) {
@@ -151,7 +156,7 @@ impl ProjectSwitcherHost for App {
             return Vec::new();
         }
         let drilled = drilled_project.map(str::to_owned);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(all.len());
         for e in all.into_iter().filter(|e| e.conn.http().is_some()) {
             let key = e.key();
             if opencode_servers::health::is_failed(crate::servers::health::get(&key).as_ref()) {
@@ -209,10 +214,16 @@ impl ProjectSwitcherHost for App {
         if let Route::Draft(id) = &*self.route
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *id)
         {
+            let draft_id = tab.id.clone();
+            let changed = tab.server != *server || tab.directory != directory;
             tab.server = server.clone();
             crate::servers::runtime::switch(self, server);
-            self.set_draft_dir(directory);
+            App::set_draft_dir(self, directory);
             self.save_tabs();
+            crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
+            if changed {
+                crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
+            }
             return;
         }
         crate::servers::runtime::switch(self, server);

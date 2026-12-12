@@ -70,7 +70,9 @@ fn install_in(
 
     let unpacked = staging.join("unpacked");
     std::fs::create_dir_all(&unpacked).map_err(|e| err_write(&e))?;
-    let unpack_res = if cfg!(target_os = "macos") && release.url.to_ascii_lowercase().ends_with(".zip") {
+    // `url.to_ascii_lowercase().ends_with(".zip")` without the copy.
+    let zip = release.url.len().checked_sub(4).is_some_and(|at| release.url.as_bytes()[at..].eq_ignore_ascii_case(b".zip"));
+    let unpack_res = if cfg!(target_os = "macos") && zip {
         unpack_zip_macos(partial, &unpacked)
     } else {
         unpack_tar_zst(partial, &unpacked)
@@ -173,9 +175,9 @@ fn unpack_tar_zst(archive: &Path, dest: &Path) -> Result<(), Fault> {
     policy.max_entries = MAX_ENTRIES;
     policy.max_entry_bytes = MAX_UNPACKED_BYTES;
     policy.max_total_bytes = MAX_UNPACKED_BYTES;
-    tar_zst::unpack_file_with(archive, dest, policy, tar_zst::Hooks::default()).map_err(|err| match err {
-        tar_zst::Error::Format(_) => Fault::Corrupt,
-        tar_zst::Error::Write { source, .. } => err_write(&source),
-        tar_zst::Error::Memory(_) => Fault::NoMemory,
+    tar_zst::unpack_file_with(archive, dest, policy, tar_zst::Hooks::default()).map_err(|err| match err.kind() {
+        tar_zst::ErrorKind::Format(_) => Fault::Corrupt,
+        tar_zst::ErrorKind::Write { source, .. } => err_write(source),
+        tar_zst::ErrorKind::Memory(_) => Fault::NoMemory,
     })
 }
