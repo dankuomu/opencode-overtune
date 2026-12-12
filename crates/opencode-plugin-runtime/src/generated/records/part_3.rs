@@ -128,6 +128,7 @@ pub mod session {
     pub const KEY_DIRECTORY: Key = Key::new("directory");
     pub const KEY_TITLE: Key = Key::new("title");
     pub const KEY_PARENT_ID: Key = Key::new("parentId");
+    pub const KEY_ARCHIVED: Key = Key::new("archived");
     pub const KEY_PROJECT_ID: Key = Key::new("projectId");
     pub const KEY_AGENT: Key = Key::new("agent");
     pub const KEY_VARIANT: Key = Key::new("variant");
@@ -157,6 +158,7 @@ impl EncodeVal for spec::Session {
         let v_directory = self.directory.encode_val(ctx);
         let v_title = self.title.encode_val(ctx);
         let v_parent_id = self.parent_id.map(|v| v.encode_val(ctx));
+        let v_archived = self.archived.map(|v| v.encode_val(ctx));
         let v_project_id = self.project_id.map(|v| v.encode_val(ctx));
         let v_agent = self.agent.map(|v| v.encode_val(ctx));
         let v_variant = self.variant.map(|v| v.encode_val(ctx));
@@ -177,12 +179,13 @@ impl EncodeVal for spec::Session {
         let v_messages = self.messages.map(|v| v.encode_val(ctx));
         let v_last_error_status = self.last_error_status.map(|v| v.encode_val(ctx));
         let v_status = self.status.map(|v| v.encode_val(ctx));
-        record(ctx, 25, |out| {
+        record(ctx, 26, |out| {
             out.key_val(session::KEY_ID, v_id);
             out.key_val(session::KEY_SERVER_ID, v_server_id);
             out.key_val(session::KEY_DIRECTORY, v_directory);
             out.key_val(session::KEY_TITLE, v_title);
             if let Some(v) = v_parent_id { out.key_val(session::KEY_PARENT_ID, v); }
+            if let Some(v) = v_archived { out.key_val(session::KEY_ARCHIVED, v); }
             if let Some(v) = v_project_id { out.key_val(session::KEY_PROJECT_ID, v); }
             if let Some(v) = v_agent { out.key_val(session::KEY_AGENT, v); }
             if let Some(v) = v_variant { out.key_val(session::KEY_VARIANT, v); }

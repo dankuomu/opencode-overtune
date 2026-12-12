@@ -320,6 +320,15 @@ pub fn message_menu_slots(app: &App, p: &Pal, session: &str, message: &str, role
     })
 }
 
+pub fn sidebar_replace_slot(app: &App, p: &Pal) -> Option<El> {
+    let (i, _, id, render) = find_slots(app, SlotName::SidebarReplace.as_str()).into_iter().min_by_key(|hit| hit.1)?;
+    let (server, dir) = active_context(app);
+    let props = (norm_opt_str(Some(server)), norm_opt_str(dir.as_deref()));
+    render_opt_lazy(app, p, i, &format!("slot:sidebar.replace:{id}"), &render?, hash_of(&props), || {
+        map([("server", opt_str(props.0)), ("directory", opt_str(props.1))])
+    })
+}
+
 /// Plugins' `sidebar.section` slot content in the left navigation sidebar.
 pub fn sidebar_section_slots(app: &App, p: &Pal) -> Vec<El> {
     let found = find_slots(app, SlotName::SidebarSection.as_str());

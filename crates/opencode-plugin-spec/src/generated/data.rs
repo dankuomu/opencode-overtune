@@ -211,6 +211,8 @@ pub struct Session {
     pub title: String,
     /// The parent session of a subagent's session.
     pub parent_id: Option<String>,
+    /// The session is archived on its server.
+    pub archived: Option<bool>,
     /// The project it belongs to. `null | undefined` for a folder outside any project.
     pub project_id: Option<String>,
     /// The agent it runs with, such as `build`.
@@ -252,7 +254,7 @@ pub struct Session {
     /// Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`.
     pub status: Option<SessionStatus>,
 }
-impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "projectId", "agent", "variant", "busy", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus", "status"], [], []);
+impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "archived", "projectId", "agent", "variant", "busy", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus", "status"], [], []);
 
 /// A model as the server's catalog names it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

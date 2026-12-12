@@ -272,7 +272,7 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
         chrome(),
         opencode_i18n::locale().id(),
         crate::plugin_host::sidebar_surfaces_version(s, chrome().layout != crate::layout_state::TabLayout::Horizontal),
-        crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
+        crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "slot:sidebar.replace:", "titlebar:"]),
         crate::keymap::overrides::version(),
         crate::session_cost::sessions_structural_version(s),
         (
@@ -311,8 +311,9 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
     let has_native_header = chrome.sidebar_header();
     let header_in_row = has_native_header && !header_slots.is_empty();
     let header_standalone = !has_native_header && !header_slots.is_empty();
+    let replacement = crate::plugin_host::sidebar_replace_slot(s, p);
     let mut header_slots_iter = Some(header_slots);
-    col()
+    let sidebar = col()
         .key("sidebar-contents")
         .w_full()
         .grow(1.0)
@@ -360,9 +361,15 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
                 .center_y()
                 .children(header_slots_iter.take().unwrap_or_default())
         }))
-        .children((s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions).then(|| {
+        .children((replacement.is_some() || s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions).then(|| {
             col().key("actions").w_full().gap(3.0).children(actions(s, p, home, new))
-        }))
+        }));
+    if let Some(tree) = replacement {
+        return sidebar
+            .child(col().key("sidebar-replacement").w_full().grow(1.0).shrink().min_h(0.0).child(tree))
+            .children(crate::plugin_host::sidebar_items(s, p));
+    }
+    sidebar
         .children({
             let sections = crate::plugin_host::sidebar_section_slots(s, p);
             (!sections.is_empty()).then(|| col().key("plugin-sidebar-sections").w_full().mt(10.0).gap(8.0).children(sections))

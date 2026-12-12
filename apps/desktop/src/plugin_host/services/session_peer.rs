@@ -266,6 +266,7 @@ fn peer_session_record(
     let mut h = std::hash::DefaultHasher::new();
     (
         &info.title,
+        info.archived.is_some(),
         &info.directory,
         info.updated,
         busy,
@@ -285,6 +286,7 @@ fn peer_session_record(
             server_id: server_id(key),
             directory: info.directory.clone(),
             title: info.title.to_string(),
+            archived: Some(info.archived.is_some()),
             parent_id: info.parent.as_deref().map(str::to_owned),
             project_id: (!info.project.is_empty() && info.project != "global")
                 .then(|| info.project.as_str().to_owned()),

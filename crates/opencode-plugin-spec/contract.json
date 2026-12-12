@@ -1,6 +1,6 @@
 {
   "$comment": "The OpenCode plugin contract: the single source of truth for TypeScript plugin declarations (plugins/opencode.d.ts), plugin.toml schema, API docs and the host's Rust decoders. Edit this file, then run `cargo run -p opencode-plugin-spec -- --write`. Type strings use the canonical contract DSL; `integer` is a whole number (JS `number`), `buffer` maps to `Uint8Array`, and `*Async` methods return `Promise<T>`.",
-  "contract": "1.19",
+  "contract": "1.20",
   "versioning": {
     "format": "MAJOR.MINOR",
     "rules": [
@@ -144,6 +144,7 @@
       { "value": "session.message.footer", "since": "1.14", "doc": "Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`." },
       { "value": "session.message.menu", "since": "1.14", "doc": "Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`." },
       { "value": "sidebar.section", "since": "1.14", "doc": "Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`." },
+      { "value": "sidebar.replace", "since": "1.20", "doc": "Replaces the session list below the sidebar actions. The lowest order wins. Receives `{ server?, directory? }`. Return null to use the native list." },
       { "value": "sidebar.header", "since": "1.15", "doc": "Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`." },
       { "value": "window.overlay", "since": "1.14", "doc": "A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`." }
     ] },
@@ -1233,6 +1234,7 @@
       { "name": "directory", "type": "string", "doc": "Its workspace folder." },
       { "name": "title", "type": "string", "doc": "Its title." },
       { "name": "parentId", "type": "string?", "doc": "The parent session of a subagent's session." },
+      { "name": "archived", "type": "boolean?", "since": "1.20", "doc": "The session is archived on its server." },
       { "name": "projectId", "type": "string?", "doc": "The project it belongs to. `null | undefined` for a folder outside any project." },
       { "name": "agent", "type": "string?", "doc": "The agent it runs with, such as `build`." },
       { "name": "variant", "type": "string?", "doc": "The model variant it runs with, such as `high`. `null | undefined` for the model's default." },

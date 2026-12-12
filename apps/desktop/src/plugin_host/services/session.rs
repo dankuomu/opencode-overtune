@@ -262,6 +262,7 @@ pub(super) fn session_version_with(
     let mut h = std::hash::DefaultHasher::new();
     (
         &info.title,
+        info.archived.is_some(),
         info.updated,
         cost.to_bits(),
         messages,
@@ -414,6 +415,7 @@ fn build_session(app: &App, id: &str) -> Option<spec::Session> {
         server_id: server_id(crate::servers::runtime::active(app)),
         directory: info.directory.clone(),
         title: info.title.to_string(),
+        archived: Some(info.archived.is_some()),
         parent_id: info.parent.as_deref().map(str::to_owned),
         project_id: session_project_id(app, info).map(str::to_owned),
         agent: (!info.agent.is_empty()).then(|| info.agent.as_str().to_owned()),

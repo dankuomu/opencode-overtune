@@ -170,6 +170,8 @@ string_enum! {
         SessionMessageMenu = "session.message.menu",
         /// Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`.
         SidebarSection = "sidebar.section",
+        /// Replaces the session list below the sidebar actions. The lowest order wins. Receives `{ server?, directory? }`. Return null to use the native list.
+        SidebarReplace = "sidebar.replace",
         /// Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`.
         SidebarHeader = "sidebar.header",
         /// A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`.
