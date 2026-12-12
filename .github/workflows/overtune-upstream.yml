@@ -1,0 +1,57 @@
+name: Overtune upstream
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency: overtune-upstream
+
+jobs:
+  sync:
+    if: github.repository == 'dankuomu/opencode-overtune' && github.ref == 'refs/heads/overtune'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      pr: ${{ steps.sync.outputs.pr }}
+    steps:
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          ahead=$(gh api "$api/compare/overtune...anomalyco:dev" --jq .ahead_by)
+          if [[ "$ahead" == 0 ]]; then exit 0; fi
+          pr=$(gh api -X GET "$api/pulls" -f base=overtune -f head=anomalyco:dev -f state=open --jq '.[0].number // empty')
+          if [[ -z "$pr" ]]; then
+            pr=$(gh api -X POST "$api/pulls" -f base=overtune -f head=anomalyco:dev -f title='sync rune upstream' -f body="Ручное слияние после проверки сборки: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .number)
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.pr != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: overtune
+      - name: Проверить слияние с Rune
+        env:
+          PR: ${{ needs.sync.outputs.pr }}
+        run: |
+          git fetch origin "refs/pull/$PR/head"
+          git -c user.name=Overtune -c user.email=overtune@localhost merge --no-commit --no-ff FETCH_HEAD
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake pkg-config nasm libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev
+      - run: node --check plugins/overtune-sessions-tree/init.js
+      - run: cargo run --locked -p opencode-plugin-spec -- --check
+      - run: cargo build --locked --profile dev-fast -p opencode-desktop --no-default-features --features knobs
