@@ -169,7 +169,9 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     // Popover-backed pills follow hover and open state so returning focus on dismissal keeps the
     // keyboard focus ring (`focus_inset`) without expanding the closed pill.
     let focused = !pill.popover_backed && plugins.titlebar_focus.as_deref() == Some(key);
-    let open = hovered || active || focused;
+    // packages/gui-plugins/src/updater/renderer.tsx: в узкой панели подпись не помещается.
+    let compact = vertical && crate::view::sidebar::compact(app);
+    let open = !compact && (hovered || active || focused);
     let side = if vertical { 28.0 } else { 20.0 };
     let busy = pill.busy;
     let reduced = *app.appearance_state.reduced_motion;
@@ -224,6 +226,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     } else {
         inner.justify_end().child(label).child(glyph)
     };
+    let help = compact.then(|| pill.label.clone());
     let mut button = inner
         .key(format!("plugin-titlebar-{key}"))
         .role("button")
@@ -236,6 +239,9 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .fill(if hovered || active { hover_fill } else { rest_fill })
         .clip_rounded(side / 2.0)
         .no_window_drag();
+    if let Some(label) = help {
+        button = button.help(label).help_side(rune::Side::Right);
+    }
     if pill.popover_backed {
         button = button.expanded(pill.popover_open);
     }

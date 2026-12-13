@@ -201,7 +201,7 @@ pub(super) fn items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
         (s.narrow(), s.layout.narrow.sm()),
         crate::keymap::overrides::version(),
         crate::speech::listening(s),
-        (queues, editing_ready, has_queue, meta.has_effort),
+        (queues, editing_ready, has_queue, meta.has_effort, crate::plugin_host::composer_surfaces_version(s)),
         (
             &meta.selected.model,
             &meta.selected.agent,
@@ -343,7 +343,18 @@ fn items_inner(
                 .flatten()
         })
         .flatten();
-    out.push(spacer().key("room").h(28.0).min_w(0.0).justify_end().center_y().children(actions));
+    // packages/app/src/composer/editor/editor.tsx: сохраняем место штатных действий, включая Queue.
+    let mut room = spacer().key("room").h(28.0).min_w(0.0).justify_end().center_y();
+    if !s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
+        && crate::plugin_host::has_slot(s, opencode_plugin_spec::SlotName::ComposerToolbar)
+    {
+        let width = rune::memo::layout_with("toolbar-free", |r| {
+            if r[2] >= 112.0 { 112 } else if r[2] >= 32.0 { 32 } else { 0 }
+        }).unwrap_or(0);
+        let slot = (width > 0).then(|| crate::plugin_host::composer_toolbar_slot(s, p, &model.provider, &model.id, width)).flatten();
+        room = room.child(row().key("toolbar-free").grow(1.0).w(0.0).min_w(0.0).h(28.0).center_y().children(slot));
+    }
+    out.push(room.children(actions));
     out
 }
 

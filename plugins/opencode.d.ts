@@ -1,4 +1,4 @@
-// OpenCode plugin contract 1.20: TypeScript ambient declarations for Psychoscript JS plugins.
+// OpenCode plugin contract 1.21: TypeScript ambient declarations for Psychoscript JS plugins.
 // Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit.
 // Type-check plugins with `tsc --noEmit -p plugins/tsconfig.json`.
 
@@ -97,7 +97,7 @@ type MenuName = "session.panel" | "server.add" | "server.row" | "session.message
 type MenubarMenu = "app" | "file" | "edit" | "view" | "go" | "window" | "help";
 
 /** A fixed place in the app's shell that a slot fills. */
-type SlotName = "window.bottom" | "window.right" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "sidebar.replace" | "sidebar.header" | "window.overlay";
+type SlotName = "window.bottom" | "window.right" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "composer.toolbar" | "sidebar.replace" | "sidebar.header" | "window.overlay";
 
 /** A host settings page a settings page can add a section to. */
 type HostSettingsPage = "general" | "servers";
@@ -1292,6 +1292,11 @@ interface UiFrameProps {
     matchedCrop?: boolean;
     /** The default text and icon color for descendants. */
     color?: Color;
+    /**
+     * Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay.
+     * @since 1.21
+     */
+    helpDelay?: number;
     /** Stack direction: `"col"` (default), `"row"` or `"box"`. */
     direction?: UiDirection;
     /** Per-side border widths in points: `{ top, right, bottom, left }`. Overrides `borderWidth`. */
@@ -3058,6 +3063,11 @@ interface UiListboxProps {
     matchedCrop?: boolean;
     /** The default text and icon color for descendants. */
     color?: Color;
+    /**
+     * Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay.
+     * @since 1.21
+     */
+    helpDelay?: number;
     /** Stack direction: `"col"` (default), `"row"` or `"box"`. */
     direction?: UiDirection;
     /** Per-side border widths in points: `{ top, right, bottom, left }`. Overrides `borderWidth`. */
@@ -3357,6 +3367,11 @@ interface UiOptionProps {
     matchedCrop?: boolean;
     /** The default text and icon color for descendants. */
     color?: Color;
+    /**
+     * Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay.
+     * @since 1.21
+     */
+    helpDelay?: number;
     /** Stack direction: `"col"` (default), `"row"` or `"box"`. */
     direction?: UiDirection;
     /** Per-side border widths in points: `{ top, right, bottom, left }`. Overrides `borderWidth`. */
@@ -4483,6 +4498,11 @@ interface UiDragItemProps {
      * @since 1.15
      */
     disabled?: boolean;
+    /**
+     * Claim vertical drags starting on a pressable child without taking its clicks.
+     * @since 1.21
+     */
+    verticalDrag?: boolean;
     /**
      * Runs when a drag gesture crosses the drag threshold, with `{ group, data, x, y }`.
      * @since 1.15
@@ -8210,6 +8230,11 @@ interface TabInfo {
      * @since 1.14
      */
     sessionId?: string;
+    /**
+     * The original draft tab id during a direct draft-to-session transition in this window.
+     * @since 1.21
+     */
+    originDraftId?: string;
     /**
      * Whether this tab is currently active in the window.
      * @since 1.14

@@ -43,6 +43,7 @@ impl binding::Service for TabsHost {
                         server: server_id(&tab.server),
                         directory: directory.to_owned(),
                         session_id: (!tab.is_draft()).then(|| tab.id.clone()),
+                        origin_draft_id: origin_draft(app, tab, active_server).map(str::to_owned),
                     }
                 };
                 Ok(app.tabs.iter().map(info).collect::<Vec<_>>())
@@ -121,6 +122,13 @@ fn tab_meta<'a>(app: &'a App, active_server: &ServerKey, tab: &'a Tab) -> (&'a s
     (&tab.title, &tab.directory)
 }
 
+fn origin_draft<'a>(app: &'a App, tab: &Tab, active: &ServerKey) -> Option<&'a str> {
+    if !tab.is_draft() && tab.server == *active {
+        return rune::Tracked::untracked(&app.queue.starts).launch_token(&tab.id);
+    }
+    None
+}
+
 /// Version hash of this window's tabs list, order, metadata, and active tab (`Dep::Tabs`, `Tabs.Changed`).
 pub fn tabs_version(app: &App) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
@@ -129,7 +137,7 @@ pub fn tabs_version(app: &App) -> u64 {
     app.tabs.len().hash(&mut h);
     for tab in app.tabs.iter() {
         let (title, dir) = tab_meta(app, active_server, tab);
-        (tab.uid(), tab.kind, title, &tab.server, dir).hash(&mut h);
+        (tab.uid(), tab.kind, title, &tab.server, dir, origin_draft(app, tab, active_server)).hash(&mut h);
     }
     h.finish()
 }

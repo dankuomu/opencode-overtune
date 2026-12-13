@@ -196,6 +196,9 @@ pub(crate) fn drag_item(a: &mut NodeArgs) -> Result<El, String> {
     if disabled || group.is_empty() {
         return Ok(out);
     }
+    if a.flag("verticalDrag") {
+        out = out.claims_drag_axis(false);
+    }
     out = out.on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| {
         let pointer = d.window_point();
         let (effects, visual_changed) = match d.phase {

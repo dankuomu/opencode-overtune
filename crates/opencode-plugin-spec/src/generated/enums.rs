@@ -170,6 +170,8 @@ string_enum! {
         SessionMessageMenu = "session.message.menu",
         /// Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`.
         SidebarSection = "sidebar.section",
+        /// Free space after model controls. Lowest order wins. Receives server, provider, model and a width budget in points (32 or 112). Return null if the whole control cannot fit.
+        ComposerToolbar = "composer.toolbar",
         /// Replaces the session list below the sidebar actions. The lowest order wins. Receives `{ server?, directory? }`. Return null to use the native list.
         SidebarReplace = "sidebar.replace",
         /// Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`.

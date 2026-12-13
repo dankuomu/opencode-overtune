@@ -290,6 +290,7 @@ pub mod tab_info {
     pub const KEY_SERVER: Key = Key::new("server");
     pub const KEY_DIRECTORY: Key = Key::new("directory");
     pub const KEY_SESSION_ID: Key = Key::new("sessionId");
+    pub const KEY_ORIGIN_DRAFT_ID: Key = Key::new("originDraftId");
     pub const KEY_ACTIVE: Key = Key::new("active");
 }
 
@@ -301,14 +302,16 @@ impl EncodeVal for spec::TabInfo {
         let v_server = self.server.encode_val(ctx);
         let v_directory = self.directory.encode_val(ctx);
         let v_session_id = self.session_id.map(|v| v.encode_val(ctx));
+        let v_origin_draft_id = self.origin_draft_id.map(|v| v.encode_val(ctx));
         let v_active = self.active.encode_val(ctx);
-        record(ctx, 7, |out| {
+        record(ctx, 8, |out| {
             out.key_val(tab_info::KEY_ID, v_id);
             out.key_val(tab_info::KEY_KIND, v_kind);
             out.key_val(tab_info::KEY_TITLE, v_title);
             out.key_val(tab_info::KEY_SERVER, v_server);
             out.key_val(tab_info::KEY_DIRECTORY, v_directory);
             if let Some(v) = v_session_id { out.key_val(tab_info::KEY_SESSION_ID, v); }
+            if let Some(v) = v_origin_draft_id { out.key_val(tab_info::KEY_ORIGIN_DRAFT_ID, v); }
             out.key_val(tab_info::KEY_ACTIVE, v_active);
         })
     }

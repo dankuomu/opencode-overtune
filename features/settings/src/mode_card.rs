@@ -19,12 +19,14 @@ const CARD_W: f32 = 128.0;
 /// The cards' distance in their row (`gap: 10px`).
 const GAP: f32 = 10.0;
 
+const INTERFACE_W: f32 = (3.0 * CARD_W - GAP) / 4.0;
+
 /// The window's height (`height: 56px`); the name starts 14 pt above its foot.
 const WINDOW_H: f32 = 56.0;
 
 /// What a card's window shows (`ModeSketch`'s `mode`): tabs across the top or down the side, or sessions grouped under headings.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sketch { Top, Side, Inbox, List }
+pub(crate) enum Sketch { Top, Side, Inbox, List, Overtune }
 
 #[derive(Clone, Copy)]
 enum Line { Heading, Session, Approval, Done, Working }
@@ -90,7 +92,7 @@ fn window(p: &Pal, sketch: Sketch, checked: bool) -> El {
     let active = |e: El, fill: Color| if checked { e.fill(accent(0.4)) } else { e.fill(fill).box_shadow(Pal::ring_in(c.border_base)) };
     if sketch == Sketch::Top {
         let tab = |on: bool| {
-            let t = el().w(24.0).h(8.0).radius(2.5);
+            let t = el().w(24.0).shrink().min_w(0.0).h(8.0).radius(2.5);
             if on { active(t, c.text_faint) } else { t.fill(c.layer_03) }
         };
         let tabs = row().key("tabs").w_full().gap(3.0).padding(5.0).fill(c.layer_02).border_sides([0.0, 0.0, 0.5, 0.0], c.border_muted);
@@ -125,6 +127,10 @@ fn window(p: &Pal, sketch: Sketch, checked: bool) -> El {
     let heading = |first: bool| el().w(14.0).h(2.0).mx(2.0).mt(if first { 2.0 } else { 3.0 }).radius(1.0).fill(c.text_faint).opacity(0.5);
     let rows = if sketch == Sketch::Inbox { INBOX_ROWS } else { LIST_ROWS };
     let list = match sketch {
+        Sketch::Overtune => list.child(tab_row(false))
+            .child(row().pl(7.0).child(tab_row(true)))
+            .child(row().pl(12.0).child(tab_row(false)))
+            .child(tab_row(false)),
         Sketch::Side => (0..5).fold(list, |l, i| l.child(tab_row(i == 1))),
         _ => (0..rows.len()).fold(list, |l, i| l.child(match rows[i] { Line::Heading => heading(i == 0), line => detail(line, i > 0 && matches!(rows[i - 1], Line::Heading)) })),
     };
@@ -148,18 +154,19 @@ pub(crate) fn group(key: &'static str, label: &'static str) -> El {
     if crate::rows_wrap() { g.w_full().justify_end() } else { g }
 }
 
-/// Settings › General › Interface layout (`TabLayoutSetting`): three radio cards.
+/// packages/app/src/settings/general/interface-mode.tsx: четвёртая карточка для дерева проектов.
 pub(crate) fn interface_control<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
-    let current = s.tab_layout();
+    let current = s.settings().tab_layout;
     let g = group("interface-mode", t!("settings.general.row.interfaceMode.title"));
-    let g = if crate::rows_wrap() { g.max_w(3.0 * CARD_W + 2.0 * GAP) } else { g };
+    let g = if crate::rows_wrap() { g.max_w(4.0 * INTERFACE_W + 3.0 * GAP) } else { g };
     TabLayout::ALL.into_iter().fold(g, |r, layout| {
         let (key, sketch) = match layout {
             TabLayout::Horizontal => ("interface-mode-top", Sketch::Top),
             TabLayout::Vertical => ("interface-mode-side", Sketch::Side),
             TabLayout::Inbox => ("interface-mode-inbox", Sketch::Inbox),
+            TabLayout::Overtune => ("interface-mode-overtune", Sketch::Overtune),
         };
-        r.child(card(p, key, layout.label(), sketch, layout == current).on_press(move |s: &mut H, tx: &mut Tx| s.set_tab_layout(layout, tx)))
+        r.child(card(p, key, layout.label(), sketch, layout == current).w(INTERFACE_W).on_press(move |s: &mut H, tx: &mut Tx| s.set_tab_layout(layout, tx)))
     })
 }
 

@@ -352,6 +352,7 @@ pub static UI_DRAG_ITEM_PROPS: PropsSpec = PropsSpec::new("UiDragItemProps", Som
     PropSpec::new("data", PropType::String, true),
     PropSpec::new("label", PropType::String, false),
     PropSpec::new("disabled", PropType::Bool, false),
+    PropSpec::new("verticalDrag", PropType::Bool, false),
     PropSpec::new("onDragStart", PropType::Handler, false),
     PropSpec::new("onDragEnd", PropType::Handler, false),
 ]);
@@ -419,6 +420,7 @@ pub static UI_FLYOUT_ROW_PROPS: PropsSpec = PropsSpec::new("UiFlyoutRowProps", S
 
 /// `UiFrameProps`.
 pub static UI_FRAME_PROPS: PropsSpec = PropsSpec::new("UiFrameProps", Some(&UI_BOX_PROPS), &[
+    PropSpec::new("helpDelay", PropType::Number, false),
     PropSpec::new("direction", PropType::Enum("UiDirection"), false),
     PropSpec::new("borderSides", PropType::List("number"), false),
     PropSpec::new("focusReturn", PropType::String, false),

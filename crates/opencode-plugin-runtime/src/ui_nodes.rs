@@ -188,6 +188,9 @@ fn frame<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
         Some(other) => return Err(format!("direction must be col, row or box, got {other:?}")),
     };
     out = out.border_layout();
+    if let Some(delay) = a.number("helpDelay") {
+        out = out.help_delay(delay);
+    }
     if let Some(Data::List(sides)) = a.data("borderSides") {
         let _ = a.get("borderWidth");
         let w = |i: usize| match sides.get(i) {

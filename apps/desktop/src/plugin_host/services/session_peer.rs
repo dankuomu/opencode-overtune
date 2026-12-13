@@ -246,7 +246,7 @@ fn peer_session_record(
     let model = info.model.as_deref();
     let version = hash_of((
         &info.title,
-        info.archived.is_some(),
+        info.is_archived(),
         &info.directory,
         info.updated,
         busy,
@@ -264,7 +264,7 @@ fn peer_session_record(
             server_id: server_id(key),
             directory: info.directory.clone(),
             title: info.title.to_string(),
-            archived: Some(info.archived.is_some()),
+            archived: Some(info.is_archived()),
             parent_id: info.parent.as_deref().map(str::to_owned),
             project_id: (!info.project.is_empty() && info.project != "global")
                 .then(|| info.project.as_str().to_owned()),

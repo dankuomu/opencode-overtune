@@ -1,7 +1,13 @@
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 
-const COLORS = ["#86b4ed", "#c19bee", "#76b59e"];
+const COLORS = ["avatar-blue", "avatar-purple", "avatar-green", "avatar-cyan", "avatar-orange", "avatar-pink"];
+
+function project_color(id) {
+    let hash = 0;
+    for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+    return COLORS[hash % COLORS.length];
+}
 
 function session_key(session) {
     return JSON.stringify([session.serverId || session.server, session.sessionId || session.id]);
@@ -18,6 +24,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const { Sessions, Tabs, Menu, Dialog, Server, Timeline, Store, Toast, Layout, Servers, Commands } = ctx.services;
     const state = Store.Value("tree", { entries: {} });
     const collapsed = Store.Value("collapsedProjects", {});
+    const tags = require("./tags")(ctx, session_key);
     const revision = ctx.CreateSignal();
     const fork_state = Store.Memory("fork", "idle");
 
@@ -57,7 +64,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    async function session_menu(session, anchor, event) {
+    async function session_menu(session, anchor, event, depth) {
         const key = session_key(session);
         const open = Tabs.List().find((tab) => session.draft ? tab.id === session.id : session_key(tab) === key);
         const options = [{ id: "open", title: "Открыть" }];
@@ -67,10 +74,12 @@ module.exports = plugin.defineWindow((ctx) => {
                 { id: "fork", title: "Форк от сообщения…" },
             );
         }
+        if (!depth) options.push({ id: "tag", title: "Переместить в тег…" });
         if (open) options.push({ id: "close", title: "Закрыть вкладку", danger: true });
         const position = event && event.x != null ? { x: event.x, y: event.y } : { anchorKey: anchor };
         const choice = await Menu.OpenAsync({ ...position, items: options });
         if (choice === "open") select(session);
+        else if (choice === "tag") await tags.choose(key);
         else if (choice === "close") Tabs.Close(open.id);
         else if (choice === "rename") {
             const title = (await Dialog.PromptAsync({ title: "Переименовать сессию", initial: session.title }) || "").trim();
@@ -97,18 +106,24 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    function render(view) {
+    function render(view, props) {
         revision.Version();
         const tree = state.Get();
         const routed = Sessions.Routed();
         const selected = routed && session_key(routed);
-        const hidden = collapsed.Get();
+        const by_tag = tags.mode.Get() === "tags";
+        const visibility = by_tag ? tags.collapsed : collapsed;
+        const hidden = visibility.Get();
         const sessions = new Map();
         for (const session of Sessions.List({ server: "*" })) {
             if (!session.archived) sessions.set(session_key(session), session);
         }
         const groups = new Map();
         const children = new Map();
+        const assigned = by_tag ? tags.assignments.Get() : {};
+        if (by_tag) {
+            for (const tag of [tags.untagged, ...tags.folders.Get()]) groups.set(tag.id, { tag, items: [] });
+        }
         for (const [key, session] of sessions) {
             const parent = session.parentId
                 ? session_key({ serverId: session.serverId, id: session.parentId })
@@ -118,68 +133,113 @@ module.exports = plugin.defineWindow((ctx) => {
                 children.get(parent).push(session);
                 continue;
             }
-            if (session.parentId || !session.projectId) continue;
-            const id = JSON.stringify([session.serverId, session.projectId]);
-            if (!groups.has(id)) groups.set(id, []);
-            groups.get(id).push(session);
+            if (session.parentId) continue;
+            if (by_tag) {
+                (groups.get(assigned[key]) || groups.get(tags.untagged.id)).items.push(session);
+            } else if (session.projectId) {
+                const id = JSON.stringify([session.serverId, session.projectId]);
+                if (!groups.has(id)) groups.set(id, { items: [] });
+                groups.get(id).items.push(session);
+            }
         }
+        const compact = !!props.width && props.width < 100;
         const rows = [];
+        const drag_group = "overtune-session-tag";
         function add_row(session, depth) {
             const key = session_key(session);
             const anchor = "session:" + key;
             const title = session.title || "Новая сессия";
             const status = status_of(session);
-            const menu = view.Handler((event) => session_menu(session, anchor, event));
-            rows.push({ key: anchor, render: () =>
-                ui.row({ h: 29, align: "center", gap: 5, pl: 6 + Math.min(depth, 6) * 10, pr: 6 }, [
-                    ui.box({ w: 1, h: 29, fill: "border-weak" }),
-                    ui.frame({
-                        key: anchor, direction: "row", align: "center", h: 29, px: 7, gap: 6, grow: 1, minW: 0,
-                        radius: 6, hover: "surface-hover", selected: key === selected,
-                        label: status ? title + " · " + status : title,
-                        onPress: view.Handler(() => select(session)), onContextMenu: menu,
-                        keys: ["shift+F10"], onKey: view.Handler(() => session_menu(session, anchor)),
-                    }, [
-                        ui.text((depth ? "↳ " : "") + title, { size: 12, grow: 1, shrink: true, minW: 0, fadeOut: true }),
-                        ...(status ? [ui.box({ w: 6, h: 6, radius: 3, shrink: false,
-                            fill: status === "Error" ? "status-danger" : status === "Waiting" ? "status-warning" : "text-interactive" })] : []),
-                    ]),
-                ])
-            });
+            const menu = view.Handler(event => session_menu(session, anchor, event, depth));
+            const fill = status === "Error" ? "status-danger" : status === "Waiting" ? "status-warning"
+                : status === "Working" ? "text-interactive" : "text-muted";
+            rows.push({ key: anchor, render: () => {
+                const button = ui.frame({
+                    key: anchor, direction: "row", align: "center", h: 29, px: 7, gap: 6, grow: 1, minW: 0,
+                    radius: 6, hover: "surface-hover", selected: key === selected,
+                    label: status ? title + " · " + status : title,
+                    onPress: view.Handler(() => select(session)), onContextMenu: menu,
+                    keys: ["shift+F10"], onKey: view.Handler(() => session_menu(session, anchor, null, depth)),
+                    help: compact ? title : title + "\n" + session.directory + " · " + session.serverId,
+                    helpSide: "right",
+                    ...(compact ? { justify: "center", helpDelay: 1 } : {}),
+                }, [
+                    ...(!compact ? [ui.text((depth ? "↳ " : "") + title, { size: 12, grow: 1, shrink: true, minW: 0, fadeOut: true })] : []),
+                    ...(compact || status ? [ui.box({ w: 6, h: 6, radius: 3, shrink: false, fill })] : []),
+                ]);
+                const row = compact ? ui.row({ h: 29, w: "full", px: 4 }, [button])
+                    : ui.row({ h: 29, w: "full", align: "center", gap: 5, pl: 6 + Math.min(depth, 6) * 10, pr: 6 }, [
+                        ui.box({ w: 1, h: 29, fill: "border-weak" }), button,
+                    ]);
+                if (!by_tag || depth) return row;
+                return ui.dragItem({ key: "drag:" + key, verticalDrag: true, w: "full", h: 29, group: drag_group, data: key, label: title }, [row]);
+            } });
             for (const child of children.get(key) || []) add_row(child, depth + 1);
         }
 
-        let project_index = 0;
-        for (const [id, items] of groups) {
+        const action = { variant: "ghost-muted", color: "icon-weak", size: "small" };
+        for (const [id, { tag, items }] of groups) {
             const first = items[0];
-            const name = first.directory.split("/").filter(Boolean).pop() || first.projectId;
-            const color = ui.hex(COLORS[project_index++ % COLORS.length]);
-            rows.push({ key: "project:" + id, render: () => ui.row({ h: 29, align: "center", gap: 4 }, [
-                ui.frame({
-                    key: "heading:" + id, direction: "row", grow: 1, minW: 0, h: 29, px: 6, align: "center",
-                    gap: 6, radius: 6, hover: "surface-hover", label: name + " · " + first.serverId,
-                    onPress: view.Handler(() => collapsed.Set({ ...collapsed.Get(), [id]: !hidden[id] })),
-                }, [
-                    ui.icon(hidden[id] ? "chevron-right" : "chevron-down", { size: 12, color: "text-muted" }),
-                    ui.icon("folder", { size: 15, color }),
-                    ui.text(name, { size: 13, weight: "medium", grow: 1, minW: 0, shrink: true, fadeOut: true }),
-                ]),
-                ui.iconButton({ key: "new:" + id, icon: "edit", size: "small", label: "Новая сессия в " + name,
-                    onPress: view.Handler(() => Layout.OpenDraft({ serverKey: first.serverId, directory: first.directory })) }),
-            ]) });
+            const name = tag ? tag.name : first.directory.split("/").filter(Boolean).pop() || first.projectId;
+            const heading = "heading:" + id;
+            const create = () => tag ? tags.open(tag) : Layout.OpenDraft({ serverKey: first.serverId, directory: first.directory });
+            rows.push({ key: "group:" + id, render: () => {
+                const row = ui.row({ h: 29, w: "full", align: "center", gap: 4 }, [
+                    ui.frame({
+                        key: heading, direction: "row", grow: 1, minW: 0, h: 29, px: 6, align: "center",
+                        gap: 6, radius: 6, ...(compact ? { justify: "center" } : {}), hover: "surface-hover",
+                        label: tag ? name : name + " · " + first.serverId,
+                        help: tag ? name : name + " · " + first.serverId + "\n" + first.directory, helpSide: "right",
+                        onPress: view.Handler(() => visibility.Set({ ...visibility.Get(), [id]: !hidden[id] })),
+                        ...(tag && id !== tags.untagged.id ? {
+                            onContextMenu: view.Handler(event => tags.menu(tag, heading, event)),
+                            keys: ["shift+F10"], onKey: view.Handler(() => tags.menu(tag, heading)),
+                        } : {}),
+                    }, [
+                        ...(!compact ? [ui.icon(hidden[id] ? "chevron-right" : "chevron-down", { size: 12, color: "icon-weak" })] : []),
+                        ui.col({ w: 23, h: 21, shrink: false, radius: 5, align: "center", justify: "center", opacity: 0.79,
+                            fill: tag ? tag.color : project_color(id) }, [
+                            tag ? tags.avatar(tag) : ui.text(Array.from(name).slice(0, 2).join("").toUpperCase(),
+                                { size: 10, weight: "medium", color: "avatar-text" }),
+                        ]),
+                        ...(!compact ? [ui.text(name, { size: 13, weight: "medium", grow: 1, minW: 0, shrink: true, fadeOut: true })] : []),
+                    ]),
+                    ...(!compact ? [ui.iconButton({ ...action, key: "new:" + id, icon: "plus", label: "Новая сессия: " + name,
+                        onPress: view.Handler(create) })] : []),
+                ]);
+                if (!tag) return row;
+                return ui.dropZone({ key: "drop:" + id, w: "full", h: 29, group: drag_group,
+                    onDrop: view.Handler(event => {
+                        if (sessions.has(event.data)) tags.move(event.data, id);
+                    }) }, [row]);
+            } });
             if (!hidden[id]) for (const session of items) add_row(session, 0);
         }
 
+        const modes = ["projects", "tags"];
         return ui.col({ key: "tree", w: "full", grow: 1, minH: 0, gap: 4 }, [
-            ui.row({ key: "tools", h: 26, align: "center", justify: "end", gap: 4 }, [
-                ui.iconButton({ key: "archive", icon: "archive", size: "small", label: "Архив",
+            ui.frame({ key: "tools", direction: compact ? "col" : "row", w: "full", h: compact ? 84 : 36,
+                align: "center", justify: compact ? "center" : "end", gap: 4 }, [
+                compact ? ui.iconButton({ ...action, key: "grouping", icon: by_tag ? "file-tree" : "folder",
+                    label: by_tag ? "Показать проекты" : "Показать теги",
+                    onPress: view.Handler(() => tags.mode.Set(by_tag ? "projects" : "tags")) })
+                    : ui.row({ grow: 1, minW: 0, h: 28, radius: 7, pad: 2, gap: 2, fill: "surface-1" }, modes.map(mode => {
+                        const active = by_tag === (mode === "tags");
+                        const label = mode === "tags" ? "Tags" : "Projects";
+                        return ui.frame({ key: mode, direction: "row", grow: 1, minW: 0, h: 24, radius: 5,
+                            align: "center", justify: "center", fill: active ? "surface-3" : "surface-1",
+                            hover: "surface-hover", label, onPress: view.Handler(() => tags.mode.Set(mode)) }, [
+                            ui.text(label, { size: 12, weight: "medium", color: active ? "text-base" : "text-muted", shrink: true, fadeOut: true }),
+                        ]);
+                    })),
+                ui.iconButton({ ...action, key: "archive", icon: "archive", label: "Архив",
                     onPress: view.Handler(() => Commands.Run("sessions.archived")) }),
-                ui.iconButton({ key: "project", icon: "folder-add-left", size: "small", label: "Открыть проект",
-                    onPress: view.Handler(() => Layout.OpenProject(Servers.Current() || "local")) }),
+                ui.iconButton({ ...action, key: "project", icon: "folder-add-left", label: by_tag ? "Новый тег" : "Открыть проект",
+                    onPress: view.Handler(() => by_tag ? tags.create() : Layout.OpenProject(Servers.Current() || "local")) }),
             ]),
             ui.virtualList({
-                key: "sessions", w: "full", grow: 1, minH: 0, count: rows.length, estimatedRowHeight: 29,
-                version: JSON.stringify([revision.Version(), state.Version(), collapsed.Version(), selected]),
+                key: compact ? "rail" : "sessions", w: "full", grow: 1, minH: 0, count: rows.length, estimatedRowHeight: 29,
+                version: JSON.stringify([revision.Version(), state.Version(), visibility.Version(), by_tag, tags.folders.Version(), tags.assignments.Version(), selected]),
                 rowKey: (index) => rows[index].key, renderRow: (index) => rows[index].render(),
             }),
         ]);

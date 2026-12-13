@@ -51,13 +51,14 @@ named_enum! {
         Vertical => "vertical", "settings.general.row.interfaceMode.side",
         /// "Inbox": the sidebar sorts sessions by what needs you.
         Inbox => "inbox", "settings.general.row.interfaceMode.inbox",
+        Overtune => "overtune", ["Overtune"],
     } default Horizontal
 }
 
 impl TabLayout {
     /// Side tabs and Inbox have a sidebar; top tabs have none, so ⇧⌘B does nothing there.
     pub fn has_sidebar(self) -> bool {
-        matches!(self, Self::Vertical | Self::Inbox)
+        matches!(self, Self::Vertical | Self::Inbox | Self::Overtune)
     }
 }
 

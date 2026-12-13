@@ -38,9 +38,11 @@ pub use crate::choice;
 
 /// Defines a closed settings enum with inherent `ALL`, `name`, `label`, and `parse`.
 macro_rules! named_enum {
+    (@label [$brand:literal]) => { $brand };
+    (@label $key:literal) => { opencode_i18n::t!($key) };
     (@count) => { 0usize };
     (@count $head:ident $($tail:ident)*) => { 1usize + $crate::prefs::named_enum!(@count $($tail)*) };
-    (@base $(#[$doc:meta])* $ty:ident { $($(#[$vdoc:meta])* $v:ident => $name:literal, $label:literal),+ $(,)? }) => {
+    (@base $(#[$doc:meta])* $ty:ident { $($(#[$vdoc:meta])* $v:ident => $name:literal, $label:tt),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $ty {
@@ -50,7 +52,7 @@ macro_rules! named_enum {
         impl $ty {
             pub const ALL: [Self; $crate::prefs::named_enum!(@count $($v)+)] = [$(Self::$v),+];
             pub fn name(self) -> &'static str { match self { $(Self::$v => $name),+ } }
-            pub fn label(self) -> &'static str { match self { $(Self::$v => opencode_i18n::t!($label)),+ } }
+            pub fn label(self) -> &'static str { match self { $(Self::$v => $crate::prefs::named_enum!(@label $label)),+ } }
         }
     };
     ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } default $d:ident) => {

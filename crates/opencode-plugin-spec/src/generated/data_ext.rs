@@ -282,10 +282,12 @@ pub struct TabInfo {
     pub directory: String,
     /// The session id, or `null | undefined` for a draft tab.
     pub session_id: Option<String>,
+    /// The original draft tab id during a direct draft-to-session transition in this window.
+    pub origin_draft_id: Option<String>,
     /// Whether this tab is currently active in the window.
     pub active: bool,
 }
-impl_record!(TabInfo, ["id", "kind", "title", "server", "directory", "sessionId", "active"], [], []);
+impl_record!(TabInfo, ["id", "kind", "title", "server", "directory", "sessionId", "originDraftId", "active"], [], []);
 
 /// Which session or draft tab to open with `Tabs.Open`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

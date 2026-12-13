@@ -36,6 +36,30 @@ pub(super) use peek_chrome::{sidebar_toggle, toggle_button};
 
 /// Default, minimum and maximum widths (`shell.tsx`'s `tabsWidth` and its ResizeHandle).
 pub const SIDEBAR_W: f32 = 240.0;
+pub(crate) const RAIL_W: f32 = 56.0;
+
+#[derive(Default, PartialEq)]
+enum RailPointer {
+    #[default]
+    Outside,
+    Inside,
+}
+
+static RAIL_POINTER: opencode_kernel::Slot<RailPointer> = opencode_kernel::Slot::new();
+
+pub(super) fn over_rail_tree(s: &App) -> bool {
+    compact(s) && s.kernel.slots.try_get(&RAIL_POINTER) == Some(&RailPointer::Inside)
+}
+
+fn rail_hover(s: &mut App, inside: bool, tx: &mut Tx) {
+    *s.kernel.slots.get_or_default(&RAIL_POINTER) = if inside { RailPointer::Inside } else { RailPointer::Outside };
+    tx.instant();
+}
+
+pub(crate) fn compact(s: &App) -> bool {
+    s.tab_layout() == crate::layout_state::TabLayout::Overtune && !*s.sidebar_open && s.shows_sidebar() && !s.narrow()
+        && crate::plugin_host::has_running_slot(s, opencode_plugin_spec::SlotName::SidebarReplace)
+}
 pub const SIDEBAR_MIN: f32 = 136.0;
 pub const SIDEBAR_MAX: f32 = 640.0;
 /// The sidebar's start and end padding (`--sidebar-inset-start`, `--sidebar-inset-end`).
@@ -51,7 +75,7 @@ pub(super) const FADE_FLOOR: f32 = 0.5;
 /// Home, Search sessions and New session (`data-titlebar-tab-action`): 28pt rows, `px-2 gap-2`,
 /// faint until hovered or pressed, their keys as keycap chips at the row's end on hover or
 /// keyboard focus (`titlebar.tsx` SidebarAction, `recently-closed-tabs-menu.tsx`).
-pub(super) fn action_row(p: &Pal, key: &str, glyph: &'static Icon, label: &str, keys: Vec<String>, pressed: bool) -> El {
+fn action_row(p: &Pal, icons_only: bool, key: &str, glyph: &'static Icon, label: &str, keys: Vec<String>, pressed: bool) -> El {
     let ink = if pressed { p.text } else { p.faint };
     // `text-[13px] leading-[var(--line-height-compact)]` (no negative tracking), `min-w-0 truncate`.
     let name = || text(label).font(TextStyle::new(13.0, 440.0).lh(16.0)).color(ink).group_color(p.text).truncate();
@@ -72,6 +96,9 @@ pub(super) fn action_row(p: &Pal, key: &str, glyph: &'static Icon, label: &str, 
         .hover_motion(INSTANT, INSTANT)
         .child(icon(glyph, 16.0).color(ink).group_color(p.text));
     let r = if pressed { r.fill(p.pressed) } else { r };
+    if icons_only {
+        return r.center().help(label).help_keys(keys);
+    }
     if keys.is_empty() {
         return r.child(name());
     }
@@ -115,6 +142,27 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
     let aside = el().key("sidebar").role("navigation").h_full().mr(-GAP_ROOM).motion(if switching { GLIDE } else { SIDEBAR_SPRING }).motion_snaps();
     if !s.shows_sidebar() {
         return aside.w(GAP_ROOM).clip_soft(0.0);
+    }
+    if compact(s) {
+        let chrome = chrome();
+        let top = chrome.top();
+        let header = if chrome.sidebar_header() { 48.0 } else { 6.0 };
+        return aside.w(RAIL_W + GAP_ROOM).clip_soft(0.0).child(
+            col()
+                .key("project-rail")
+                .pin(Some(8.0), Some(top), None, Some(8.0))
+                .w(RAIL_W - 8.0)
+                .pt(header)
+                .pb(8.0)
+                .radius(10.0)
+                .fill(p.bg_base)
+                .elevate(p.raised)
+                .child(sidebar_actions(s, p, true))
+                .child(col().key("rail-tree").grow(1.0).shrink().min_h(0.0).w_full()
+                    .on_hover_change(rail_hover)
+                    .children(crate::plugin_host::sidebar_replace_slot(s, p, Some(RAIL_W - 8.0))))
+                .children(crate::plugin_host::sidebar_items(s, p).map(|items| items.px(10.0))),
+        );
     }
     let dragging = matches!(*s.gestures.sidebar_drag, Resize::Dragging(_));
     let (w, open, peek) = (effective_w(s), *s.sidebar_open, s.peek_state());
@@ -168,6 +216,15 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
         .motion_snaps()
         .opacity(inner_opacity)
         .opacity_motion(inner_fade)
+        .children((!peek_shown && s.tab_layout() == crate::layout_state::TabLayout::Overtune).then(|| {
+            el()
+                .key("sidebar-surface")
+                .pin(Some(8.0), Some(chrome().top() - row_h), Some(0.0), Some(8.0))
+                .fill(p.bg_base)
+                .radius(10.0)
+                .elevate(p.raised)
+                .a11y_hidden()
+        }))
         .child(body)
         .child(dim);
     // Lifted off the panel along its end edge while peeking; omit the shadows while docked
@@ -324,34 +381,40 @@ fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
     rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
 }
 
+/// Кнопки из packages/app/src/shell/titlebar/titlebar.tsx в обоих режимах панели.
+fn sidebar_actions(s: &App, p: &Pal, icons_only: bool) -> El {
+    let settings_open = s.settings_open();
+    let route = rune::Tracked::untracked(&s.route);
+    let home = *route == Route::Home && !settings_open;
+    let automations_open = *route == Route::Automations && !settings_open;
+    let nav_proto = s.settings.navigation_prototype();
+    let proj_nav = s.project_navigation();
+    let overtune = s.tab_layout() == crate::layout_state::TabLayout::Overtune;
+    let actions_inputs = (
+        (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+        opencode_i18n::locale().id(),
+        session_view::scroller::device_scale().to_bits(),
+        crate::keymap::overrides::version(),
+        (home, automations_open, settings_open, nav_proto, proj_nav, icons_only, overtune),
+    );
+    rune::region_with("sidebar-actions", actions_inputs, || {
+        col()
+            .key("sidebar-actions")
+            .w_full()
+            .px(if icons_only { 4.0 } else { 0.0 })
+            .gap(3.0)
+            .children(actions(p, icons_only, home, automations_open, settings_open, (nav_proto, proj_nav, overtune)))
+    })
+}
+
 /// What the sidebar holds, `w` wide from `top` down: the header line where the traffic lights
 /// share it, Home, Search sessions and New session, then the tabs (or the inbox).
 fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash::Hash) -> El {
     let chrome = chrome();
-    let replacement = crate::plugin_host::sidebar_replace_slot(s, p);
+    let replacement = (s.tab_layout() == crate::layout_state::TabLayout::Overtune)
+        .then(|| crate::plugin_host::sidebar_replace_slot(s, p, None)).flatten();
     let show_actions = replacement.is_some() || s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions;
-    let actions_el = show_actions.then(|| {
-        let settings_open = s.settings_open();
-        let route = rune::Tracked::untracked(&s.route);
-        let home = *route == Route::Home && !settings_open;
-        let automations_open = *route == Route::Automations && !settings_open;
-        let nav_proto = s.settings.navigation_prototype();
-        let proj_nav = s.project_navigation();
-        let actions_inputs = (
-            (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
-            opencode_i18n::locale().id(),
-            session_view::scroller::device_scale().to_bits(),
-            crate::keymap::overrides::version(),
-            (home, automations_open, settings_open, nav_proto, proj_nav),
-        );
-        rune::region_with("sidebar-actions", actions_inputs, || {
-            col()
-                .key("sidebar-actions")
-                .w_full()
-                .gap(3.0)
-                .children(actions(p, home, automations_open, settings_open, nav_proto, proj_nav))
-        })
-    });
+    let actions_el = show_actions.then(|| sidebar_actions(s, p, false));
     let header_slots = crate::plugin_host::sidebar_header_slots(s, p);
     let has_native_header = chrome.sidebar_header();
     let header_standalone = !has_native_header && !header_slots.is_empty();
@@ -364,7 +427,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         .pt(top)
         .pl(INSET_START)
         .pr(if peek_shown { INSET_END + GAP_ROOM } else { INSET_END })
-        .pb(10.0)
+        .pb(if !peek_shown && replacement.is_some() { 14.0 } else { 10.0 })
         // Shares the session header's 48px centre line with the traffic lights; drags the window.
         // A titlebar row above holds the toggle instead (`titlebar.tsx` on Windows).
         .children(has_native_header.then(|| native_header(s, p, chrome.lights_end, header_slots_iter.take().unwrap_or_default())))
@@ -426,22 +489,23 @@ fn native_header(s: &App, p: &Pal, lights_end: f32, header_slots: Vec<El>) -> El
 
 /// Home, Search sessions and New session; Customize trades Home for Settings at the end;
 /// Consolidated lists New session, Sessions and Settings (`titlebar.tsx`, #64668).
-fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav_proto: bool, proj_nav: bool) -> Vec<El> {
-    let new = || action_row(p, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
+fn actions(p: &Pal, icons_only: bool, home: bool, automations_open: bool, settings_open: bool, navigation: (bool, bool, bool)) -> Vec<El> {
+    let (nav_proto, proj_nav, overtune) = navigation;
+    let new = || action_row(p, icons_only, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
         .matched(super::titlebar::NAV_NEW).matched_crop().motion(GLIDE)
         .preserve_focus_on_press(true)
         .on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx))
         .on_secondary_press(|s: &mut App, press, tx| crate::recently_closed::open(s, press, tx));
     let home_row = || {
         let label = if nav_proto { t!("sidebar.sessions") } else { t!("home.title") };
-        action_row(p, "home", &pinned_area::SESSIONS_STACK, label, crate::keymap::Bind::Home.keycaps(), home)
+        action_row(p, icons_only, "home", &pinned_area::SESSIONS_STACK, label, crate::keymap::Bind::Home.keycaps(), home)
             .matched(super::titlebar::NAV_HOME).matched_crop().motion(GLIDE)
             .on_press(|s: &mut App, tx: &mut Tx| {
                 s.toggle_home(tx);
             })
     };
     let search = || {
-        action_row(p, "search", &ic::MAGNIFYING_GLASS, t!("command.session.search"), crate::keymap::Bind::SessionSearch.keycaps(), false)
+        action_row(p, icons_only, "search", &ic::MAGNIFYING_GLASS, t!("command.session.search"), crate::keymap::Bind::SessionSearch.keycaps(), false)
             .matched(super::titlebar::NAV_SEARCH).matched_crop().motion(GLIDE)
             .on_press(|s: &mut App, tx: &mut Tx| {
                 s.close_settings();
@@ -449,17 +513,34 @@ fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav
             })
     };
     let settings = || {
-        action_row(p, "sidebar-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), crate::keymap::Bind::Settings.keycaps(), settings_open)
+        action_row(p, icons_only, "sidebar-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), crate::keymap::Bind::Settings.keycaps(), settings_open)
             .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx))
     };
     // No active count on the Automations sidebar item (`packages/app/src/shell/titlebar/titlebar.tsx:535`, `opencode#67187`).
     let automations = || {
-        action_row(p, "vertical-tabs-automations", &crate::automations::CLOCK, t!("automations.title"), vec![], automations_open)
+        action_row(p, icons_only, "vertical-tabs-automations", &crate::automations::CLOCK, t!("automations.title"), vec![], automations_open)
             .matched(super::titlebar::NAV_AUTOMATIONS).matched_crop().motion(GLIDE)
             .on_press(|s: &mut App, tx: &mut Tx| crate::automations::toggle(s, tx))
     };
-    let mut out = Vec::with_capacity(4);
-    if nav_proto {
+    let mut out = Vec::with_capacity(if overtune { 5 } else { 4 });
+    if overtune {
+        if nav_proto || !proj_nav {
+            out.push(home_row());
+        }
+        if !nav_proto {
+            out.push(search());
+        }
+        out.push(automations());
+        out.push(action_row(p, icons_only, "overtune-artifacts", &ic::CODE_SLASH, t!("rune.artifacts.title"), vec![], false)
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                s.close_settings();
+                crate::plugin_host::run_command(s, "browser.artifacts", tx);
+            }));
+        out.push(new());
+        if nav_proto || proj_nav {
+            out.push(settings());
+        }
+    } else if nav_proto {
         out.push(new());
         out.push(home_row());
         out.push(automations());

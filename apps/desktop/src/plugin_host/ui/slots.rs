@@ -309,12 +309,30 @@ pub fn message_menu_slots(app: &App, p: &Pal, session: &str, message: &str, role
     })
 }
 
-pub fn sidebar_replace_slot(app: &App, p: &Pal) -> Option<El> {
+pub fn composer_toolbar_slot(app: &App, p: &Pal, provider: &str, model: &str, width: u8) -> Option<El> {
+    let (i, _, id, render) = find_slots(app, SlotName::ComposerToolbar.as_str()).into_iter().min_by_key(|hit| hit.1)?;
+    let (server, _) = active_context(app);
+    let key = format!("slot:composer.toolbar:{id}");
+    render_opt_lazy(app, p, i, &key, &render?, hash_of(&(server, provider, model, width)), || {
+        map([
+            ("server", opt_str(Some(server))),
+            ("provider", opt_str(Some(provider))),
+            ("model", opt_str(Some(model))),
+            ("width", Data::Number(f64::from(width))),
+        ])
+    })
+}
+
+pub fn sidebar_replace_slot(app: &App, p: &Pal, width: Option<f32>) -> Option<El> {
     let (i, _, id, render) = find_slots(app, SlotName::SidebarReplace.as_str()).into_iter().min_by_key(|hit| hit.1)?;
     let (server, dir) = active_context(app);
     let props = (norm_opt_str(Some(server)), norm_opt_str(dir.as_deref()));
-    render_opt_lazy(app, p, i, &format!("slot:sidebar.replace:{id}"), &render?, hash_of(&props), || {
-        map([("server", opt_str(props.0)), ("directory", opt_str(props.1))])
+    render_opt_lazy(app, p, i, &format!("slot:sidebar.replace:{id}"), &render?, hash_of(&(props, width.map(f32::to_bits))), || {
+        map([
+            ("server", opt_str(props.0)),
+            ("directory", opt_str(props.1)),
+            ("width", width.map_or(Data::Nil, |w| Data::Number(w as f64))),
+        ])
     })
 }
 

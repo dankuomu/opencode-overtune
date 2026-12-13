@@ -273,7 +273,7 @@ pub fn seed(
             next.running_at_bottom = true;
             next.row_actions = vec![RowAction::Archive];
         }
-        TabLayout::Vertical => match sidebar_organize.effective() {
+        TabLayout::Vertical | TabLayout::Overtune => match sidebar_organize.effective() {
             Organize::Recent => {
                 next.mode = NavMode::Sessions;
                 next.group_by = GroupBy::None;

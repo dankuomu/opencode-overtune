@@ -214,10 +214,10 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let tip_font = opencode_ui::tooltip::compact_text_style(tip.text_style());
     let tip_key_font = rune::TextStyle { family: tip_font.family, ..opencode_ui::keycap::LABEL_SM };
     let (tip_px, tip_py) = opencode_ui::tooltip::COMPACT_PADDING;
+    let look = tip.padding(tip_px, tip_py).font(tip_font).help_look();
+    let look = if sidebar::over_rail_tree(s) { look.skip_delay(0.0) } else { look };
     cx.help_look(
-        tip.padding(tip_px, tip_py)
-            .font(tip_font)
-            .help_look()
+        look
             .keycaps(opencode_ui::keycap::fill(p, opencode_ui::keycap::Tone::Row), p.muted, tip_key_font, true)
             .keycap_shape(15.0, 4.0, 3.5, 2.5, 6.0),
     );

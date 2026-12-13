@@ -29,7 +29,7 @@ pub const PEEK_SHADOW_BLUR: f32 = 28.0;
 /// window draws them first, under the sidebar: on top, a right-click on a row found them, not
 /// the row, and opened no menu.
 pub(crate) fn peek(s: &App) -> Vec<El> {
-    if !s.shows_sidebar() {
+    if !s.shows_sidebar() || compact(s) {
         return vec![];
     }
     let chrome = chrome();
@@ -178,7 +178,7 @@ pub(crate) fn collapsed_slot(s: &App) -> El {
     let w = if chrome().collapsed_slot() == 0.0 {
         0.0
     } else {
-        let open = *s.sidebar_open || !s.shows_sidebar();
+        let open = *s.sidebar_open || !s.shows_sidebar() || (compact(s) && chrome().lights_end == 0.0);
         chrome().toggle_space(open)
     };
     el().key("toggle-space").w(w).h(28.0).motion(SIDEBAR_SPRING)

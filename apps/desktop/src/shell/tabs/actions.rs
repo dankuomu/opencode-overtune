@@ -319,9 +319,15 @@ impl App {
         true
     }
 
-    /// How wide the docked sidebar is: none for top tabs, or while it's closed.
+    /// How wide the docked sidebar is: including the compact project rail.
     pub(crate) fn sidebar_shown_w(&self) -> f32 {
-        if *self.sidebar_open && self.shows_sidebar() { crate::view::sidebar::effective_w(self) } else { 0.0 }
+        if crate::view::sidebar::compact(self) {
+            crate::view::sidebar::RAIL_W
+        } else if *self.sidebar_open && self.shows_sidebar() {
+            crate::view::sidebar::effective_w(self)
+        } else {
+            0.0
+        }
     }
 
     /// The open draft's folder, where its session will start; off a draft, the folder last picked.
@@ -709,7 +715,7 @@ impl App {
         }
         match self.tab_layout() {
             TabLayout::Inbox => NavSurface::Inbox,
-            TabLayout::Vertical => match self.settings.sidebar_organize.effective() {
+            TabLayout::Vertical | TabLayout::Overtune => match self.settings.sidebar_organize.effective() {
                 Organize::Customize => NavSurface::Customize,
                 Organize::Recent => NavSurface::Recent,
                 Organize::Consolidated if self.settings.navigation() == Navigation::List => NavSurface::ConsolidatedList,

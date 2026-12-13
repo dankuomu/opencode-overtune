@@ -1,4 +1,4 @@
-# OpenCode plugin API reference (contract 1.20)
+# OpenCode plugin API reference (contract 1.21)
 
 > Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit. For a walkthrough, read [Writing a plugin](writing-a-plugin.md).
 
@@ -6,7 +6,7 @@ Contents: [Versioning](#versioning) · [Modules and globals](#modules-and-global
 
 ## Versioning
 
-Contract versions are `MAJOR.MINOR`. This is contract `1.20`.
+Contract versions are `MAJOR.MINOR`. This is contract `1.21`.
 
 - A plugin names the contract it targets in plugin.toml: `contract = "1.0"`.
 - Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.
@@ -1029,6 +1029,7 @@ A fixed place in the app's shell that a slot fills.
 | `"session.message.footer"` | Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`. Since 1.14. |
 | `"session.message.menu"` | Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`. Since 1.14. |
 | `"sidebar.section"` | Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`. Since 1.14. |
+| `"composer.toolbar"` | Free space after model controls. Lowest order wins. Receives server, provider, model and a width budget in points (32 or 112). Return null if the whole control cannot fit. Since 1.21. |
 | `"sidebar.replace"` | Replaces the session list below the sidebar actions. The lowest order wins. Receives `{ server?, directory? }`. Return null to use the native list. Since 1.20. |
 | `"sidebar.header"` | Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`. Since 1.15. |
 | `"window.overlay"` | A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`. Since 1.14. |
@@ -2165,6 +2166,7 @@ Also takes every field of [`UiBoxProps`](#uiboxprops).
 
 | Field | Type | Description |
 |---|---|---|
+| `helpDelay` | `number \| undefined` | Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay. Since 1.21. |
 | `direction` | `UiDirection \| undefined` | Stack direction: `"col"` (default), `"row"` or `"box"`. |
 | `borderSides` | `number[] \| undefined` | Per-side border widths in points: `{ top, right, bottom, left }`. Overrides `borderWidth`. |
 | `focusReturn` | `string \| undefined` | The key of the element that takes focus when this frame leaves while focus is on it or inside it: one view of a popover handing focus to the control that leads back to it. That element, or its first focusable child; nothing happens when none shows. Since 1.7. |
@@ -2674,6 +2676,7 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 | `data` | `string` | Opaque string payload delivered to `onDragStart`, `onDragOver`, `onDrop`, and `onDragEnd`. Since 1.15. |
 | `label` | `string \| undefined` | Optional short display label shown in the drag ghost pill; when omitted, a compact grip indicator is shown instead of raw `data`. Since 1.15. |
 | `disabled` | `boolean \| undefined` | Disables dragging when true. Since 1.15. |
+| `verticalDrag` | `boolean \| undefined` | Claim vertical drags starting on a pressable child without taking its clicks. Since 1.21. |
 | `onDragStart` | `UiHandler \| undefined` | Runs when a drag gesture crosses the drag threshold, with `{ group, data, x, y }`. Since 1.15. |
 | `onDragEnd` | `UiHandler \| undefined` | Runs when the drag ends or cancels, with `{ group, data, cancelled }`. Since 1.15. |
 
@@ -4544,6 +4547,7 @@ A window tab (session or draft).
 | `server` | `string` | The server key (`ServerInfo.key`, `local` for the app's own server). Since 1.14. |
 | `directory` | `string` | Its workspace folder. Since 1.14. |
 | `sessionId` | `string \| undefined` | The session id, or `null \| undefined` for a draft tab. Since 1.14. |
+| `originDraftId` | `string \| undefined` | The original draft tab id during a direct draft-to-session transition in this window. Since 1.21. |
 | `active` | `boolean` | Whether this tab is currently active in the window. Since 1.14. |
 
 ### TabOpenSpec
