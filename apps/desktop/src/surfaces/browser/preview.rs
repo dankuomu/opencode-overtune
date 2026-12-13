@@ -347,12 +347,35 @@ impl App {
         id
     }
 
+    fn existing_artifact_tab(&self, sid: &str, url: &str) -> Option<u64> {
+        let browser = &self.workspace_panes.browser;
+        let server = crate::servers::runtime::session_server_key(self, sid)?;
+        browser.session_tabs.get(sid)?.iter().copied().find(|id| {
+            let same_server = match browser.preview_bindings.get(id) {
+                Some(binding) => binding.server_key == server,
+                None => self.use_mock_browser(),
+            };
+            same_server && browser.host.tab(*id).is_some_and(|tab| {
+                matches!(tab.preview, Some(browser_pane::PreviewKindTag::Artifact)) && tab.url == url
+            })
+        })
+    }
+
     pub(crate) fn open_resolved_preview_tab(
         &mut self, sid: Option<&str>, display_url: &str, spec: PreviewSpec,
         target_pane: Option<SessionPane>, steal_focus: bool, driver: Option<browser_pane::TabDriver>,
     ) -> u64 {
         if !self.browser_preview_supported() {
             return self.open_refused_with_driver(sid, "browser.preview.unsupported", target_pane, steal_focus, driver);
+        }
+        if driver.is_none() && steal_focus && self.tab_layout() == crate::layout_state::TabLayout::Overtune
+            && matches!(&spec, PreviewSpec::Artifact { .. })
+            && let Some(sid) = sid
+            && let Some(id) = self.existing_artifact_tab(sid, display_url)
+        {
+            self.register_existing_browser_tab_for_session(sid, id, true);
+            self.workspace_panes.browser.host.focus_tab(id);
+            return id;
         }
         let id = if self.use_mock_browser() {
             let tag = spec.tag();

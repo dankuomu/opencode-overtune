@@ -1419,7 +1419,12 @@ module.exports = plugin.defineWindow((ctx) => {
     // The pane's sign-in offer (`signins.js`), set once its jobs exist below.
     let signInOffer = null;
 
+    const artifacts = typeof Browser.Overtune === "function"
+        ? require("./artifacts.js").register(ctx, { Browser, Sessions, Server, Layout, I18n, Workspace, System, Toast, Store, refresh })
+        : null;
+
     const env = {
+        artifacts,
         device: deviceEnabled ? (view, tab, props) => ((_device != null || tab.Viewport() != null) ? getDevice().render(view, tab, props) : null) : null,
         deviceOpen: deviceEnabled ? (tab) => (_device != null ? _device.isOpen(tab) : tab.Viewport() != null) : null,
         I18n,
@@ -1644,6 +1649,7 @@ module.exports = plugin.defineWindow((ctx) => {
         onClose: (props) => {
             const tab = props.instance ? Browser.Get(props.instance) : null;
             if (tab != null) {
+                if (artifacts) artifacts.close(tab.Id);
                 tab.Close();
             }
         },

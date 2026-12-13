@@ -15,6 +15,7 @@
   "rune.a11y.turn": "Запрос {{turn}} из {{turns}}: {{text}}",
   "rune.a11y.turnFromEnd": "Запрос {{back}} с конца: {{text}}",
   "rune.a11y.working": "Работает",
+  "rune.artifacts.title": "Артефакты",
   "rune.attach.failed": "Не удалось прикрепить файл",
   "rune.attach.folder": "{{name}} — это папка. Прикреплять можно только файлы.",
   "rune.attach.pickerTitle": "Прикрепить изображения и файлы",

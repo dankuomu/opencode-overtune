@@ -734,6 +734,11 @@ panel.render = function (env, view, props) {
     if (tab == null) {
         return ui.col({ key: "browser-pane", w: "full", h: "full", fill: "bg-base" }, []);
     }
+    if (env.artifacts && tab.PreviewKind() === "artifact" && env.Browser.Overtune() && tab.LoadError() == null
+        && tab.Refusal() == null && env.serverConnected() && env.Browser.Engine().state === "ready") {
+        const panel = env.artifacts.preview(view, props, tab);
+        if (panel != null) return panel;
+    }
     const state = address.view(env.state(), tab.Id, env.epoch(tab), env.visits());
     const engine = env.Browser.Engine().state;
     const held = env.revealGuarded(tab);

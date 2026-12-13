@@ -18,6 +18,7 @@
   "rune.a11y.turn": "Prompt {{turn}} of {{turns}}: {{text}}",
   "rune.a11y.turnFromEnd": "Prompt {{back}} from the end: {{text}}",
   "rune.a11y.working": "Working",
+  "rune.artifacts.title": "Artifacts",
   "rune.attach.failed": "Couldn't attach a file",
   "rune.attach.folder": "{{name}} is a folder. Only files can be attached.",
   "rune.attach.pickerTitle": "Attach images and files",

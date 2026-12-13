@@ -29,6 +29,8 @@ use {
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+mod artifacts;
+#[cfg(not(target_arch = "wasm32"))]
 mod chrome;
 mod composer;
 pub use composer::composer;
@@ -269,6 +271,9 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         })?;
         Ok(data_to_val(ctx, &info))
     });
+    if vmx.half.is_builtin("browser") {
+        artifacts::register(ctx, obj)?;
+    }
     chrome::service_methods(ctx, obj)?;
     history::service_methods(ctx, obj)?;
     session_links::service_methods(ctx, obj)?;
@@ -697,8 +702,16 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     if app.workspace_panes.browser.host.has_picked() {
         let picks: Vec<_> = app.workspace_panes.browser.host.drain_picked_elements().collect();
         for pick in picks {
-            app.open_browser_element_comment(pick.clone());
-            let third_party_ok = scope::tab_visible_to_third_party(app, pick.tab_id);
+            let artifact = app.tab_layout() == crate::layout_state::TabLayout::Overtune
+                && app.plugins.list.iter().any(|plugin| plugin.half.is_builtin("browser"))
+                && app.workspace_panes.browser.host.tab(pick.tab_id)
+                    .is_some_and(|tab| matches!(tab.preview, Some(browser_pane::PreviewKindTag::Artifact)));
+            if artifact {
+                app.workspace_panes.browser.host.highlight_node(pick.tab_id, None);
+            } else {
+                app.open_browser_element_comment(pick.clone());
+            }
+            let third_party_ok = !artifact && scope::tab_visible_to_third_party(app, pick.tab_id);
             let payload = map([
                 ("tabId", Data::String(pick.tab_id.to_string())),
                 ("ref", Data::String(pick.eref)),

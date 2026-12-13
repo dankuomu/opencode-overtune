@@ -44,6 +44,18 @@ mod redact;
 #[cfg(not(target_arch = "wasm32"))]
 mod zip;
 
+/// Упаковывает уже проверенные относительные пути и текстовые ресурсы артефакта.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn zip_text_files(files: &std::collections::BTreeMap<String, String>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut archive = zip::Zip::new(&mut bytes, [0, 33]);
+    for (name, text) in files {
+        archive.add(name, text.as_bytes())?;
+    }
+    archive.finish()?;
+    Ok(bytes)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use opencode_kernel::Slot;
