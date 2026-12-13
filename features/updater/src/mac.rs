@@ -50,7 +50,7 @@ const EXPECTED_SIGNING_TEAM: &str = "5NZ4Q7NXJ4";
 
 /// Whether an administrator turned updates off: `DisableUpdates` in the app's defaults domain,
 /// set by a configuration profile (managed preferences) or `defaults write`.
-fn updates_disabled_by_policy(bundle_id: &str) -> bool {
+pub(crate) fn updates_disabled_by_policy(bundle_id: &str) -> bool {
     let user = feed::env("USER").unwrap_or_default();
     let domains = [
         bundle_id.to_owned(),

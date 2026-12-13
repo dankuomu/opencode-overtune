@@ -23,6 +23,7 @@ sha2 = "0.10"
 ureq = { workspace = true, features = ["rustls"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+ring = "0.17.14"
 tar-zst = { path = "../../crates/tar-zst" }
 update-delta = { path = "../../crates/update-delta" }
 

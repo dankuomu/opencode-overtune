@@ -65,6 +65,18 @@ pub fn preferred_targets() -> &'static [&'static str] {
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) const OVERTUNE: Option<&str> = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+    Some(value) => match value.as_bytes() {
+        b"overtune-stable" => Some("stable"),
+        b"overtune-nightly" => Some("nightly"),
+        _ => None,
+    },
+    None => None,
+};
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(crate) const OVERTUNE: Option<&str> = None;
+
 /// Only an explicit stable build uses the production feed and install identity.
 pub(crate) const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
     Some(channel) => matches!(channel.as_bytes(), b"stable"),
@@ -74,7 +86,7 @@ pub(crate) const CHANNEL: &str = if STABLE { "stable" } else { "dev" };
 
 /// The feed channel this build follows.
 pub fn feed_channel() -> String {
-    CHANNEL.to_owned()
+    OVERTUNE.unwrap_or(CHANNEL).to_owned()
 }
 
 pub fn initial_delay() -> Duration {

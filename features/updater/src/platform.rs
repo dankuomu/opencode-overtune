@@ -1,6 +1,9 @@
 //! What the machine's platform effects run (Desktop's `platform.ts`): blocking, on the updater's
 //! worker thread.
 
+#[cfg(any(target_os = "macos", windows))]
+mod overtune;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -114,6 +117,10 @@ pub trait Platform: Send + Sync + 'static {
 /// release feed, a bare `cargo` binary on macOS). On Linux, writable AppImages update in-app;
 /// `.deb`, `.rpm`, and non-writable AppImages offer the direct download link.
 pub fn make(exe: &Path, version: &str, build_channel: &str, updates: PathBuf) -> Option<Arc<dyn Platform>> {
+    #[cfg(any(target_os = "macos", windows))]
+    if let Some(channel) = super::feed::OVERTUNE {
+        return overtune::Overtune::new(exe, version, channel, updates).map(|p| Arc::new(p) as Arc<dyn Platform>);
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = (version, build_channel);

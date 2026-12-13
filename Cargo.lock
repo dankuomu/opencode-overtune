@@ -3680,6 +3680,7 @@ dependencies = [
  "opencode-kernel",
  "opencode-platform",
  "opencode-storage",
+ "ring",
  "rune",
  "rustix 0.38.44",
  "serde",

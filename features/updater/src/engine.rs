@@ -6,6 +6,9 @@
 //! the install (no query string, no install id), and the manifest is revalidated with
 //! `If-None-Match` and the last `ETag` (`release:docs/protocol.md`, "URLs").
 
+#[cfg(any(target_os = "macos", windows))]
+mod overtune;
+
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -282,7 +285,12 @@ impl Engine {
             return Err(fail("refusing insecure manifest URL"));
         }
         let text = self.fetch_manifest(&url).map_err(|e| fail(&e))?;
-        let manifest = protocol::parse_manifest_targets(&text, &url, target_names).map_err(|e| fail(&e))?;
+        let manifest = match feed::OVERTUNE {
+            #[cfg(any(target_os = "macos", windows))]
+            Some(channel) => overtune::verified_manifest(&text, &url, target_names, channel),
+            _ => protocol::parse_manifest_targets(&text, &url, target_names),
+        }
+        .map_err(|e| fail(&e))?;
         let installed = read_installed_sha(&self.facts.version);
         let decision = protocol::decide(&manifest, &self.facts.channel, &self.facts.version, installed.as_deref(), self.rollout_bucket).map_err(|e| fail(&e))?;
         let found = match decision {

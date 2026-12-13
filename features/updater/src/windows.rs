@@ -129,7 +129,7 @@ pub fn platform(exe: &Path, version: &str, build_channel: &str, updates: PathBuf
 /// `DisableUpdates`: an administrator turned updates off, so this install never checks.
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Anomaly\OpenCode";
 
-fn updates_disabled_by_policy() -> bool {
+pub(crate) fn updates_disabled_by_policy() -> bool {
     [windows_registry::LOCAL_MACHINE, windows_registry::CURRENT_USER]
         .into_iter()
         .any(|hive| hive.open(POLICY_KEY).and_then(|key| key.get_u32("DisableUpdates")).is_ok_and(|v| v != 0))
@@ -571,7 +571,7 @@ fn first_start(exe: &Path) {
     }
 }
 
-fn system32(exe: &str) -> PathBuf {
+pub(crate) fn system32(exe: &str) -> PathBuf {
     std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32").join(exe)
 }
 

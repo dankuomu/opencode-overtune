@@ -12,8 +12,12 @@ fn fail(args: std::fmt::Arguments<'_>) -> String {
 }
 
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-pub const DEFAULT_SERVICE_URL: &str = "https://anoma.ly/release";
-pub const APP_NAME: &str = "opencode";
+pub const DEFAULT_SERVICE_URL: &str = if super::feed::OVERTUNE.is_some() {
+    "https://github.com/dankuomu/opencode-overtune/releases"
+} else {
+    "https://anoma.ly/release"
+};
+pub const APP_NAME: &str = if super::feed::OVERTUNE.is_some() { "overtune" } else { "opencode" };
 pub const ARTIFACT_NAME: &str = "desktop-rune";
 pub const TARGET_MACOS_ARM64: &str = "macos-arm64";
 pub const PATCH_FORMAT_OCPATCH_V1: &str = "ocpatch-v1";
@@ -101,6 +105,10 @@ pub enum Decision {
 }
 
 pub fn manifest_url(service_base: &str, channel: &str) -> String {
+    if let Some(track) = super::feed::OVERTUNE {
+        let path = if track == "stable" { "latest/download" } else { "download/nightly" };
+        return format!("{service_base}/{path}/manifest.json");
+    }
     format!("{}/{APP_NAME}/{ARTIFACT_NAME}/{channel}.json", service_base.trim_end_matches('/'))
 }
 
