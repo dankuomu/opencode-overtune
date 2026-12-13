@@ -12,7 +12,7 @@
 <p align="center">
   The first <strong>macOS</strong> and <strong>Windows</strong> builds will be available on
   <a href="https://github.com/dankuomu/opencode-overtune/releases">GitHub Releases</a>.<br>
-  <a href="#run-from-source">Run Overtune from source</a> · <a href="#architecture">Architecture</a>
+  <a href="#run-from-source">Run from source</a> · <a href="#quick-start">Quick start</a> · <a href="#architecture">Architecture</a> · <a href="#updates">Updates</a>
 </p>
 
 ## Which agent is waiting for me?
@@ -25,7 +25,7 @@ Choose **Preferences → Interface layout → Overtune** to group conversations 
 
 A release might span the API, the web app and the docs. Switch from **Projects** to **Tags** to group those chats under one release without moving any files. When you need room for a preview, collapse the sidebar. Each session keeps a clickable status dot.
 
-**Planned for Artifacts:** Instead of describing “the blue button on the third screen,” point to it in your prototype, add a comment and compare revisions beside the chat.
+Review a prototype beside the chat in **Artifacts**. Select the button you want to change and leave a private note. Choose **Add to chat for discussion** when you want the agent to see it.
 
 ## I already pay for several models. Why keep switching apps?
 
@@ -33,101 +33,96 @@ Use OpenRouter alongside your OpenAI, Claude and Google Antigravity subscription
 
 With the optional **Daily Usage** plugin, check estimated spending and remaining quotas in one place for providers that report them.
 
-## The OpenCode Rune base
-
-<p align="center">
-  <picture>
-    <source srcset="docs/assets/app-hero-dark.png" media="(prefers-color-scheme: dark)">
-    <source srcset="docs/assets/app-hero-light.png" media="(prefers-color-scheme: light)">
-    <img src="docs/assets/app-hero-light.png" alt="OpenCode (Rune) session with native GPU generative UI, vector flowchart, and split diff review" width="100%">
-  </picture>
-</p>
-
-## What's inside
-
-<p align="center">
-  <img src="docs/assets/showcase-terminal.png" alt="Side tabs, session timeline, and Ghostty-VT terminal pane" width="49%">
-  <img src="docs/assets/showcase-diagram.png" alt="Native GPU vector sequence diagram in light mode" width="49%">
-</p>
-<p align="center">
-  <img src="docs/assets/showcase-appearance.png" alt="Settings Appearance showing Windfoil GPU outline text rendering" width="49%">
-  <img src="docs/assets/showcase-egg.png" alt="New-session wordmark Easter egg: 800-pin 3D GPU board and lodger" width="49%">
-</p>
-
-- **Windfoil GPU text.** Draws each glyph's exact coverage directly from its vector outline on the GPU, so text stays sharp while zooming or moving.
-- **Zero Chromium at startup.** The built-in browser pane (`⌃⌘B` / `Ctrl+Alt+B`) fetches an isolated CEF sidecar (`apps/browser-engine`) lazily on demand. If you never open it, you never pay for it.
-- **Real native engines.** **Ghostty-VT** (`libghostty-vt`) terminal tabs, virtualized syntax-highlighted code and split diffs (`opencode-code-view`), native GPU ```` ```ui ```` generative UI and vector diagrams (`rune-parts`), lazy-downloaded Word/Excel/PowerPoint previews (`apps/office-engine` + `office-protocol`), local **Hex** voice dictation (`hex-client`), crash-safe SQLite with an mmap draft journal (`opencode-storage`), and 63 locales with RTL.
-- **0 ms UI iteration.** Built-in Psychoscript JS plugins (`plugins/*`) reload live in place with `--plugin-hot` without touching `rustc`.
-- **Headless eyes, zero tests.** By policy, this repo has no automated tests or mocks (*"Application code is truth"*, see [AGENTS.md](AGENTS.md)). The binary renders any scene or 111-story playground view offscreen to PNG (`--snap`), dumps its live element tree (`--tree`), and replays scripted input (`--script`).
-- **Weird things built right in.** Pull on the final `e` of the wordmark on a new-session tab — something lives inside it, and pulling it out pops the letters into an 800-pin 3D GPU board and Brick Breaker with synthesized sound (`features/egg`). Press `⌘⇧⌥R` (`Dev › Rewind`) to freeze the last minute of layout frames and scrub a glitch frame by frame.
-
 ## Run from source
 
+Overtune is in development. Until the first installers appear on [GitHub Releases](https://github.com/dankuomu/opencode-overtune/releases), build the desktop app from this repository. Downloads from the upstream Rune project do not include the Overtune layout.
+
+Install Git and use rustup to install Rust. Use Xcode Command Line Tools on macOS or the MSVC C++ build tools and Windows SDK on Windows. The repository pins Rust in [rust-toolchain.toml](rust-toolchain.toml). For a local session, make sure the OpenCode CLI is available on your `PATH`.
+
 ```sh
-cargo run -p opencode-desktop -- --live
+git clone https://github.com/dankuomu/opencode-overtune.git
+cd opencode-overtune
+opencode --version
+cargo run --locked -p opencode-desktop -- --live
 ```
 
-For fast local iteration (skips debuginfo, Office fonts, and standalone story modules, and enables Psychoscript JS `--plugin-hot` live reload):
+A local build may show **OpenCode (Rune)** in the title bar. The Overtune layout is available in Preferences. To update a source build, pull the latest changes and run the Cargo command again.
+
+## Quick start
+
+1. Open **Preferences → Interface layout → Overtune**. You can switch back to Top tabs, Side tabs or Inbox at any time.
+2. Start a chat in each of two projects. In **Projects**, expand a project to see its sessions and their subagents. Collapse the sidebar and select a status dot to return to a chat.
+3. Switch to **Tags** and create a tag such as `Release`. Right-click a conversation to move it there. Its subagents follow it, and its working directory stays the same.
+4. On a server with the experimental OpenCode Artifacts API, ask the agent to *create a single-page HTML artifact with a clickable counter*. Open **Artifacts** beside the chat, try the counter and select the button to add a note. You can also inspect the source or download the files as a ZIP.
+
+If the panel says **Artifacts are unavailable on this server**, check which OpenCode server the chat uses. The [Overtune skill](skills/overtune-artifacts/SKILL.md) describes how an agent works with artifacts; it does not install the server API.
+
+## Architecture
+
+Overtune is a native Rust desktop client built on [Rune](https://github.com/anomalyco/rune). The desktop app owns the window layout, sidebar and previews. The OpenCode service owns sessions, runs tools and connects to model providers.
+
+```mermaid
+flowchart LR
+    Tree["Projects and Tags"] <--> Host["Desktop plugin host"]
+    Art["Artifacts panel"] <--> Host
+    Art --> Preview["Isolated browser preview"]
+    Host <--> Local["Local UI state and private notes"]
+    Host <--> Client["OpenCode client"]
+    Client <--> Server["OpenCode service"]
+    Server <--> Providers["Model providers"]
+```
+
+**What stays local?** Moving a conversation to a tag changes how the sidebar groups it. The session still belongs to the same project and server. Artifact files come from that server, while review notes stay in the local plugin store until you choose to add one to the original chat. You can review it in the composer before sending.
+
+### Where to make a change
+
+| Area | Start here |
+| --- | --- |
+| Project tree, subagents and compact status dots | [Session tree](plugins/overtune-sessions-tree/init.js) |
+| Tag assignments, colors and icons | [Tag store](plugins/overtune-sessions-tree/tags.js) |
+| Artifact previews, source files and notes | [Artifacts panel](plugins/browser/artifacts.js) |
+| Chat attachments and ZIP export | [Native artifact bridge](apps/desktop/src/plugin_host/native/browser/artifacts.rs) |
+| Layout choices and preferences | [Settings](features/settings/src/) |
+| Desktop integration and plugin APIs | [Plugin host](apps/desktop/src/plugin_host/) · [Plugin contract](crates/opencode-plugin-spec/contract.json) |
+| Server requests and streaming | [OpenCode client](crates/opencode-kit/) |
+| Update checks and installer verification | [Updater](features/updater/) · [Manifest signer](scripts/sign-overtune.mjs) |
+
+For the underlying Rust crates, dependency rules and embedding examples, see the [Rune architecture guide](ARCHITECTURE.md) and the [standalone session viewer](crates/session-view/examples/read_only.rs).
+
+## Updates
+
+The [build workflow](.github/workflows/overtune-sign.yml) targets macOS on Apple Silicon and Intel, and Windows x64. Stable and Nightly have separate app identities, desktop preferences and update channels. They can still connect to the same OpenCode service.
+
+| Channel | How it ships |
+| --- | --- |
+| **Stable** | A maintainer selects a version and explicitly enables publication for that build. |
+| **Nightly** | Pushes to `main` trigger builds. Publication requires `OVERTUNE_PUBLISH_NIGHTLY=true` in the repository variables. |
+
+Packaged builds check their own channel for updates. Overtune verifies the manifest with the channel's Ed25519 public key. When you choose to download, it checks the installer's size and SHA-256 digest before revealing the file in Finder or Explorer. **You run the installer yourself.** The manifest signature does not replace macOS notarization or Windows Authenticode.
+
+Updates from Rune follow a separate path. A [weekly workflow](.github/workflows/overtune-upstream.yml) checks upstream `dev` for changes and proposes a pull request against `main`. A maintainer reviews the changes before merging.
+
+## Development
+
+For plugin work, use the fast build with live reload. It skips the Office viewer and standalone stories.
 
 ```sh
 scripts/dev-fast.sh          # macOS / Linux
 pwsh scripts/dev-fast.ps1    # Windows
 ```
 
-To scaffold a new Psychoscript JS plugin (`plugins/<id>/`) or decoupled Rust feature crate (`features/<id>/`), run `scripts/new-feature.sh` (or `pwsh scripts/new-feature.ps1`). See [docs/fast-builds.md](docs/fast-builds.md) for profiles, `sccache`, and fast linkers, and [`crates/opencode-plugin-spec/docs/writing-a-plugin.md`](crates/opencode-plugin-spec/docs/writing-a-plugin.md) for the plugin guide.
-
-### Other targets
-
-| Target | Command |
-| --- | --- |
-| **Standalone `session-view` playground** (no server) | `cargo run -p session-view --example read_only` |
-| **Local macOS `.app`** (`~/Applications/OpenCode (Rune).app`) | `apps/desktop/scripts/dev.sh` (or `--release`) |
-| **Browser `wasm32`/WebGPU** (`apps/web`) | `pwsh scripts/web.ps1` |
-
-> **Release builds:** `--profile release` is what ships — fat LTO, one codegen unit, plus the PGO profiles in `apps/desktop/pgo/` via `pwsh apps/desktop/scripts/release.ps1` (Windows x64) and `apps/desktop/scripts/build-app.sh` (Apple Silicon macOS). A plain `cargo build --release` omits the PGO profile and takes 25–60 minutes and ~10 GB RAM for one `rustc`. Use `--profile release-quick` or `--profile release-thin` for fast optimized iteration ([docs/fast-builds.md](docs/fast-builds.md)).
-
-## Architecture
-
-Organized by **progressive disclosure** across four tiers: start at Tier 1 and step down only when a feature needs lower-level metal. Full crate inventory, dependency graph, and wiring guide live in [ARCHITECTURE.md](ARCHITECTURE.md).
-
-<p align="center">
-  <picture>
-    <source srcset="docs/assets/architecture-dark.svg" media="(prefers-color-scheme: dark)">
-    <source srcset="docs/assets/architecture-light.svg" media="(prefers-color-scheme: light)">
-    <img src="docs/assets/architecture-light.svg" alt="OpenCode (Rune) four-tier progressive disclosure architecture" width="100%">
-  </picture>
-</p>
-
-| Tier | Path | Purpose |
-| --- | --- | --- |
-| **Tier 1** | `plugins/*` | Built-in Psychoscript JS plugins (panels, dialogs, commands, server sources); hot-reloads without touching Rust |
-| **Tier 2** | `features/*` | Decoupled Rust feature crates (`opencode-feature-*`) with zero cross-feature deps and non-generic `&mut dyn *Host` boundaries |
-| **Tier 3** | `crates/*` | Shell kernel (`opencode-kernel`), UI foundation (`opencode-ui`), headless runtime (`opencode-runtime`), platform/storage/search/i18n/plugin-runtime libraries, and embeddable crates (`session-view`, `opencode-code-view`, `opencode-kit`, `rune-parts`, `terminal`, `browser-pane`, `office-preview`, `project-icon`, `hex-client`, `otlp-lite`) |
-| **Tier 4** | `apps/*` | Host shells and packaging: `apps/desktop` (`opencode-desktop` lib + native bin), `apps/web` (`opencode-web` wasm32/WebGPU), `apps/installer` (`opencode-rune-setup`), and `apps/browser-engine` (on-demand CEF sidecar, excluded from workspace) |
-
-<details>
-<summary><strong>Embedding <code>session-view</code> in another Rune app</strong></summary>
-
-<br>
-
-Add git dependencies from this repository pinned to a commit rev matching your `anomalyco/rune` pin:
-
-```toml
-opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "<rev>" }
-session-view = { git = "https://github.com/anomalyco/opencode-rune", rev = "<rev>" }
-```
-
-Hold a `session_view::ViewState` on your app state (calling `view.setup(waker, headless)` during setup), implement `session_view::TimelineHost` (using `session_view::delegate_view_state!` for the state accessors), drive `session_view::poll(s, now, tx)` each frame, and render `session_view::read_only(s, p, id, transcript)` or `session_view::timeline_area(s, p, id, transcript, pills, header)` alongside `session_view::overlays(s, p, cx)`. See [`crates/session-view/examples/read_only.rs`](crates/session-view/examples/read_only.rs) for a complete minimal host.
-
-</details>
-
-## Checks
-
-This repo has no automated tests (see [AGENTS.md](AGENTS.md)). Verify changes by running the app and the cheap pre-push guardrails (architecture layers, file size, folder shape, dialog sizes, and generated tables; rules in [ARCHITECTURE.md](ARCHITECTURE.md)):
+Before submitting a change, run the app and exercise the affected workflow. For a sidebar change, for example, switch between Projects and Tags, collapse the sidebar and reopen a child session. This repository uses the running app and static checks instead of an automated test suite.
 
 ```sh
+cargo check --locked -p opencode-desktop
 scripts/guardrails.sh          # macOS / Linux / Git Bash
 pwsh scripts/guardrails.ps1    # Windows PowerShell
 ```
 
-Run `scripts/clippy.sh` separately for workspace-wide `-D warnings` checks across feature sets.
+Run the guardrails command for your platform with Node.js 18+ or Bun. See [fast builds](docs/fast-builds.md), [writing a plugin](crates/opencode-plugin-spec/docs/writing-a-plugin.md) and [repository conventions](AGENTS.md).
+
+## License and credits
+
+Overtune is an independent fork of [OpenCode (Rune)](https://github.com/anomalyco/opencode-rune) maintained by dankuomu. Thanks to Anomaly and the OpenCode and Rune contributors for the desktop client, UI framework and agent service.
+
+[MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
