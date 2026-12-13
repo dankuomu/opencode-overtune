@@ -1,25 +1,39 @@
-<p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset="https://opencode.ai/brand/files/opencode-wordmark-transparent-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset="https://opencode.ai/brand/files/opencode-wordmark-transparent-light.svg" media="(prefers-color-scheme: light)">
-      <img src="https://opencode.ai/brand/files/opencode-wordmark-transparent-light.svg" alt="OpenCode" height="44">
-    </picture>
-  </a>
-</p>
-
-<h3 align="center">OpenCode (Rune)</h3>
+<h1 align="center">
+  <img src="docs/assets/overtune.svg" alt="" width="36" height="36" valign="middle">
+  Overtune
+</h1>
 
 <p align="center">
-  OpenCode Desktop, rewritten from scratch in Rust on <a href="https://github.com/anomalyco/rune">Rune</a>.<br>
-  10–100× faster and lighter. Native on macOS, Windows, and Linux — and the same app in the browser over WebGPU.
+  <strong>Run AI agents across projects without losing track.</strong><br>
+  A customizable desktop workspace for your projects, AI subscriptions and API keys.<br>
+  Built on <a href="https://github.com/anomalyco/opencode-rune">OpenCode (Rune)</a>.
 </p>
 
 <p align="center">
-  <a href="https://opencode.ai"><picture><source srcset="https://opencode.ai/brand/badges/opencode-built-with-a-dark-20.svg" media="(prefers-color-scheme: dark)"><source srcset="https://opencode.ai/brand/badges/opencode-built-with-a-light-20.svg" media="(prefers-color-scheme: light)"><img src="https://opencode.ai/brand/badges/opencode-built-with-a-light-20.svg" alt="Built with OpenCode" height="20"></picture></a>
-  <img src="https://img.shields.io/badge/engine-Rune-242424?style=flat-square&labelColor=161616" alt="Engine: Rune" height="20">
-  <img src="https://img.shields.io/badge/backends-Metal%20%C2%B7%20DX12%20%C2%B7%20Vulkan%20%C2%B7%20WebGPU-242424?style=flat-square&labelColor=161616" alt="Backends: Metal, DX12, Vulkan, WebGPU" height="20">
+  The first <strong>macOS</strong> and <strong>Windows</strong> builds will be available on
+  <a href="https://github.com/dankuomu/opencode-overtune/releases">GitHub Releases</a>.<br>
+  <a href="#run-from-source">Run Overtune from source</a> · <a href="#architecture">Architecture</a>
 </p>
+
+## Which agent is waiting for me?
+
+One agent is reviewing a pull request while another needs permission to run a command in a different project. With a dozen chats open, finding the one that's blocked can take longer than answering it.
+
+Choose **Preferences → Interface layout → Overtune** to group conversations by project. Each session has its own status, including subagents. Open the chat that needs you and leave the others running.
+
+## Why should my workspace follow my folder structure?
+
+A release might span the API, the web app and the docs. Switch from **Projects** to **Tags** to group those chats under one release without moving any files. When you need room for a preview, collapse the sidebar. Each session keeps a clickable status dot.
+
+**Planned for Artifacts:** Instead of describing “the blue button on the third screen,” point to it in your prototype, add a comment and compare revisions beside the chat.
+
+## I already pay for several models. Why keep switching apps?
+
+Use OpenRouter alongside your OpenAI, Claude and Google Antigravity subscriptions. Add your own API keys for other providers. When you hit a limit, pick another model in the same conversation instead of copying the thread into a new app.
+
+With the optional **Daily Usage** plugin, check estimated spending and remaining quotas in one place for providers that report them.
+
+## The OpenCode Rune base
 
 <p align="center">
   <picture>
@@ -28,19 +42,6 @@
     <img src="docs/assets/app-hero-light.png" alt="OpenCode (Rune) session with native GPU generative UI, vector flowchart, and split diff review" width="100%">
   </picture>
 </p>
-
-## Try the `dev` build
-
-No Electron, no DOM, no Chromium at startup. Download the latest `dev` build:
-
-| Platform | Download (`dev`) |
-| --- | --- |
-| **macOS** | [Apple Silicon (`.dmg`)](https://anoma.ly/release/opencode/desktop-rune/dev/macos-arm64-dmg) · [Intel (`.dmg`)](https://anoma.ly/release/opencode/desktop-rune/dev/macos-x64-dmg) |
-| **Windows** | [x64 setup](https://anoma.ly/release/opencode/desktop-rune/dev/windows-x64-setup) · [arm64 setup](https://anoma.ly/release/opencode/desktop-rune/dev/windows-arm64-setup) |
-| **Linux x64** | [AppImage](https://anoma.ly/release/opencode/desktop-rune/dev/linux-x64-appimage) · [DEB](https://anoma.ly/release/opencode/desktop-rune/dev/linux-x64-deb) · [RPM](https://anoma.ly/release/opencode/desktop-rune/dev/linux-x64-rpm) |
-| **Linux arm64** | [AppImage](https://anoma.ly/release/opencode/desktop-rune/dev/linux-arm64-appimage) · [DEB](https://anoma.ly/release/opencode/desktop-rune/dev/linux-arm64-deb) · [RPM](https://anoma.ly/release/opencode/desktop-rune/dev/linux-arm64-rpm) |
-
-<sub>Set <code>chmod +x</code> on Linux AppImage files. macOS and Windows <code>dev</code> builds auto-update in the background. Want to test a pull request alongside <code>dev</code>? See <a href="docs/trying-opencode-rune.md">docs/trying-opencode-rune.md</a>. Release channels and signing: <a href="docs/releasing.md">docs/releasing.md</a>.</sub>
 
 ## What's inside
 
