@@ -1,0 +1,134 @@
+name: Overtune signed builds
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version (X.Y.Z)
+        required: true
+        type: string
+      publish:
+        description: Publish Stable to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  OVERTUNE_SEQUENCE: ${{ github.run_number }}
+  OVERTUNE_CHANNEL: ${{ github.event_name == 'push' && 'nightly' || 'stable' }}
+  OPENCODE_RUNE_VERSION: ${{ github.event_name == 'push' && format('0.0.{0}', github.run_number) || inputs.version }}
+
+jobs:
+  build:
+    if: github.repository == 'dankuomu/opencode-overtune' && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - { os: macos-15, target: macos-arm64, triple: aarch64-apple-darwin }
+          - { os: macos-15, target: macos-x64, triple: x86_64-apple-darwin }
+          - { os: windows-2025, target: windows-x64, triple: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      OPENCODE_RUNE_COPYRIGHT: dankuomu (Overtune), Anomaly (OpenCode)
+      OPENCODE_RUNE_BUILD_CHANNEL: overtune-${{ github.event_name == 'push' && 'nightly' || 'stable' }}
+      OPENCODE_RUNE_APP_NAME: ${{ github.event_name == 'push' && 'Overtune Nightly' || 'Overtune' }}
+      OPENCODE_RUNE_WINDOW_TITLE: ${{ github.event_name == 'push' && 'Overtune Nightly' || 'Overtune' }}
+      OPENCODE_RUNE_BUNDLE_ID: ${{ github.event_name == 'push' && 'io.github.dankuomu.overtune.nightly' || 'io.github.dankuomu.overtune' }}
+      OPENCODE_RUNE_URL_SCHEME: ${{ github.event_name == 'push' && 'overtune-nightly' || 'overtune' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          [[ "$OPENCODE_RUNE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustup toolchain install
+          rustup target add "${{ matrix.triple }}"
+          mkdir dist
+      - if: runner.os == 'macOS'
+        env:
+          OPENCODE_RUNE_TARGET: ${{ matrix.triple }}
+        run: |
+          apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
+          mkdir "$RUNNER_TEMP/app"
+          apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
+          ln -s /Applications "$RUNNER_TEMP/app/Applications"
+          hdiutil create -quiet -fs APFS -format ULFO -volname "$OPENCODE_RUNE_APP_NAME" \
+            -srcfolder "$RUNNER_TEMP/app" "dist/Overtune-$OVERTUNE_CHANNEL-$OPENCODE_RUNE_VERSION-${{ matrix.target }}.dmg"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          apps/installer/scripts/package.ps1 -Out "$env:RUNNER_TEMP/windows" -Arch x64
+          Copy-Item "$env:RUNNER_TEMP/windows/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-x64-setup.exe" "dist/Overtune-$env:OVERTUNE_CHANNEL-$env:OPENCODE_RUNE_VERSION-windows-x64.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: installer-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/sign-overtune.mjs
+            features/updater/overtune-keys.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: dist
+      - name: Sign release manifest
+        env:
+          OVERTUNE_SIGNING_KEY: ${{ secrets[github.event_name == 'push' && 'OVERTUNE_NIGHTLY_SIGNING_KEY' || 'OVERTUNE_STABLE_SIGNING_KEY'] }}
+        run: node scripts/sign-overtune.mjs dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: overtune-${{ env.OVERTUNE_CHANNEL }}-${{ env.OPENCODE_RUNE_VERSION }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.publish) ||
+      (github.event_name == 'push' && vars.OVERTUNE_PUBLISH_NIGHTLY == 'true')
+    runs-on: ubuntu-latest
+    concurrency: overtune-publish-${{ github.event_name }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: overtune-${{ env.OVERTUNE_CHANNEL }}-${{ env.OPENCODE_RUNE_VERSION }}
+          path: dist
+      - name: Publish signed installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "Сборка устарела: main уже обновилась"
+            exit 1
+          fi
+          cd dist
+          if [[ "$OVERTUNE_CHANNEL" == stable ]]; then
+            gh release create "v$OPENCODE_RUNE_VERSION" --target "$GITHUB_SHA" --latest \
+              --title "Overtune $OPENCODE_RUNE_VERSION" --generate-notes *.dmg *.exe manifest.json
+          elif gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly *.dmg *.exe
+            gh release upload nightly manifest.json --clobber
+            gh release edit nightly --title "Overtune Nightly $OPENCODE_RUNE_VERSION" --notes "Build $GITHUB_SHA"
+          else
+            gh release create nightly --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Overtune Nightly $OPENCODE_RUNE_VERSION" --notes "Build $GITHUB_SHA" *.dmg *.exe manifest.json
+          fi
