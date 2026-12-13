@@ -216,10 +216,11 @@ pub fn apply_app_icon() {
     {
         let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/icon.icns"))).is_some_and(|icon| icon.is_file());
         if !bundled {
-            let icon: &[u8] = if matches!(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"), Some("stable")) {
-                include_bytes!("../../../../assets/icon-prod/icon.icns")
-            } else {
-                include_bytes!("../../../../assets/icon.icns")
+            let icon: &[u8] = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+                Some("overtune-stable") => include_bytes!("../../../../assets/overtune/stable/icon.icns"),
+                Some("overtune-nightly") => include_bytes!("../../../../assets/overtune/nightly/icon.icns"),
+                Some("stable") => include_bytes!("../../../../assets/icon-prod/icon.icns"),
+                _ => include_bytes!("../../../../assets/icon.icns"),
             };
             rune::set_app_icon(icon).ok();
         }

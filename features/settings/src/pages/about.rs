@@ -93,13 +93,17 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
         .on_press(move |s: &mut H, tx: &mut Tx| copy_version(s, &copy, tx))
         .child(text(label).font(BODY).color(p.muted).group_color(p.text));
     let link_hover = LinkPaint::new().color(p.text).underline(p.text);
-    let site_words = t!("settings.about.website");
+    let (site_words, site_url) = if matches!(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"), Some("overtune-stable" | "overtune-nightly")) {
+        ("Overtune · GitHub", "https://github.com/dankuomu/opencode-overtune")
+    } else {
+        (t!("settings.about.website"), "https://opencode.ai")
+    };
     let site = text(site_words)
         .key("settings-about-site")
         .dir(rune::Direction::Ltr)
         .font(BODY)
         .color(p.faint)
-        .link(Link::new(0..site_words.len(), "https://opencode.ai").role("link").label(site_words).hover(link_hover))
+        .link(Link::new(0..site_words.len(), site_url).role("link").label(site_words).hover(link_hover))
         .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
     let notices_words = t!("settings.about.notices.title");
     let notices = text(notices_words)
@@ -134,6 +138,11 @@ fn build_about_page<H: SettingsHost + 'static>(s: &H, p: &Pal, others: u32, vers
     let brush = Some(clipped("settings-about-anomaly-brush", (&BRUSH).into(), 126.72, 48.384));
     #[cfg(target_arch = "wasm32")]
     let brush = brush_web::icon_for(s.waker()).map(|ic| clipped("settings-about-anomaly-brush", ic.into(), 126.72, 48.384));
+    let brand = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+        Some("overtune-stable") => Some("Overtune"),
+        Some("overtune-nightly") => Some("Overtune Nightly"),
+        _ => None,
+    };
     let content = col()
         .key("settings-about-content")
         .w_full()
@@ -143,6 +152,8 @@ fn build_about_page<H: SettingsHost + 'static>(s: &H, p: &Pal, others: u32, vers
         .pb(80.0)
         .gap(24.0)
         .items_center()
+        .children(brand.map(|name| text(name).font(rune::TextStyle::new(28.0, 600.0).lh(36.0)).color(p.text)))
+        .children(brand.map(|_| line("overtune-copyright", "© 2026 dankuomu", false)))
         .child(col().key("settings-about-intro").items_center().gap(14.0).child(version_button).child(line("license", t!("settings.about.license"), false)))
         .child(wordmark)
         .child(

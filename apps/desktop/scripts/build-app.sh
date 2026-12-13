@@ -64,6 +64,9 @@ else
   ICON_DIR=
   DEFAULT_ICON=$ROOT/apps/desktop/assets/icon.icns
 fi
+case "$OPENCODE_RUNE_BUILD_CHANNEL" in
+  overtune-stable|overtune-nightly) DEFAULT_ICON="$ROOT/apps/desktop/assets/overtune/${OPENCODE_RUNE_BUILD_CHANNEL#overtune-}/icon.icns" ;;
+esac
 APP_NAME=${OPENCODE_RUNE_APP_NAME:-$PRODUCT_NAME}
 BUNDLE_ID=${OPENCODE_RUNE_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}
 ICON_PATH=${OPENCODE_RUNE_ICON:-$DEFAULT_ICON}
@@ -599,7 +602,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key><string>$ESC_PRODUCT uses the microphone when you dictate prompts or join voice sessions.</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
-  <key>NSHumanReadableCopyright</key><string>Copyright © $(date +%Y) OpenCode</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © $(date +%Y) ${OPENCODE_RUNE_COPYRIGHT:-OpenCode}</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSDesktopFolderUsageDescription</key><string>$ESC_PRODUCT uses files on your Desktop for projects you open and commands you run there.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>$ESC_PRODUCT uses files in your Documents folder for projects you open and commands you run there.</string>

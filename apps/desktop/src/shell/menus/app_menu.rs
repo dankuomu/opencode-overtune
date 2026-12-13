@@ -26,12 +26,20 @@ const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
     Some(channel) => matches!(channel.as_bytes(), b"stable"),
     None => false,
 };
-pub(crate) const FEEDBACK_URL: &str = if STABLE {
+const OVERTUNE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+    Some(channel) => matches!(channel.as_bytes(), b"overtune-stable" | b"overtune-nightly"),
+    None => false,
+};
+pub(crate) const FEEDBACK_URL: &str = if OVERTUNE {
+    "https://github.com/dankuomu/opencode-overtune"
+} else if STABLE {
     "https://github.com/anomalyco/opencode/issues/new?template=feature-request.yml"
 } else {
     "https://github.com/anomalyco/opencode-rune/issues/new?labels=enhancement"
 };
-pub(crate) const BUG_URL: &str = if STABLE {
+pub(crate) const BUG_URL: &str = if OVERTUNE {
+    FEEDBACK_URL
+} else if STABLE {
     "https://github.com/anomalyco/opencode/issues/new?template=bug-report.yml"
 } else {
     "https://github.com/anomalyco/opencode-rune/issues/new?labels=bug"

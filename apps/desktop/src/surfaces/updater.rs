@@ -63,7 +63,12 @@ pub enum MenuItem {
 /// The `updater` plugin's message `key` in the current language, else `fallback`.
 pub(crate) fn msg(key: &str, fallback: &str) -> String {
     let lang = opencode_i18n::locale().id();
-    crate::plugin_host::sources::builtin_message("updater", lang, key).unwrap_or(fallback).to_owned()
+    let message = crate::plugin_host::sources::builtin_message("updater", lang, key).unwrap_or(fallback);
+    if matches!(build_channel(), "overtune-stable" | "overtune-nightly") {
+        message.replace("OpenCode", crate::launch::window_title())
+    } else {
+        message.to_owned()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

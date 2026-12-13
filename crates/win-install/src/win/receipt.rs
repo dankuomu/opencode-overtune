@@ -12,9 +12,11 @@ use super::scheme::same_path;
 pub const RECEIPT: &str = "install.json";
 /// The release this install follows: `https://anoma.ly/release/opencode/desktop-rune/<channel>.json`
 /// (`features/updater/src/protocol.rs` `APP_NAME`, `ARTIFACT_NAME`; `feed.rs` `CHANNEL`).
-const APP: &str = "opencode";
+const APP: &str = if crate::product::OVERTUNE { "overtune" } else { "opencode" };
 const ARTIFACT: &str = "desktop-rune";
 const CHANNEL: &str = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+    Some(channel) if matches!(channel.as_bytes(), b"overtune-stable") => "stable",
+    Some(channel) if matches!(channel.as_bytes(), b"overtune-nightly") => "nightly",
     Some(channel) if matches!(channel.as_bytes(), b"stable") => "stable",
     _ => "dev",
 };

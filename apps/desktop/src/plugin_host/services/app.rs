@@ -22,9 +22,9 @@ use crate::plugin_host::vm::Vmx;
 pub(crate) fn channel() -> opencode_plugin_spec::Channel {
     use opencode_plugin_spec::Channel;
     match crate::updater::build_channel() {
-        "stable" | "prod" | "latest" => Channel::Prod,
+        "stable" | "prod" | "latest" | "overtune-stable" => Channel::Prod,
         "beta" => Channel::Beta,
-        "dev" => Channel::Dev,
+        "dev" | "overtune-nightly" => Channel::Dev,
         _ => Channel::Local,
     }
 }

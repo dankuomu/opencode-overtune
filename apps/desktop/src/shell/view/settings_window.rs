@@ -17,7 +17,11 @@ const TITLE: TextStyle = TextStyle::new(13.0, 500.0).lh(16.0);
 
 /// Localized OS window title for the popped-out Settings window (`shell.tsx:99`).
 pub(crate) fn window_title() -> String {
-    [t!("sidebar.settings"), " \u{00b7} OpenCode"].concat()
+    let name = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+        Some("overtune-stable" | "overtune-nightly") => crate::launch::window_title(),
+        _ => "OpenCode",
+    };
+    [t!("sidebar.settings"), " · ", name].concat()
 }
 
 /// Dedicated Settings window layout (`SettingsWindowShell`).

@@ -9,6 +9,10 @@ BIN=${1:-../../target/release/opencode-desktop}
 shift || true
 test -x "$BIN" || { echo "no binary at $BIN (build with: cargo build --release -p opencode-desktop)" >&2; exit 1; }
 BUNDLE_ID=${OPENCODE_RUNE_BUNDLE_ID:-anomaly.opencode-rune.dev}
+icon=assets/icon.icns
+case "${OPENCODE_RUNE_BUILD_CHANNEL:-}" in
+  overtune-stable|overtune-nightly) icon="assets/overtune/${OPENCODE_RUNE_BUILD_CHANNEL#overtune-}/icon.icns" ;;
+esac
 # shellcheck disable=SC2086
-exec ../../scripts/mac-app --name "OpenCode (Rune)" --id "$BUNDLE_ID" --exe opencode-desktop \
-  --bin "$BIN" --icon assets/icon.icns ${MAC_APP_FLAGS:-} -- "$@"
+exec ../../scripts/mac-app --name "${OPENCODE_RUNE_APP_NAME:-OpenCode (Rune)}" --id "$BUNDLE_ID" --exe opencode-desktop \
+  --bin "$BIN" --icon "${OPENCODE_RUNE_ICON:-$icon}" ${MAC_APP_FLAGS:-} -- "$@"

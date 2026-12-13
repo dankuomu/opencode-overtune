@@ -46,7 +46,8 @@ pub fn write_entry(p: &Product, root: &Path, size_kb: u32) -> Result<(), String>
 
 /// The production ID, the Rune dev ID, or a suffixed Rune build (including older stable builds).
 fn in_family(name: &str) -> bool {
-    name == STABLE_ID || name.strip_prefix(FAMILY).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    matches!(name, "io.github.dankuomu.overtune" | "io.github.dankuomu.overtune.nightly")
+        || name == STABLE_ID || name.strip_prefix(FAMILY).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// The uninstall entry keys for other builds installed for the user.

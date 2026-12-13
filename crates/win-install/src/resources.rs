@@ -33,12 +33,22 @@ impl<'a> Resources<'a> {
     }
 }
 
+fn app_icon(icon: &Path) -> std::path::PathBuf {
+    let path = match std::env::var("OPENCODE_RUNE_BUILD_CHANNEL").as_deref() {
+        Ok("overtune-stable") => icon.with_file_name("overtune/stable/icon.ico"),
+        Ok("overtune-nightly") => icon.with_file_name("overtune/nightly/icon.ico"),
+        _ => icon.to_owned(),
+    };
+    println!("cargo:rerun-if-changed={}", path.display());
+    path
+}
+
 /// Compiles the resources into the executable being built.
 pub fn embed(r: &Resources) -> Result<(), String> {
-    println!("cargo:rerun-if-changed={}", r.icon.display());
+    let icon = app_icon(r.icon);
     println!("cargo:rerun-if-changed={}", r.manifest.display());
     let mut res = winresource::WindowsResource::new();
-    res.set_icon(&r.icon.to_string_lossy()).set_manifest_file(&r.manifest.to_string_lossy());
+    res.set_icon(&icon.to_string_lossy()).set_manifest_file(&r.manifest.to_string_lossy());
     version(&mut res, r.file_name, r.version, r.description, r.product);
     res.compile().map_err(|e| format!("windows resources: {e}"))
 }
@@ -53,7 +63,7 @@ pub fn embed(r: &Resources) -> Result<(), String> {
 /// the window, the system's default program icon. `icon` is the exe's `.ico`, under the same
 /// resource id (1).
 pub fn embed_library(icon: &Path, file_name: &str, version_text: &str, description: &str, product: &str) -> Result<(), String> {
-    println!("cargo:rerun-if-changed={}", icon.display());
+    let icon = app_icon(icon);
     let mut res = winresource::WindowsResource::new();
     res.set_icon(&icon.to_string_lossy());
     version(&mut res, file_name, version_text, description, product);

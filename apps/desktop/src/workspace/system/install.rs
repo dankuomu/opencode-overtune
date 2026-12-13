@@ -341,6 +341,12 @@ fn folder_of(id: &str) -> String {
     if id == win_install::STABLE_ID {
         return "rune-opencode.stable".to_owned();
     }
+    if id == "io.github.dankuomu.overtune" {
+        return "rune-opencode.overtune-stable".to_owned();
+    }
+    if id == "io.github.dankuomu.overtune.nightly" {
+        return "rune-opencode.overtune-nightly".to_owned();
+    }
     match id.strip_prefix("anomaly.opencode-rune.") {
         Some(own @ ("stable" | "beta")) => format!("rune-opencode.{own}"),
         Some(own) => own.strip_prefix("pr.").map_or_else(|| "rune-opencode".to_owned(), |n| format!("rune-opencode.pr-{n}")),

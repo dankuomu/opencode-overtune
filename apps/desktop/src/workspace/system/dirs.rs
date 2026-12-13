@@ -60,7 +60,7 @@ fn pr_id() -> String {
         // Stable and beta are apps of their own beside dev's (`win_install::side_by_side`), each
         // with its own `userData` as OpenCode Desktop's channels have; dev keeps `rune-opencode`.
         _ => match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
-            Some(c @ ("stable" | "beta")) => format!("{APP_ID}.{c}"),
+            Some(c @ ("stable" | "beta" | "overtune-stable" | "overtune-nightly")) => format!("{APP_ID}.{c}"),
             _ => APP_ID.to_owned(),
         },
     }
@@ -112,6 +112,8 @@ pub fn updates() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     let cache = {
         let bundle = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+            Some("overtune-stable") => "io.github.dankuomu.overtune",
+            Some("overtune-nightly") => "io.github.dankuomu.overtune.nightly",
             Some("beta") => "anomaly.opencode-rune.beta",
             _ => opencode_feature_updater::mac::TEAM_BUNDLE_ID,
         };

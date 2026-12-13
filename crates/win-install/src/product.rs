@@ -5,8 +5,12 @@ pub const EXE: &str = "opencode-desktop.exe";
 /// Who Apps & features and the exe's version resource (CompanyName) say made the app: `OpenCode`,
 /// as OpenCode Desktop shows in both. A display name only; the signature the updater trusts is
 /// the certificate's (`updater::windows::EXPECTED_PUBLISHER` in the app).
-pub const PUBLISHER: &str = "OpenCode";
-pub const HOMEPAGE: &str = "https://opencode.ai";
+pub(crate) const OVERTUNE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+    Some(c) => matches!(c.as_bytes(), b"overtune-stable" | b"overtune-nightly"),
+    None => false,
+};
+pub const PUBLISHER: &str = if OVERTUNE { "dankuomu" } else { "OpenCode" };
+pub const HOMEPAGE: &str = if OVERTUNE { "https://github.com/dankuomu/opencode-overtune" } else { "https://opencode.ai" };
 /// The production scheme and app ID from `packages/desktop/electron-builder.config.ts`.
 pub const OPENCODE_SCHEME: &str = "opencode";
 pub const STABLE_ID: &str = "ai.opencode.desktop";
@@ -21,6 +25,8 @@ pub(crate) const FAMILY: &str = "anomaly.opencode-rune";
 pub fn side_by_side(channel: Option<&str>) -> Option<&'static str> {
     match channel {
         Some("stable") => Some("stable"),
+        Some("overtune-stable") => Some("overtune-stable"),
+        Some("overtune-nightly") => Some("overtune-nightly"),
         Some("beta") => Some("beta"),
         _ => None,
     }
@@ -32,6 +38,8 @@ pub fn side_by_side(channel: Option<&str>) -> Option<&'static str> {
 pub fn default_name(channel: Option<&str>) -> &'static str {
     match side_by_side(channel) {
         Some("stable") => "OpenCode",
+        Some("overtune-stable") => "Overtune",
+        Some("overtune-nightly") => "Overtune Nightly",
         Some(_) => "OpenCode (Rune) Beta",
         None => "OpenCode (Rune)",
     }
@@ -40,6 +48,8 @@ pub fn default_name(channel: Option<&str>) -> &'static str {
 fn default_id(channel: Option<&str>) -> &'static str {
     match channel {
         Some("stable") => STABLE_ID,
+        Some("overtune-stable") => "io.github.dankuomu.overtune",
+        Some("overtune-nightly") => "io.github.dankuomu.overtune.nightly",
         Some("beta") => "anomaly.opencode-rune.beta",
         None | Some("" | "local") => "anomaly.opencode-rune.dev",
         _ => FAMILY,
@@ -49,6 +59,8 @@ fn default_id(channel: Option<&str>) -> &'static str {
 fn default_scheme(channel: Option<&str>) -> &'static str {
     match channel {
         Some("stable") => OPENCODE_SCHEME,
+        Some("overtune-stable") => "overtune",
+        Some("overtune-nightly") => "overtune-nightly",
         Some("beta") => "opencode-rune-beta",
         None | Some("" | "local") => "opencode-rune-dev",
         _ => "opencode-rune",
