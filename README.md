@@ -10,12 +10,22 @@
 </p>
 
 <p align="center">
-  <a href="#run-from-source">Run from source</a> · <a href="#quick-start">Quick start</a> · <a href="#architecture">Architecture</a> · <a href="#updates">Updates</a>
+  <a href="#download">Download</a> · <a href="#run-from-source">Run from source</a> · <a href="#quick-start">Quick start</a> · <a href="#architecture">Architecture</a> · <a href="#updates">Updates</a>
 </p>
 
 <p align="center">
-  Built on <a href="https://github.com/anomalyco/opencode-rune">OpenCode (Rune)</a>. Currently available from source.
+  Built on <a href="https://github.com/anomalyco/opencode-rune">OpenCode (Rune)</a>.
 </p>
+
+## Download
+
+| Platform | Stable 0.6.6 |
+| --- | --- |
+| macOS (Apple Silicon) | [Download DMG](https://github.com/dankuomu/opencode-overtune/releases/download/v0.6.6/Overtune-stable-0.6.6-macos-arm64.dmg) |
+| macOS (Intel) | [Download DMG](https://github.com/dankuomu/opencode-overtune/releases/download/v0.6.6/Overtune-stable-0.6.6-macos-x64.dmg) |
+| Windows (x64) | [Download installer](https://github.com/dankuomu/opencode-overtune/releases/download/v0.6.6/Overtune-stable-0.6.6-windows-x64.exe) |
+
+[View the latest release](https://github.com/dankuomu/opencode-overtune/releases/latest).
 
 ![Overtune start screen with project folders on the left and connections for OpenAI, Claude, API keys and OpenAI-compatible servers](docs/assets/overtune-start.png)
 
@@ -47,7 +57,7 @@ Connect the subscriptions and API keys your OpenCode server supports. The option
 
 ## Run from source
 
-Overtune is in development. Until the first installers appear on [GitHub Releases](https://github.com/dankuomu/opencode-overtune/releases), build the desktop app from this repository. Downloads from the upstream Rune project do not include the Overtune layout.
+To build Overtune yourself, use this repository. Downloads from the upstream Rune project do not include the Overtune layout.
 
 Install Git and use rustup to install Rust. Use Xcode Command Line Tools on macOS or the MSVC C++ build tools and Windows SDK on Windows. The repository pins Rust in [rust-toolchain.toml](rust-toolchain.toml). For a local session, make sure the OpenCode CLI is available on your `PATH`.
 
