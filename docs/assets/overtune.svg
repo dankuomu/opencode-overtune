@@ -1,7 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <style>
-    path { stroke: #171c23 }
-    @media (prefers-color-scheme: dark) { path { stroke: #f0f3f6 } }
-  </style>
-  <path fill="none" stroke-width="8" stroke-linecap="round" d="M20 14V50M32 8V17M32 47V56M44 14V50"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 880">
+  <linearGradient id="graphite" x2="0" y2="1">
+    <stop stop-color="#363b43"/>
+    <stop offset="1" stop-color="#171a1f"/>
+  </linearGradient>
+  <rect x="3" y="3" width="874" height="874" rx="194" fill="url(#graphite)" stroke="#545961" stroke-width="6"/>
+  <path fill="none" stroke="#f5f7fb" stroke-width="90" stroke-linecap="round" d="M305 239V641 M440 169V272 M440 608V711 M575 239V641"/>
 </svg>

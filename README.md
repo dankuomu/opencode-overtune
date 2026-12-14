@@ -1,37 +1,45 @@
-<h1 align="center">
-  <img src="docs/assets/overtune.svg" alt="" width="36" height="36" valign="middle">
-  Overtune
-</h1>
+<p align="center">
+  <img src="docs/assets/overtune.svg" alt="" width="88" height="88">
+</p>
+
+<h1 align="center">Overtune</h1>
 
 <p align="center">
-  <strong>Run AI agents across projects without losing track.</strong><br>
-  A customizable desktop workspace for your projects, AI subscriptions and API keys.<br>
-  Built on <a href="https://github.com/anomalyco/opencode-rune">OpenCode (Rune)</a>.
+  <strong>(over)Tuned to how you work.</strong><br>
+  One workspace to manage your AI agents without being tied to a single project, interface, or provider.
 </p>
 
 <p align="center">
-  The first <strong>macOS</strong> and <strong>Windows</strong> builds will be available on
-  <a href="https://github.com/dankuomu/opencode-overtune/releases">GitHub Releases</a>.<br>
   <a href="#run-from-source">Run from source</a> · <a href="#quick-start">Quick start</a> · <a href="#architecture">Architecture</a> · <a href="#updates">Updates</a>
 </p>
 
-## Which agent is waiting for me?
+<p align="center">
+  Built on <a href="https://github.com/anomalyco/opencode-rune">OpenCode (Rune)</a>. Currently available from source.
+</p>
 
-One agent is reviewing a pull request while another needs permission to run a command in a different project. With a dozen chats open, finding the one that's blocked can take longer than answering it.
+![Overtune workspace with a coordinator, a child session and status dots across six projects](docs/assets/overtune-workspace.png)
+
+## Work across projects
+
+**Which agent is waiting for me?** One agent is reviewing a pull request while another needs permission to run a command in a different project. With a dozen chats open, finding the one that's blocked can take longer than answering it.
 
 Choose **Preferences → Interface layout → Overtune** to group conversations by project. Each session has its own status, including subagents. Open the chat that needs you and leave the others running.
 
-## Why should my workspace follow my folder structure?
+## Tune your workspace
 
-A release might span the API, the web app and the docs. Switch from **Projects** to **Tags** to group those chats under one release without moving any files. When you need room for a preview, collapse the sidebar. Each session keeps a clickable status dot.
+**Why should my workspace follow my folder structure?** A release might span the API, the web app and the docs. Switch from **Projects** to **Tags** to group those chats under one release without moving any files. When you need room for a preview, collapse the sidebar. Each session keeps a clickable status dot.
 
-Review a prototype beside the chat in **Artifacts**. Select the button you want to change and leave a private note. Choose **Add to chat for discussion** when you want the agent to see it.
+Review a prototype beside the chat in **Artifacts**. For example, open a color mixer and drag the slider to try a different blend. Select a control to leave a private note, then choose **Add to chat for discussion** when you want the agent to see it.
 
-## I already pay for several models. Why keep switching apps?
+<p align="center">
+  <img src="docs/assets/overtune-artifact.png" width="460" alt="An interactive color mixer in the Artifacts panel with two swatches, a blend slider and a generated palette">
+</p>
 
-Use OpenRouter alongside your OpenAI, Claude and Google Antigravity subscriptions. Add your own API keys for other providers. When you hit a limit, pick another model in the same conversation instead of copying the thread into a new app.
+## Choose your providers
 
-With the optional **Daily Usage** plugin, check estimated spending and remaining quotas in one place for providers that report them.
+Switch models in the same conversation when you reach a limit. OpenCode keeps the thread, so you can continue with another provider without copying messages between apps.
+
+Connect the subscriptions and API keys your OpenCode server supports. The optional **Daily Usage** plugin shows estimated spending and remaining quotas for providers that report them.
 
 ## Run from source
 
