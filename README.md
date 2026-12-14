@@ -17,13 +17,17 @@
   Built on <a href="https://github.com/anomalyco/opencode-rune">OpenCode (Rune)</a>. Currently available from source.
 </p>
 
-![Overtune workspace with a coordinator, a child session and status dots across six projects](docs/assets/overtune-workspace.png)
+![Overtune start screen with project folders on the left and connections for OpenAI, Claude, API keys and OpenAI-compatible servers](docs/assets/overtune-start.png)
+
+<p align="center"><em>Development preview: connect a subscription or point Overtune at a local OpenAI-compatible server.</em></p>
 
 ## Work across projects
 
 **Which agent is waiting for me?** One agent is reviewing a pull request while another needs permission to run a command in a different project. With a dozen chats open, finding the one that's blocked can take longer than answering it.
 
 Choose **Preferences → Interface layout → Overtune** to group conversations by project. Each session has its own status, including subagents. Open the chat that needs you and leave the others running.
+
+![Overtune workspace with a coordinator, a child session and status dots across six projects](docs/assets/overtune-workspace.png)
 
 ## Tune your workspace
 
