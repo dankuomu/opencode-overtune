@@ -21,3 +21,15 @@ scope = "global"
 [[stores]]
 name = "artifactNotes"
 scope = "global"
+
+[[stores]]
+name = "artifactVersions"
+scope = "global"
+
+[[stores]]
+name = "artifactRequests"
+scope = "global"
+
+[[stores]]
+name = "artifactProposals"
+scope = "global"

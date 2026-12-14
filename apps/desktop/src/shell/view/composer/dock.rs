@@ -272,7 +272,7 @@ pub(in crate::shell::view) struct ComposerDockStamp {
 
 /// Complete visual input hash for `"composer-body"` (`composer(s, p)`), covering every visible
 /// per-session and global dependency without reading `&*s.route` directly inside the region.
-fn composer_body_hash(s: &App, p: &Pal, pending_stamp: u64) -> u64 {
+fn composer_body_hash(s: &App, p: &Pal, pending_stamp: u64, composer_surfaces_ver: u64) -> u64 {
     let route = rune::Tracked::untracked(&s.route);
     let (is_session_route, session_id) = match route {
         Route::Session { id, .. } => (true, Some(id.as_str())),
@@ -329,6 +329,7 @@ fn composer_body_hash(s: &App, p: &Pal, pending_stamp: u64) -> u64 {
             composer_edit_stamp(s),
             composer_launch_token(s),
             composer_attachments_stamp(s, session_id),
+            composer_surfaces_ver,
             ghost_ver,
             ghost_active,
         ),
@@ -399,7 +400,7 @@ pub(in crate::shell::view) fn composer_dock_hash(
         .flatten();
     let pending_stamp = pending_requests_stamp(s);
     let body_hash = (!is_child && !missing && !free_limited)
-        .then(|| composer_body_hash(s, p, pending_stamp));
+        .then(|| composer_body_hash(s, p, pending_stamp, composer_surfaces_ver));
     // `composer_body_hash` already reads and hashes `selected.model`, `presets`, and
     // `model_badge_stamp_for`, so skip the duplicate `selected_model_badge` lookup when present.
     let selected_badge = (!is_child && body_hash.is_none()).then(|| selected_model_badge(s));

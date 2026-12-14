@@ -294,6 +294,17 @@ impl svc_bindings::layout::Service for LayoutHost {
         Ok(())
     }
 
+    fn scroll_to_row(&self, _ctx: &mut HostCtx<'_>, list_key: String, row_key: String) -> JsResult<()> {
+        let scope = format!("{}:{list_key}", self.0);
+        with_app("Layout.ScrollToRow", |app| {
+            app.later(Box::new(move |_: &mut App, tx: &mut rune::Tx| {
+                tx.animated();
+                tx.scroll_center_in(scope, row_key);
+            }));
+            Ok(())
+        })
+    }
+
     fn open_settings(&self, _ctx: &mut HostCtx<'_>, page_id: Option<String>) -> JsResult<()> {
         self.ask(Request::OpenSettings(page_id))
     }

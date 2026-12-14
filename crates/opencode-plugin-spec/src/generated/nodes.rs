@@ -420,6 +420,7 @@ pub static UI_FLYOUT_ROW_PROPS: PropsSpec = PropsSpec::new("UiFlyoutRowProps", S
 
 /// `UiFrameProps`.
 pub static UI_FRAME_PROPS: PropsSpec = PropsSpec::new("UiFrameProps", Some(&UI_BOX_PROPS), &[
+    PropSpec::new("stickyHeaders", PropType::List("number"), false),
     PropSpec::new("helpDelay", PropType::Number, false),
     PropSpec::new("direction", PropType::Enum("UiDirection"), false),
     PropSpec::new("borderSides", PropType::List("number"), false),

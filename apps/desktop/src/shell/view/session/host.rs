@@ -541,6 +541,35 @@ impl session_view::TimelineHost for App {
     fn turn_tail_extra_version(&self, session: &str) -> u64 {
         state::turn_tail_extra_version(self, session)
     }
+    fn reply_action(&self, p: &palette::Pal, t: &Transcript, reply: usize) -> Option<rune::El> {
+        use opencode_ui::focus::FocusExt as _;
+        use session_view::working::{COPY, COPY_GLYPH};
+
+        if self.tab_layout() != crate::layout_state::TabLayout::Overtune
+            || t.last_text_part()?.0 != reply || t.next_turn_boundary_from(reply + 1).is_some()
+            || self.is_session_live(&t.session) || self.session_revert(&t.session).is_some()
+            || self.session_untracked(&t.session)?.parent.is_some()
+        {
+            return None;
+        }
+        let session = t.session.clone();
+        let message = t.messages[reply].id().to_owned();
+        let label = opencode_i18n::t!("command.session.fork");
+        // В Overtune полный форк из packages/app/src/session/fork.ts доступен рядом с Copy.
+        Some(rune::row().key("fork-reply").role("button").label_static(label).help(label).help_above()
+            .size(COPY, COPY).center().radius(4.0).focus_inset(p).hover(p.hover).press(p.pressed)
+            .child(rune::icon(&rune_theme_opencode::icons::FORK, COPY_GLYPH).color(p.icon_muted))
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                if s.active_session_id() != Some(session.as_str()) || s.subtree_busy(&session)
+                    || s.session_untracked(&session).is_none_or(|info| info.revert().is_some()) || !s.can_fork_session() {
+                    return;
+                }
+                let Some(t) = s.transcripts.get(session.as_str()) else { return };
+                if t.last_text_part().is_some_and(|(i, _)| t.messages[i].id() == message && t.next_turn_boundary_from(i + 1).is_none()) {
+                    crate::fork::fork_target(s, &session, crate::fork::machine::Target::Full, tx);
+                }
+            }))
+    }
     fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
         plugin_host::message_footer_slots(self, p, info)
     }

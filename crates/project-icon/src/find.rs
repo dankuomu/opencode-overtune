@@ -416,6 +416,63 @@ fn percent(s: &str) -> Vec<u8> {
     out
 }
 
+/// Метка редактора Overtune идёт перед самим SVG. Для ключа кеша нужен только заголовок.
+pub(crate) struct Avatar {
+    pub index: usize,
+    pub letters: Option<String>,
+}
+
+pub(crate) fn avatar_variant(url: &str) -> Option<Avatar> {
+    let encoded = url.strip_prefix("data:image/svg+xml;base64,")?;
+    if !encoded.starts_with("PCEtLW92ZXJ0dW5l") {
+        return None;
+    }
+    let bytes = base64(encoded.get(..96)?)?;
+    let header = std::str::from_utf8(&bytes).ok()?.strip_prefix("<!--overtune:")?.split_once("-->")?.0;
+    let mut fields = header.split(':');
+    let mode = fields.next()?;
+    fields.next()?;
+    let index = fields.next()?.parse().ok()?;
+    if !matches!(fields.next()?, "none" | "soft" | "solid") {
+        return None;
+    }
+    let letters = match mode {
+        "icons" => None,
+        "letters" => {
+            let mut text = String::new();
+            for (i, code) in fields.next()?.split('.').enumerate() {
+                let c = char::from_u32(code.parse().ok()?)?;
+                if !c.is_alphanumeric() || i >= 3 {
+                    return None;
+                }
+                text.push(c);
+            }
+            Some(text)
+        }
+        _ => return None,
+    };
+    (index < 9).then_some(Avatar { index, letters })
+}
+
+/// В старых SVG плитка могла быть полупрозрачной или отсутствовать.
+pub(crate) fn tint_avatar(bytes: &mut Vec<u8>, (fill, ink): (rune::Color, rune::Color)) {
+    let Some(svg) = std::str::from_utf8(bytes).ok() else { return };
+    let Some((_, body)) = svg.split_once(r#"viewBox="0 0 24 24">"#) else { return };
+    let start = svg.len() - body.len();
+    let Some(group) = body.find(r#"<g fill="none" stroke="#) else { return };
+    let tile = format!(r#"<rect width="24" height="24" rx="5" fill="{}"/>"#, &fill.hex()[..7]);
+    bytes.splice(start..start + group, tile.bytes());
+    for (attr, color) in [("stroke=\"#", ink), ("color=\"#", ink)] {
+        let Some(start) = bytes.windows(attr.len()).position(|s| s == attr.as_bytes()) else { continue };
+        let offset = start + attr.len();
+        if let Some(rgb) = bytes.get_mut(offset..offset + 6)
+            && rgb.iter().all(u8::is_ascii_hexdigit)
+        {
+            rgb.copy_from_slice(&color.hex().as_bytes()[1..7]);
+        }
+    }
+}
+
 fn base64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);

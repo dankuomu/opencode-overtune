@@ -31,6 +31,10 @@ use {
 #[cfg(not(target_arch = "wasm32"))]
 mod artifacts;
 #[cfg(not(target_arch = "wasm32"))]
+mod slides;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod covers;
+#[cfg(not(target_arch = "wasm32"))]
 mod chrome;
 mod composer;
 pub use composer::composer;
@@ -96,7 +100,8 @@ fn has_tab(app: &App, id: u64) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn visible_tabs(app: &App, include_find: bool) -> impl Iterator<Item = &browser_pane::BrowserTab> {
     app.workspace_panes.browser.host.tabs().iter().filter(move |t| {
-        !super::embeds::is_embed_tab(app, t.id)
+        !app.workspace_panes.browser.cover.as_ref().is_some_and(|job| job.tab == t.id)
+            && !super::embeds::is_embed_tab(app, t.id)
             && (include_find || scope::tab_visible_to_third_party(app, t.id))
     })
 }
@@ -273,6 +278,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     });
     if vmx.half.is_builtin("browser") {
         artifacts::register(ctx, obj)?;
+        covers::register(ctx, obj)?;
     }
     chrome::service_methods(ctx, obj)?;
     history::service_methods(ctx, obj)?;
@@ -664,12 +670,14 @@ fn sync_browser_hovered_cursor(app: &App, tx: &mut Tx) {
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let now = Instant::now();
     let now_clock = tx.clock();
-    if crate::surfaces::browser::poll_fast::is_browser_poll_quiet(app, now, now_clock) {
+    if rune::Tracked::untracked(&app.workspace_panes.browser).cover.is_none()
+        && crate::surfaces::browser::poll_fast::is_browser_poll_quiet(app, now, now_clock) {
         sync_browser_hovered_cursor(app, tx);
         return false;
     }
     let (mut changed, connected, ready) = app.poll_browser_at(now);
     changed |= devtools::poll_pending(app, now, connected);
+    changed |= covers::poll(app, now);
     let (prompts_changed, prompts_wake) = crate::surfaces::browser::prompts::poll(app, tx, now, ready);
     changed |= prompts_changed
         | crate::surfaces::browser::context_menu::poll(app, tx)
@@ -679,6 +687,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
     let earliest = [
         prompts_wake,
+        browser.cover.as_ref().map(|job| job.wake),
         browser.host.filter_gate_deadline(),
         browser.devtools.values().map(|p| p.deadline).min(),
         app.cookie_jobs_deadline(),
@@ -702,16 +711,8 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     if app.workspace_panes.browser.host.has_picked() {
         let picks: Vec<_> = app.workspace_panes.browser.host.drain_picked_elements().collect();
         for pick in picks {
-            let artifact = app.tab_layout() == crate::layout_state::TabLayout::Overtune
-                && app.plugins.list.iter().any(|plugin| plugin.half.is_builtin("browser"))
-                && app.workspace_panes.browser.host.tab(pick.tab_id)
-                    .is_some_and(|tab| matches!(tab.preview, Some(browser_pane::PreviewKindTag::Artifact)));
-            if artifact {
-                app.workspace_panes.browser.host.highlight_node(pick.tab_id, None);
-            } else {
-                app.open_browser_element_comment(pick.clone());
-            }
-            let third_party_ok = !artifact && scope::tab_visible_to_third_party(app, pick.tab_id);
+            app.open_browser_element_comment(pick.clone());
+            let third_party_ok = scope::tab_visible_to_third_party(app, pick.tab_id);
             let payload = map([
                 ("tabId", Data::String(pick.tab_id.to_string())),
                 ("ref", Data::String(pick.eref)),

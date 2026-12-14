@@ -28,6 +28,7 @@ pub const HALVES: &[spec::Half] = &[spec::Half::Window, spec::Half::App];
 pub const SIGNALS: &[&str] = &["Changed", "RoutedChanged"];
 pub const KEY_GET: Key = Key::new("Get");
 pub const KEY_LIST: Key = Key::new("List");
+pub const KEY_CATALOG_VERSION: Key = Key::new("CatalogVersion");
 pub const KEY_ROUTED: Key = Key::new("Routed");
 pub const KEY_OPEN: Key = Key::new("Open");
 
@@ -37,6 +38,8 @@ pub trait Service: 'static {
     fn get(&self, ctx: &mut HostCtx<'_>, session_id: String, server: Option<String>) -> JsResult<Encoded<Option<spec::Session>>>;
     /// Known sessions, optionally filtered by server (`*` for all connected servers) and directory.
     fn list(&self, ctx: &mut HostCtx<'_>, options: Option<spec::SessionListOptions>) -> JsResult<Encoded<Vec<spec::Session>>>;
+    /// Reactive stamp for active session catalog membership, server switches and peer snapshots. Pair with Sessions.Changed for active session metadata and status updates.
+    fn catalog_version(&self, ctx: &mut HostCtx<'_>) -> JsResult<f64>;
     /// The session this window shows. Always `null | undefined` in the app half.
     fn routed(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Option<spec::Session>>>;
     /// The sessions of open tabs.
@@ -58,8 +61,12 @@ pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, s
         Ok(svc_1.list(ctx, p0)?.into_val(ctx))
     });
     let svc_2 = Rc::clone(&svc);
+    method(ctx, obj, KEY_CATALOG_VERSION.as_str(), move |ctx, _args| {
+        Ok(svc_2.catalog_version(ctx)?.encode_val(ctx))
+    });
+    let svc_3 = Rc::clone(&svc);
     method(ctx, obj, KEY_ROUTED.as_str(), move |ctx, _args| {
-        Ok(svc_2.routed(ctx)?.into_val(ctx))
+        Ok(svc_3.routed(ctx)?.into_val(ctx))
     });
     method(ctx, obj, KEY_OPEN.as_str(), move |ctx, _args| {
         Ok(svc.open(ctx)?.into_val(ctx))

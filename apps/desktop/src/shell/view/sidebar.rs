@@ -143,29 +143,9 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
     if !s.shows_sidebar() {
         return aside.w(GAP_ROOM).clip_soft(0.0);
     }
-    if compact(s) {
-        let chrome = chrome();
-        let top = chrome.top();
-        let header = if chrome.sidebar_header() { 48.0 } else { 6.0 };
-        return aside.w(RAIL_W + GAP_ROOM).clip_soft(0.0).child(
-            col()
-                .key("project-rail")
-                .pin(Some(8.0), Some(top), None, Some(8.0))
-                .w(RAIL_W - 8.0)
-                .pt(header)
-                .pb(8.0)
-                .radius(10.0)
-                .fill(p.bg_base)
-                .elevate(p.raised)
-                .child(sidebar_actions(s, p, true))
-                .child(col().key("rail-tree").grow(1.0).shrink().min_h(0.0).w_full()
-                    .on_hover_change(rail_hover)
-                    .children(crate::plugin_host::sidebar_replace_slot(s, p, Some(RAIL_W - 8.0))))
-                .children(crate::plugin_host::sidebar_items(s, p).map(|items| items.px(10.0))),
-        );
-    }
+    let rail = compact(s);
     let dragging = matches!(*s.gestures.sidebar_drag, Resize::Dragging(_));
-    let (w, open, peek) = (effective_w(s), *s.sidebar_open, s.peek_state());
+    let (w, open, peek) = (if rail { RAIL_W } else { effective_w(s) }, *s.sidebar_open || rail, s.peek_state());
     let peek_shown = peek.shown();
     let reduced = *s.appearance_state.reduced_motion;
     // Past the window's start: closed, or a peek sliding away. Under Reduce Motion a peek fades
@@ -227,6 +207,9 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
         }))
         .child(body)
         .child(dim);
+    if !peek_shown && s.tab_layout() == crate::layout_state::TabLayout::Overtune {
+        inner = inner.motion(SIDEBAR_SPRING).transition(rune::Transition::none());
+    }
     // Lifted off the panel along its end edge while peeking; omit the shadows while docked
     // (`lift == 0.0`) so `VisualRare::shadows` stays unallocated across docked toggles while
     // Rune's staying/retreating shadow tracks fade them in on peek and out on leave/dock.
@@ -377,8 +360,22 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
 /// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
 /// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
 fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
-    let inputs = (region_inputs(s, p), peek_shown);
+    let inputs = (region_inputs(s, p), peek_shown, compact(s));
     rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
+}
+
+/// settingsButton из packages/app/src/shell/titlebar/titlebar.tsx.
+fn settings_action(p: &Pal, icons_only: bool, settings_open: bool) -> El {
+    action_row(p, icons_only, "sidebar-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), crate::keymap::Bind::Settings.keycaps(), settings_open)
+        .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx))
+}
+
+fn overtune_footer(s: &App, p: &Pal, compact: bool) -> El {
+    let items = crate::plugin_host::sidebar_items(s, p)
+        .map(|items| if compact { items.px(10.0) } else { items.pl(5.0).pr(8.0).items_end() });
+    let settings = row().w_full().pl(if compact { 4.0 } else { 5.0 }).pr(if compact { 4.0 } else { 0.0 })
+        .child(settings_action(p, compact, s.settings_open()));
+    col().key("overtune-footer").w_full().gap(4.0).children(items).child(settings)
 }
 
 /// Кнопки из packages/app/src/shell/titlebar/titlebar.tsx в обоих режимах панели.
@@ -401,7 +398,8 @@ fn sidebar_actions(s: &App, p: &Pal, icons_only: bool) -> El {
         col()
             .key("sidebar-actions")
             .w_full()
-            .px(if icons_only { 4.0 } else { 0.0 })
+            .pl(if icons_only { 4.0 } else if overtune { 5.0 } else { 0.0 })
+            .pr(if icons_only { 4.0 } else { 0.0 })
             .gap(3.0)
             .children(actions(p, icons_only, home, automations_open, settings_open, (nav_proto, proj_nav, overtune)))
     })
@@ -411,10 +409,11 @@ fn sidebar_actions(s: &App, p: &Pal, icons_only: bool) -> El {
 /// share it, Home, Search sessions and New session, then the tabs (or the inbox).
 fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash::Hash) -> El {
     let chrome = chrome();
+    let rail = compact(s);
     let replacement = (s.tab_layout() == crate::layout_state::TabLayout::Overtune)
-        .then(|| crate::plugin_host::sidebar_replace_slot(s, p, None)).flatten();
+        .then(|| crate::plugin_host::sidebar_replace_slot(s, p, rail.then_some(RAIL_W - 8.0))).flatten();
     let show_actions = replacement.is_some() || s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions;
-    let actions_el = show_actions.then(|| sidebar_actions(s, p, false));
+    let actions_el = show_actions.then(|| sidebar_actions(s, p, rail));
     let header_slots = crate::plugin_host::sidebar_header_slots(s, p);
     let has_native_header = chrome.sidebar_header();
     let header_standalone = !has_native_header && !header_slots.is_empty();
@@ -425,12 +424,15 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         .grow(1.0)
         .min_h(0.0)
         .pt(top)
-        .pl(INSET_START)
-        .pr(if peek_shown { INSET_END + GAP_ROOM } else { INSET_END })
+        .pl(if rail { 8.0 } else { INSET_START })
+        .pr(if rail { 0.0 } else if peek_shown { INSET_END + GAP_ROOM } else { INSET_END })
         .pb(if !peek_shown && replacement.is_some() { 14.0 } else { 10.0 })
         // Shares the session header's 48px centre line with the traffic lights; drags the window.
         // A titlebar row above holds the toggle instead (`titlebar.tsx` on Windows).
-        .children(has_native_header.then(|| native_header(s, p, chrome.lights_end, header_slots_iter.take().unwrap_or_default())))
+        .children(has_native_header.then(|| {
+            if rail { el().key("sidebar-header").h(50.0).w_full().window_drag() }
+            else { native_header(s, p, chrome.lights_end, header_slots_iter.take().unwrap_or_default()) }
+        }))
         .children(header_standalone.then(|| {
             row()
                 .key("plugin-sidebar-header")
@@ -443,9 +445,9 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         }))
         .children(actions_el);
     if let Some(tree) = replacement {
-        return sidebar
-            .child(col().key("sidebar-replacement").w_full().grow(1.0).shrink().min_h(0.0).child(tree))
-            .children(crate::plugin_host::sidebar_items(s, p));
+        let list = col().key("sidebar-replacement").w_full().grow(1.0).shrink().min_h(0.0).child(tree);
+        let list = if rail { list.on_hover_change(rail_hover) } else { list };
+        return sidebar.child(list).child(overtune_footer(s, p, rail));
     }
     sidebar
         .children({
@@ -463,7 +465,11 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
             col().key("sidebar-list").w_full().grow(1.0).shrink().min_h(0.0).child(list(s, p))
         }))
         .children(selection::bar(s, p))
-        .children(crate::plugin_host::sidebar_items(s, p))
+        .children(if s.tab_layout() == crate::layout_state::TabLayout::Overtune {
+            Some(overtune_footer(s, p, false))
+        } else {
+            crate::plugin_host::sidebar_items(s, p)
+        })
 }
 
 /// Native sidebar header row (macOS/Linux side tabs), isolated in its own `"sidebar-header"`
@@ -512,10 +518,7 @@ fn actions(p: &Pal, icons_only: bool, home: bool, automations_open: bool, settin
                 s.open_session_search(tx)
             })
     };
-    let settings = || {
-        action_row(p, icons_only, "sidebar-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), crate::keymap::Bind::Settings.keycaps(), settings_open)
-            .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx))
-    };
+    let settings = || settings_action(p, icons_only, settings_open);
     // No active count on the Automations sidebar item (`packages/app/src/shell/titlebar/titlebar.tsx:535`, `opencode#67187`).
     let automations = || {
         action_row(p, icons_only, "vertical-tabs-automations", &crate::automations::CLOCK, t!("automations.title"), vec![], automations_open)
@@ -524,9 +527,7 @@ fn actions(p: &Pal, icons_only: bool, home: bool, automations_open: bool, settin
     };
     let mut out = Vec::with_capacity(if overtune { 5 } else { 4 });
     if overtune {
-        if nav_proto || !proj_nav {
-            out.push(home_row());
-        }
+        // В отличие от packages/desktop/apps/desktop/src/shell/view/sidebar.rs, Home и настройки доступны через меню и сочетания клавиш.
         if !nav_proto {
             out.push(search());
         }
@@ -537,9 +538,14 @@ fn actions(p: &Pal, icons_only: bool, home: bool, automations_open: bool, settin
                 crate::plugin_host::run_command(s, "browser.artifacts", tx);
             }));
         out.push(new());
-        if nav_proto || proj_nav {
-            out.push(settings());
-        }
+        // Overtune: в отличие от packages/tui/src/routes/session/sidebar.tsx, архив доступен в обеих ширинах панели.
+        let archive = if opencode_i18n::locale().tag().starts_with("en") {
+            t!("common.archive")
+        } else {
+            t!("sidebar.inbox.section.archived")
+        };
+        out.push(action_row(p, icons_only, "overtune-archive", &ic::ARCHIVE, archive, vec![], false)
+            .on_press(|s: &mut App, tx: &mut Tx| s.open_archived_search(tx)));
     } else if nav_proto {
         out.push(new());
         out.push(home_row());

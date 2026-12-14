@@ -3,6 +3,8 @@
 //! returns a native JS `Promise` settled when the worker finishes.
 
 mod http;
+#[cfg(not(target_arch = "wasm32"))]
+mod models;
 mod response;
 
 use std::rc::Rc;
@@ -61,6 +63,10 @@ pub(super) fn attach_server_asyncs(
 ) -> JsResult<()> {
     let app_half = vmx.half.kind == Kind::App;
     let is_builtin_goal = !app_half && vmx.half.is_builtin("goal");
+    #[cfg(not(target_arch = "wasm32"))]
+    if !app_half && vmx.half.is_builtin("overtune-models-setup") {
+        models::register(ctx, obj)?;
+    }
     async_method(ctx, obj, server_binding::KEY_REQUEST_ASYNC.as_str(), move |ctx, args, done| {
         request(ctx, args, done, app_half, is_builtin_goal)
     })

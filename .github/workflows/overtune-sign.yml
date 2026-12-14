@@ -40,6 +40,11 @@ jobs:
       OPENCODE_RUNE_BUNDLE_ID: ${{ github.event_name == 'push' && 'io.github.dankuomu.overtune.nightly' || 'io.github.dankuomu.overtune' }}
       OPENCODE_RUNE_URL_SCHEME: ${{ github.event_name == 'push' && 'overtune-nightly' || 'overtune' }}
     steps:
+      - &stable-sequence
+        name: Continue Stable after local build 14
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: echo "OVERTUNE_SEQUENCE=$((GITHUB_RUN_NUMBER + 14))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -74,6 +79,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - *stable-sequence
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

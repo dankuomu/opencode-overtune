@@ -274,7 +274,7 @@ impl ServiceName {
     /// Its methods, signals and fields, by name.
     pub fn members(self) -> &'static [&'static str] {
         match self {
-            Self::Sessions => &["Get", "List", "Routed", "Open", "Changed", "RoutedChanged"],
+            Self::Sessions => &["Get", "List", "CatalogVersion", "Routed", "Open", "Changed", "RoutedChanged"],
             Self::Models => &["Get", "List", "SetBadges", "SetGoUsage", "Changed"],
             Self::Server => &["RequestAsync", "Resource", "Invalidate", "OnEvent", "EncodeUri", "Version", "IsLocal", "IsLive", "CanWrite", "PairAsync", "RpcAsync", "Connected"],
             Self::Servers => &["List", "Current", "Health", "Connect", "Endpoint", "Changed"],
@@ -288,7 +288,7 @@ impl ServiceName {
             Self::Dialog => &["Open", "Close", "IsOpen", "AnyOpen", "ConfirmAsync", "AlertAsync", "PromptAsync", "SelectAsync"],
             Self::Tabs => &["List", "Open", "Focus", "Close", "Move", "Changed"],
             Self::Menu => &["OpenAsync"],
-            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "HidePanel", "PanelState", "SideWidth", "ResizeSide", "SetPanelCompact", "StoredPanels", "ScrollGet", "ScrollSet", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
+            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "HidePanel", "PanelState", "SideWidth", "ResizeSide", "SetPanelCompact", "StoredPanels", "ScrollGet", "ScrollSet", "ScrollToRow", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
             Self::Links => &["Open", "Exists"],
             Self::Commands => &["Run", "Keybind"],
             Self::Theme => &["Current", "IsDark", "Resolve", "Font", "Changed"],

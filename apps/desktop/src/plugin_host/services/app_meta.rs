@@ -477,7 +477,7 @@ fn load_all_local_options() -> BTreeMap<String, Value> {
 
 /// Strips `//` & `/* ... */` comments and trailing commas before `}` or `]` outside string literals.
 #[cfg(not(target_arch = "wasm32"))]
-fn strip_jsonc(input: &str) -> String {
+pub(crate) fn strip_jsonc(input: &str) -> String {
     let mut no_comments = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_str = false;

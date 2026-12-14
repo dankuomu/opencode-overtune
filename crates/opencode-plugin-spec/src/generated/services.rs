@@ -11,6 +11,7 @@ pub static SESSIONS_SERVICE: ServiceSpec = ServiceSpec {
     methods: &[
         MethodSpec { name: "Get", yields: false, halves: &[], params: &[ParamSpec { name: "sessionId", ty: "string", optional: false }, ParamSpec { name: "server", ty: "string", optional: true }], ret: "Session?" },
         MethodSpec { name: "List", yields: false, halves: &[], params: &[ParamSpec { name: "options", ty: "SessionListOptions", optional: true }], ret: "{ Session }" },
+        MethodSpec { name: "CatalogVersion", yields: false, halves: &[], params: &[], ret: "number" },
         MethodSpec { name: "Routed", yields: false, halves: &[], params: &[], ret: "Session?" },
         MethodSpec { name: "Open", yields: false, halves: &[], params: &[], ret: "{ Session }" },
     ],
@@ -221,6 +222,7 @@ pub static LAYOUT_SERVICE: ServiceSpec = ServiceSpec {
         MethodSpec { name: "StoredPanels", yields: false, halves: &[], params: &[ParamSpec { name: "sessionId", ty: "string", optional: true }], ret: "{ string }" },
         MethodSpec { name: "ScrollGet", yields: false, halves: &[], params: &[ParamSpec { name: "key", ty: "string", optional: false }], ret: "number?" },
         MethodSpec { name: "ScrollSet", yields: false, halves: &[], params: &[ParamSpec { name: "key", ty: "string", optional: false }, ParamSpec { name: "offset", ty: "number", optional: false }], ret: "()" },
+        MethodSpec { name: "ScrollToRow", yields: false, halves: &[], params: &[ParamSpec { name: "listKey", ty: "string", optional: false }, ParamSpec { name: "rowKey", ty: "string", optional: false }], ret: "()" },
         MethodSpec { name: "OpenSettings", yields: false, halves: &[], params: &[ParamSpec { name: "pageId", ty: "string", optional: true }], ret: "()" },
         MethodSpec { name: "NewDraft", yields: false, halves: &[], params: &[ParamSpec { name: "directory", ty: "string", optional: false }, ParamSpec { name: "prompt", ty: "string", optional: true }], ret: "()" },
         MethodSpec { name: "OpenDraft", yields: false, halves: &[], params: &[ParamSpec { name: "spec", ty: "DraftSpec", optional: false }], ret: "()" },

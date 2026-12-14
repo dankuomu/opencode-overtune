@@ -98,6 +98,24 @@ impl sessions_binding::Service for SessionsHost {
         })
     }
 
+    fn catalog_version(&self, _ctx: &mut HostCtx<'_>) -> JsResult<f64> {
+        with_app("Sessions.CatalogVersion", |app| {
+            cx::read(Dep::Sessions);
+            cx::read(Dep::Servers);
+            cx::read(Dep::AllSessions);
+            let active = crate::servers::runtime::active(app);
+            let mut h = std::hash::DefaultHasher::new();
+            (active, crate::session_cost::sessions_lineage_version(app)).hash(&mut h);
+            for server in crate::servers::runtime::listed() {
+                if !server.signed_out && server.key != *active {
+                    server.key.hash(&mut h);
+                    super::session_peer::peer_sessions_version(app, &server.key).hash(&mut h);
+                }
+            }
+            Ok((h.finish() >> 11) as f64)
+        })
+    }
+
     fn routed(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Option<spec::Session>>> {
         cx::read(Dep::Routed);
         with_app("Sessions.Routed", |app| match app.active_session_id().filter(|_| self.window) {
@@ -314,7 +332,7 @@ pub(super) fn session_version_with(
         cost.to_bits(),
         messages,
         err_status,
-        busy,
+        (busy, busy && !app.session_busy(id)),
         status,
         usage,
         last.map(|(a, _)| (&a.id, a.completed)),
@@ -470,6 +488,7 @@ fn build_session(app: &App, id: &str) -> Option<spec::Session> {
         directory: info.directory.clone(),
         title: info.title.to_string(),
         archived: Some(info.is_archived()),
+        waiting_for_subagents: Some(busy && !app.session_busy(id)),
         parent_id: info.parent.as_deref().map(str::to_owned),
         project_id: session_project_id(app, info).map(str::to_owned),
         agent: (!info.agent.is_empty()).then(|| info.agent.as_str().to_owned()),

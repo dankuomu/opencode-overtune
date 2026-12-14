@@ -201,7 +201,19 @@ fn frame<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
         let c = a.color("border").unwrap_or_else(|| p(a).border);
         out = out.border_sides([w(0), w(1), w(2), w(3)], c);
     }
-    out = out.children(std::mem::take(&mut a.children));
+    let mut children = std::mem::take(&mut a.children);
+    if let Some(Data::List(headers)) = a.data("stickyHeaders") {
+        let [list] = children.as_mut_slice() else {
+            return Err("stickyHeaders requires one inline virtualList".into());
+        };
+        let indices = headers.iter().filter_map(|value| match value {
+            Data::Integer(n) => usize::try_from(*n).ok(),
+            Data::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
+            _ => None,
+        });
+        *list = std::mem::replace(list, el()).virtual_sticky_headers(indices);
+    }
+    out = out.children(children);
     if a.flag("disabled") {
         out = out.disabled(true);
     } else {

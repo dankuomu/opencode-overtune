@@ -353,6 +353,13 @@ impl PreviewSpec {
 }
 
 impl BrowserHost {
+    /// Изолированное превью для миниатюры без переключения фокуса.
+    pub fn open_background_preview(&mut self, display_url: &str, spec: PreviewSpec) -> u64 {
+        let id = self.open_isolated_preview(display_url, spec, false, Some((800.0, 480.0)));
+        self.set_tab_unthrottled(id, true);
+        id
+    }
+
     /// Opens a new isolated preview tab (`local`, `remote`, or `artifact`).
     ///
     /// Fail-closed capability gating (`notes/review-rd281.md` §9):
@@ -361,9 +368,15 @@ impl BrowserHost {
     /// - When connected to an older engine (`Ready.preview == false`), NEVER falls back to `file://`;
     ///   refuses cleanly with `"browser.preview.unsupported"`.
     pub fn open_preview_tab(&mut self, display_url: &str, spec: PreviewSpec, agent_driven: bool) -> u64 {
+        self.open_isolated_preview(display_url, spec, agent_driven, None)
+    }
+
+    fn open_isolated_preview(
+        &mut self, display_url: &str, spec: PreviewSpec, agent_driven: bool, background_size: Option<(f32, f32)>,
+    ) -> u64 {
         rune::marks::mark("browser.tab.open");
         let (id, surface) = self.alloc_tab_surface(TabSurface::new());
-        let ((width_pt, height_pt), scale) = self.last_viewport;
+        let ((width_pt, height_pt), scale) = background_size.map_or(self.last_viewport, |size| (size, 1.0));
         self.clear_stale_fault_if_empty();
         let connected = self.is_connected();
         let ready = !matches!(self.caps, crate::machine::EngineCaps::Unknown);
@@ -399,7 +412,9 @@ impl BrowserHost {
         tab.residency = residency;
         self.tabs.push(tab);
         self.sync_has_tabs();
-        self.focused_tab = Some(id);
+        if background_size.is_none() {
+            self.focused_tab = Some(id);
+        }
 
         if can_send {
             if send_open {
@@ -409,7 +424,7 @@ impl BrowserHost {
                     width_pt,
                     height_pt,
                     scale,
-                    true,
+                    background_size.is_none(),
                     Vec::new(),
                     ctx_kind,
                     Some(spec),

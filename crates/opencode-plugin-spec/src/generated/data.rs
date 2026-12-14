@@ -221,6 +221,8 @@ pub struct Session {
     pub variant: Option<String>,
     /// A turn is running.
     pub busy: bool,
+    /// Only descendants are running; the session's own turn has settled.
+    pub waiting_for_subagents: Option<bool>,
     /// Changes whenever anything here does: put it in a memo's version.
     pub version: i64,
     /// Changes when its newest messages or its inbox's waiting input do, not as older ones are read or the reader scrolls: the version for a read of its newest messages.
@@ -254,7 +256,7 @@ pub struct Session {
     /// Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`.
     pub status: Option<SessionStatus>,
 }
-impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "archived", "projectId", "agent", "variant", "busy", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus", "status"], [], []);
+impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "archived", "projectId", "agent", "variant", "busy", "waitingForSubagents", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus", "status"], [], []);
 
 /// A model as the server's catalog names it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

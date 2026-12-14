@@ -39,6 +39,7 @@ pub const KEY_SET_PANEL_COMPACT: Key = Key::new("SetPanelCompact");
 pub const KEY_STORED_PANELS: Key = Key::new("StoredPanels");
 pub const KEY_SCROLL_GET: Key = Key::new("ScrollGet");
 pub const KEY_SCROLL_SET: Key = Key::new("ScrollSet");
+pub const KEY_SCROLL_TO_ROW: Key = Key::new("ScrollToRow");
 pub const KEY_OPEN_SETTINGS: Key = Key::new("OpenSettings");
 pub const KEY_NEW_DRAFT: Key = Key::new("NewDraft");
 pub const KEY_OPEN_DRAFT: Key = Key::new("OpenDraft");
@@ -76,6 +77,8 @@ pub trait Service: 'static {
     fn scroll_get(&self, ctx: &mut HostCtx<'_>, key: String) -> JsResult<Option<f64>>;
     /// Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts).
     fn scroll_set(&self, ctx: &mut HostCtx<'_>, key: String, offset: f64) -> JsResult<()>;
+    /// Smoothly centers a keyed virtual row in a list keyed `<plugin-id>:<listKey>`. Instant under reduced motion.
+    fn scroll_to_row(&self, ctx: &mut HostCtx<'_>, list_key: String, row_key: String) -> JsResult<()>;
     /// Opens Settings at one of this plugin's pages, or at the top.
     fn open_settings(&self, ctx: &mut HostCtx<'_>, page_id: Option<String>) -> JsResult<()>;
     /// Opens a new session's draft in a folder, with a prompt typed in.
@@ -166,53 +169,59 @@ pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, s
         Ok(svc_10.scroll_set(ctx, p0, p1)?.encode_val(ctx))
     });
     let svc_11 = Rc::clone(&svc);
-    method(ctx, obj, KEY_OPEN_SETTINGS.as_str(), move |ctx, args| {
-        let p0 = arg_opt_str(ctx, args, 0)?;
-        Ok(svc_11.open_settings(ctx, p0)?.encode_val(ctx))
+    method(ctx, obj, KEY_SCROLL_TO_ROW.as_str(), move |ctx, args| {
+        let p0 = arg_str(ctx, args, 0)?;
+        let p1 = arg_str(ctx, args, 1)?;
+        Ok(svc_11.scroll_to_row(ctx, p0, p1)?.encode_val(ctx))
     });
     let svc_12 = Rc::clone(&svc);
+    method(ctx, obj, KEY_OPEN_SETTINGS.as_str(), move |ctx, args| {
+        let p0 = arg_opt_str(ctx, args, 0)?;
+        Ok(svc_12.open_settings(ctx, p0)?.encode_val(ctx))
+    });
+    let svc_13 = Rc::clone(&svc);
     method(ctx, obj, KEY_NEW_DRAFT.as_str(), move |ctx, args| {
         let p0 = arg_str(ctx, args, 0)?;
         let p1 = arg_opt_str(ctx, args, 1)?;
-        Ok(svc_12.new_draft(ctx, p0, p1)?.encode_val(ctx))
-    });
-    let svc_13 = Rc::clone(&svc);
-    method(ctx, obj, KEY_OPEN_DRAFT.as_str(), move |ctx, args| {
-        let p0 = arg_decode::<spec::DraftSpec>(ctx, args, 0, "DraftSpec")?;
-        Ok(svc_13.open_draft(ctx, p0)?.encode_val(ctx))
+        Ok(svc_13.new_draft(ctx, p0, p1)?.encode_val(ctx))
     });
     let svc_14 = Rc::clone(&svc);
+    method(ctx, obj, KEY_OPEN_DRAFT.as_str(), move |ctx, args| {
+        let p0 = arg_decode::<spec::DraftSpec>(ctx, args, 0, "DraftSpec")?;
+        Ok(svc_14.open_draft(ctx, p0)?.encode_val(ctx))
+    });
+    let svc_15 = Rc::clone(&svc);
     method(ctx, obj, KEY_OPEN_PROJECT.as_str(), move |ctx, args| {
         let p0 = arg_str(ctx, args, 0)?;
         let p1 = arg_opt_str(ctx, args, 1)?;
-        Ok(svc_14.open_project(ctx, p0, p1)?.encode_val(ctx))
-    });
-    let svc_15 = Rc::clone(&svc);
-    method(ctx, obj, KEY_NARROW.as_str(), move |ctx, _args| {
-        Ok(svc_15.narrow(ctx)?.encode_val(ctx))
+        Ok(svc_15.open_project(ctx, p0, p1)?.encode_val(ctx))
     });
     let svc_16 = Rc::clone(&svc);
-    method(ctx, obj, KEY_PANEL_SIDEBAR.as_str(), move |ctx, _args| {
-        Ok(svc_16.panel_sidebar(ctx)?.into_val(ctx))
+    method(ctx, obj, KEY_NARROW.as_str(), move |ctx, _args| {
+        Ok(svc_16.narrow(ctx)?.encode_val(ctx))
     });
     let svc_17 = Rc::clone(&svc);
-    method(ctx, obj, KEY_TOGGLE_PANEL_SIDEBAR.as_str(), move |ctx, _args| {
-        Ok(svc_17.toggle_panel_sidebar(ctx)?.encode_val(ctx))
+    method(ctx, obj, KEY_PANEL_SIDEBAR.as_str(), move |ctx, _args| {
+        Ok(svc_17.panel_sidebar(ctx)?.into_val(ctx))
     });
     let svc_18 = Rc::clone(&svc);
+    method(ctx, obj, KEY_TOGGLE_PANEL_SIDEBAR.as_str(), move |ctx, _args| {
+        Ok(svc_18.toggle_panel_sidebar(ctx)?.encode_val(ctx))
+    });
+    let svc_19 = Rc::clone(&svc);
     method(ctx, obj, KEY_OPEN_DRAWER_VIEW.as_str(), move |ctx, args| {
         let p0 = arg_str(ctx, args, 0)?;
         let p1 = arg_opt_val(args, 1);
-        Ok(svc_18.open_drawer_view(ctx, p0, p1)?.encode_val(ctx))
-    });
-    let svc_19 = Rc::clone(&svc);
-    method(ctx, obj, KEY_REGION_OPEN.as_str(), move |ctx, args| {
-        let p0 = arg_opt_str(ctx, args, 0)?;
-        Ok(svc_19.region_open(ctx, p0)?.encode_val(ctx))
+        Ok(svc_19.open_drawer_view(ctx, p0, p1)?.encode_val(ctx))
     });
     let svc_20 = Rc::clone(&svc);
+    method(ctx, obj, KEY_REGION_OPEN.as_str(), move |ctx, args| {
+        let p0 = arg_opt_str(ctx, args, 0)?;
+        Ok(svc_20.region_open(ctx, p0)?.encode_val(ctx))
+    });
+    let svc_21 = Rc::clone(&svc);
     method(ctx, obj, KEY_REGION_FOCUSED.as_str(), move |ctx, _args| {
-        Ok(svc_20.region_focused(ctx)?.encode_val(ctx))
+        Ok(svc_21.region_focused(ctx)?.encode_val(ctx))
     });
     method(ctx, obj, KEY_FOCUS.as_str(), move |ctx, args| {
         let p0 = arg_str(ctx, args, 0)?;

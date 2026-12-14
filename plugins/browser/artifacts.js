@@ -16,14 +16,8 @@ function step(state, event) {
             return state.kind === "source" ? PREVIEW : { kind: "source", file: event.file };
         case "file":
             return { kind: "source", file: event.file };
-        case "closed":
-            return { kind: "closed" };
-        case "notes":
-            return state.kind === "notes" ? PREVIEW : { kind: "notes" };
-        case "edit":
-            return { kind: "edit", note: event.note };
-        case "saved":
-            return { kind: "notes" };
+        case "history":
+            return state.kind === "history" ? PREVIEW : { kind: "history" };
         case "preview":
             return PREVIEW;
         default:
@@ -54,9 +48,13 @@ module.exports.register = function (ctx, env) {
     const { Browser, Sessions, Server, Layout, I18n, Workspace, System, Toast, Store, refresh } = env;
     const t = key => I18n.T("artifacts." + key);
     const notes = Store.Value("artifactNotes", []);
+    const review = require("./artifact_review.js").register(ctx, env, { t, key_for, owns, open, hint, column, slide_for });
+    const cards = require("./artifact_gallery.js").create(ctx, env, { t });
     const search = ctx.CreateEditor("");
     const views = new Map();
+    const strip = Store.Value("slideStrip", "hidden");
     const opening = new Set();
+    let catalog;
     let gallery = { kind: "list" };
 
     function icon(key, name, onPress, pressed) {
@@ -76,8 +74,7 @@ module.exports.register = function (ctx, env) {
     }
 
     function resource(session, suffix) {
-        const path = ROOT + suffix + (suffix ? "?" : "?provider=local&sessionID=" + Server.EncodeUri(session.id) + "&")
-            + "location[directory]=" + Server.EncodeUri(session.directory);
+        const path = ROOT + suffix + "?location[directory]=" + Server.EncodeUri(session.directory);
         return Server.Resource(path, session.serverId, false, { server: session.serverId });
     }
 
@@ -103,7 +100,7 @@ module.exports.register = function (ctx, env) {
             try {
                 const current = owner(session.id);
                 if (!current || current.serverId !== session.serverId) return;
-                const tab = await Browser.OpenAsync({ sessionId: session.id, url: "artifact://" + item.id + "/" + item.entry.split("/").map(part => Server.EncodeUri(part)).join("/") });
+                const tab = await Browser.OpenAsync({ sessionId: session.id, url: address(item) });
                 if (!tab) Toast.Error(t("failed"));
             } catch (error) {
                 Toast.Error(t("failed"), String(error));
@@ -158,111 +155,27 @@ module.exports.register = function (ctx, env) {
                 source(session, gallery.id, gallery, event => { gallery = { ...gallery, file: event.file }; refresh(); }),
             ]);
         }
-        const res = resource(session, "");
-        const data = res.json && res.json.data;
-        const query = search.Text().trim().toLowerCase();
-        const rows = [];
-        if (Array.isArray(data)) {
-            for (const item of data) {
-                if (!owns(session, item) || typeof item.title !== "string" || !item.title.toLowerCase().includes(query)) continue;
-                rows.push(ui.row({ w: "full", gap: 4, align: "center" }, [
-                    ui.col({ grow: 1, minW: 0 }, [row(item.id, item.title, () => open(session, item), false)]),
-                    ui.iconButton({
-                        key: "source:" + item.id, icon: "code", label: t("source"), help: t("source"),
-                        variant: "ghost-muted", onPress: () => {
-                            gallery = { kind: "source", key: key_for(session, item.id), id: item.id };
-                            refresh();
-                        },
-                    }),
-                ]));
-            }
-        }
-        if (!rows.length) rows.push(hint(t(res.status === "loading" ? "loading" : Array.isArray(data) ? (query ? "noMatch" : "empty") : "error")));
         return ui.col({ w: "full", h: "full", minH: 0 }, [
             ui.row({ w: "full", px: 12, py: 8, align: "center", gap: 6 }, [
                 ui.field({ key: "artifact-search", editor: search, label: t("search"), placeholder: t("search"), clearable: true, grow: 1 }),
-                icon("refresh", "outline-rotate-clockwise", () => { Server.Invalidate(ROOT); refresh(); }),
+                icon("refresh", "outline-rotate-clockwise", () => { close_gallery(); Server.Invalidate(ROOT); refresh(); }),
             ]),
-            column("artifacts:" + session.id, rows),
+            library(view, session.serverId, session, props.width, props.height - 46),
         ]);
     }
 
-    function notes_panel(current, tab) {
-        const { key, state, change } = current;
-        const all = notes.Get().filter(note => note.owner === key);
-        const closed = state.kind === "closed";
-        const saved = all.filter(note => !!note.closed === closed);
-        const rows = [
-            ui.row({ w: "full", align: "center" }, [
-                title(t(closed ? "resolved" : "notes") + " · " + saved.length),
-                icon("note", "plus", () => change({ kind: "edit", note: { owner: key, id: System.RandomId(), target: "" } })),
-                icon("pick", "select-element", () => { change(PREVIEW); tab.Inspect(true); }, tab.Inspecting()),
-                icon("close", "close", () => change(PREVIEW)),
-            ]),
-            hint(t("local")),
-        ];
-        if (state.kind === "edit") {
-            rows.push(hint(state.note.target || t("page")));
-            rows.push(ui.field({ key: "artifact-note:" + state.note.id, editor: current.editor, keys: ["Escape"], label: t("note"), placeholder: t("note"), w: "full" }));
-            rows.push(icon("done", "check", current.save));
-        }
-        if (all.some(note => note.closed)) {
-            rows.push(row("note-filter", t(closed ? "notes" : "resolved"), () => change({ kind: closed ? "notes" : "closed" }), closed));
-        }
-        for (const note of saved) {
-            if (state.kind === "edit" && state.note.id === note.id) continue;
-            rows.push(ui.col({ w: "full", gap: 4, px: 8, py: 6, radius: 6, fill: "surface-1" }, [
-                ui.row({ w: "full", align: "center" }, [
-                    title(note.target || t("page")),
-                    ...(!closed ? [
-                        icon("edit", "edit", () => change({ kind: "edit", note })),
-                        icon("discuss", "comment", () => {
-                            const [server, sid, id] = JSON.parse(key);
-                            if (!Browser.StageArtifactQuestion(sid, server, id, note.target, note.text)) Toast.Error(t("failedStage"));
-                        }),
-                    ] : []),
-                    icon(closed ? "reopen" : "resolve", closed ? "outline-rotate-clockwise" : "check", () => {
-                        notes.Set(notes.Get().map(item => item.id === note.id ? { ...item, closed: !closed } : item));
-                        if (closed && saved.length === 1) change({ kind: "notes" });
-                        refresh();
-                    }),
-                ]),
-                ui.text(note.text, { wrap: true, selectable: true, size: 13 }),
-            ]));
-        }
-        return column("artifact-notes:" + tab.Id, rows);
+    function slide_for(key) {
+        for (const item of views.values()) if (item.key === key && item.deck) return item.deck.current();
     }
 
     function create_view(tab, key) {
-        const editor = ctx.CreateEditor("");
-        const current = { key, state: PREVIEW, editor, change, save };
-        function save() {
-            if (current.state.kind !== "edit") return;
-            const text = editor.Text().trim();
-            if (!text) return;
-            const note = current.state.note;
-            const next = notes.Get().filter(item => item.id !== note.id);
-            next.unshift({ ...note, text });
-            if (JSON.stringify(next).length > 128 * 1024) {
-                Toast.Error(t("limit"));
-                return;
-            }
-            notes.Set(next);
-            current.state = step(current.state, { kind: "saved" });
-            refresh();
-        }
-        function change(event) {
-            if (current.state.kind === "edit" && editor.Text().trim()) {
-                save();
-                if (current.state.kind === "edit") return;
-            }
+        views.get(tab.Id)?.deck?.close();
+        const comments = require("./artifact_comments.js").create(ctx, env, tab, key, { t, icon, notes, review });
+        const current = { key, state: PREVIEW, comments, change(event) {
+            comments.dismiss();
             current.state = step(current.state, event);
-            if (current.state.kind === "preview" && tab.Inspecting()) tab.Inspect(false);
-            if (current.state.kind === "edit") editor.SetText(current.state.note.text || "");
             refresh();
-        }
-        editor.Submitted.Connect(save);
-        editor.KeyPressed.Connect(key => { if (key === "Escape") change({ kind: "notes" }); });
+        } };
         views.set(tab.Id, current);
         return current;
     }
@@ -274,67 +187,149 @@ module.exports.register = function (ctx, env) {
         const key = key_for(session, id);
         let current = views.get(tab.Id);
         if (!current || current.key !== key) current = create_view(tab, key);
-        const { state, change } = current;
-        const bar = ui.row({ key: "artifact-toolbar", w: "full", px: 8, h: 42, gap: 4, align: "center" }, [
-            icon("title", "file-tree", () => Layout.OpenPanel("artifacts", { sessionId: session.id })),
-            title(tab.Title() || t("title")),
-            icon("refresh", "outline-rotate-clockwise", () => { Server.Invalidate(ROOT); tab.Reload(); }),
-            icon("source", "code", () => change({ kind: "source" }), state.kind === "source"),
-            icon("notes", "comment", () => change({ kind: "notes" }), state.kind === "notes" || state.kind === "closed" || state.kind === "edit"),
-        ]);
-        const body = [];
-        if (state.kind === "source") {
-            body.push(source(session, id, state, change));
-        } else {
-            const side = state.kind !== "preview";
-            if (!side || props.width >= 480) body.push(ui.browserSurface({ key: "browser-page", tab, grow: 1 }));
-            if (side) {
-                body.push(ui.col({ w: props.width >= 480 ? 248 : "full", h: "full", minH: 0, fill: "bg-base" }, [notes_panel(current, tab)]));
+        const { state, change, comments } = current;
+        if (tab.Loading()) {
+            current.deck?.close();
+            delete current.deck;
+        } else if (current.deck === undefined) {
+            const data = resource(session, "/" + id).json?.data;
+            if (data?.files && owns(session, data.info) && data.info.id === id) {
+                current.deck = require("./artifact_slides.js").create(ctx, env, tab, key, data, {
+                    t, comments, icon, strip, initial: review.initial_slide(key),
+                });
             }
         }
+        const deck = state.kind === "preview" ? current.deck : null;
+        const bar = ui.row({ key: "artifact-toolbar", w: "full", px: 8, h: 42, gap: 4, align: "center" }, [
+            deck ? deck.toggle_button() : icon("title", "file-tree", () => Layout.OpenPanel("artifacts", { sessionId: session.id })),
+            title(review.label(key, tab.Title() || t("title"))),
+            icon(review.has_proposal(key) ? "proposalReady" : "history", "branch", () => change({ kind: "history" }), state.kind === "history" || review.has_proposal(key)),
+            ...(!deck ? [icon("refresh", "outline-rotate-clockwise", () => { Server.Invalidate(ROOT); tab.Reload(); })] : []),
+            icon("source", "code", () => change({ kind: "source" }), state.kind === "source"),
+            ...(deck ? [deck.notes_button()] : []),
+            icon("notes", "comment", () => {
+                if (state.kind !== "preview") change(PREVIEW);
+                comments.toggle();
+            }, comments.active()),
+            ...(deck ? [deck.export_button()] : []),
+        ]);
+        if (deck) return deck.render(view, props, bar);
+        const body = [];
+        if (state.kind === "history") {
+            body.push(review.history(key, notes));
+        } else if (state.kind === "source") {
+            body.push(source(session, id, state, change));
+        } else {
+            body.push(ui.browserSurface({ key: "browser-page", tab, grow: 1 }));
+            body.push(...comments.overlays(props.width, Math.max(1, props.height - 42), view.reducedMotion));
+        }
         return ui.col({ key: "browser-pane", w: "full", h: "full", minW: 0, clip: true, fill: "bg-base" }, [
-            bar, ui.row({ w: "full", minH: 0, grow: 1 }, body),
+            bar, ui.row({ key: "artifact-canvas", w: "full", minH: 0, grow: 1, clip: true }, body),
         ]);
     }
 
     const Dialog = ctx.GetService("Dialog");
     const Servers = ctx.GetService("Servers");
     const Tabs = ctx.GetService("Tabs");
+    function address(item) {
+        return "artifact://" + item.id + "/" + item.entry.split("/").map(part => Server.EncodeUri(part)).join("/");
+    }
+
+    function close_gallery() {
+        catalog = null;
+        cards.reset();
+    }
+
+    function visit(session, item, home, show_source) {
+        const server = session.serverId;
+        if (Servers.Current() !== server) return;
+        close_gallery();
+        if (home) Dialog.Close();
+        const show = () => {
+            const active = owner(session.id);
+            if (!active || active.serverId !== server || !Browser.Overtune()) return;
+            if (show_source || !Browser.Available()) {
+                gallery = { kind: "source", key: key_for(active, item.id), id: item.id };
+                Layout.OpenPanel("artifacts", { sessionId: active.id });
+                refresh();
+            } else open(active, item);
+        };
+        if (owner(session.id)) return show();
+        const route = Sessions.RoutedChanged.Once(show);
+        if (!Tabs.Open({ sessionId: session.id, server })) {
+            route.Disconnect();
+            Toast.Error(t("failed"));
+        }
+    }
+
+    function project_paths(server, current) {
+        const version = Sessions.CatalogVersion();
+        if (catalog && catalog.version === version && catalog.server === server && catalog.sid === current?.id) {
+            return catalog.paths;
+        }
+        const projects = new Map();
+        for (const session of [current, ...Sessions.List({ server })]) {
+            if (!session || session.serverId !== server) continue;
+            const project = session.projectId || session.directory;
+            if (!projects.has(project)) projects.set(project, session.directory);
+        }
+        const paths = Array.from(projects.values(), directory =>
+            ROOT + "?provider=local&location[directory]=" + Server.EncodeUri(directory));
+        catalog = paths.reduce((size, path) => size + path.length, 0) <= 65536
+            ? { version, server, sid: current?.id, paths } : null;
+        return paths;
+    }
+
+    function library(view, server, current, width, height) {
+        const sessions = new Map();
+        if (current) sessions.set(current.id, current);
+        const items = new Map();
+        let loading = false;
+        let failed = false;
+        for (const path of project_paths(server, current)) {
+            const res = Server.Resource(path, server, false, { server });
+            const data = res.json && res.json.data;
+            if (res.status === "loading") loading = true;
+            if (!Array.isArray(data)) {
+                if (res.status !== "loading") failed = true;
+                continue;
+            }
+            for (const item of data) {
+                if (!item?.sessionID) continue;
+                if (!sessions.has(item.sessionID)) sessions.set(item.sessionID, Sessions.Get(item.sessionID, server));
+                const session = sessions.get(item.sessionID);
+                if (session && session.serverId === server && owns(session, item) && typeof item.title === "string") items.set(item.id, item);
+            }
+        }
+        const query = search.Text().trim().toLowerCase();
+        const rows = [];
+        for (const item of review.group_items(server, Array.from(items.values()))) {
+            const session = sessions.get(item.sessionID);
+            const key = key_for(session, item.id);
+            const label = review.label(key, item.title);
+            if (query && !(label + " " + session.title).toLowerCase().includes(query)) continue;
+            rows.push({
+                key, label, server, sid: session.id, chat: session.title, url: address(item),
+                updated: item.time.updated, current: session.id === current?.id,
+                open: () => visit(session, item, !current, false),
+                source: () => visit(session, item, !current, true),
+            });
+        }
+        if (!rows.length) {
+            cards.reset();
+            return hint(t(loading ? "loading" : failed ? "error" : query ? "noMatch" : "empty"));
+        }
+        return cards.grid(view, width, height, rows, current?.id, query, failed);
+    }
+
     ctx.AddDialog({
-        id: "artifacts", title: t("title"), size: "large",
-        render: () => {
+        id: "artifacts", title: t("title"), size: "large", onDismiss: close_gallery,
+        render: view => {
             const server = Servers.Current();
             if (!server) return hint(t("error"));
-            const res = Server.Resource(ROOT + "?provider=local", server, false, { server });
-            const items = res.json && res.json.data;
-            const query = search.Text().trim().toLowerCase();
-            const rows = [];
-            if (Array.isArray(items)) {
-                for (const item of items) {
-                    if (!item.sessionID || typeof item.title !== "string" || !item.title.toLowerCase().includes(query)) continue;
-                    const session = Sessions.Get(item.sessionID, server);
-                    if (!session || session.serverId !== server || !owns(session, item)) continue;
-                    rows.push(row("global:" + item.id, item.title + " · " + session.title, () => {
-                        if (Servers.Current() !== server) return;
-                        Dialog.Close();
-                        const route = Sessions.RoutedChanged.Once(() => {
-                            const active = owner(session.id);
-                            if (!active || active.serverId !== server || !Browser.Overtune()) return;
-                            if (!Browser.Available()) Layout.OpenPanel("artifacts", { sessionId: session.id });
-                            open(active, item);
-                        });
-                        if (!Tabs.Open({ sessionId: session.id, server })) {
-                            route.Disconnect();
-                            Toast.Error(t("failed"));
-                            return;
-                        }
-                    }, false));
-                }
-            }
-            if (!rows.length) rows.push(hint(t(res.status === "loading" ? "loading" : Array.isArray(items) ? (query ? "noMatch" : "empty") : "error")));
             return ui.col({ w: "full", h: "full", minH: 0, gap: 8, px: 12, py: 12 }, [
                 ui.field({ key: "all-artifacts-search", editor: search, label: t("search"), placeholder: t("search"), clearable: true, w: "full" }),
-                column("all-artifacts", rows),
+                library(view, server, null, 620, 510),
             ]);
         },
     });
@@ -351,43 +346,15 @@ module.exports.register = function (ctx, env) {
         },
     });
     search.Changed.Connect(refresh);
-    Browser.Picked.Connect(pick => {
-        const current = views.get(pick.tabId);
-        const tab = current && Browser.Get(pick.tabId);
-        const session = Sessions.Routed();
-        if (!tab || !session || !Browser.Overtune() || current.key !== key_for(session, artifact_id(tab))) return;
-        const note = { owner: current.key, id: System.RandomId(), target: pick.selector.slice(0, 256) };
-        current.change({ kind: "edit", note });
-        if (!/^node#[0-9]+$/.test(note.target)) return;
-        const url = tab.Url();
-        task.spawn(async () => {
-            try {
-                const reply = await Browser.ArtifactNodeAsync(tab.Id, Number(note.target.slice(5)));
-                const node = reply && reply.result && reply.result.node;
-                if (!node || !node.localName || current.state.note !== note || !tab.IsOpen() || tab.Url() !== url) return;
-                const attrs = node.attributes || [];
-                let target = node.localName;
-                for (let i = 0; i < attrs.length; i += 2) {
-                    if (attrs[i] === "id" && /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(attrs[i + 1])) {
-                        target += "#" + attrs[i + 1];
-                        break;
-                    }
-                }
-                current.state = step(current.state, { kind: "edit", note: { ...note, target: target.slice(0, 256) } });
-                refresh();
-            } catch (error) {
-                if (current.state.note === note && tab.IsOpen()) Toast.Error(t("failed"), String(error));
-            }
-        });
-    });
     ctx.AddPanel({
         id: "artifacts", title: t("title"), icon: "file-tree", order: 14, transient: true,
         enabled: sid => Browser.Overtune() && Sessions.Get(sid) != null,
-        render: render_gallery,
+        render: render_gallery, onClose: close_gallery,
     });
     return { preview, close(id) {
         const current = views.get(id);
-        if (current) current.save();
+        current?.deck?.close();
+        if (current) current.comments.dismiss();
         views.delete(id);
     } };
 };

@@ -105,6 +105,26 @@ string_enum! {
         AvatarBlue = "avatar-blue",
         /// A letter tile's fill, the eighth of eight.
         AvatarPurple = "avatar-purple",
+        /// The neutral project avatar fill.
+        AvatarGray = "avatar-gray",
+        /// The orange project avatar outline.
+        AvatarBorderOrange = "avatar-border-orange",
+        /// The yellow project avatar outline.
+        AvatarBorderYellow = "avatar-border-yellow",
+        /// The cyan project avatar outline.
+        AvatarBorderCyan = "avatar-border-cyan",
+        /// The green project avatar outline.
+        AvatarBorderGreen = "avatar-border-green",
+        /// The red project avatar outline.
+        AvatarBorderRed = "avatar-border-red",
+        /// The pink project avatar outline.
+        AvatarBorderPink = "avatar-border-pink",
+        /// The blue project avatar outline.
+        AvatarBorderBlue = "avatar-border-blue",
+        /// The purple project avatar outline.
+        AvatarBorderPurple = "avatar-border-purple",
+        /// The gray project avatar outline.
+        AvatarBorderGray = "avatar-border-gray",
         /// The letter on a tile.
         AvatarText = "avatar-text",
         /// The hairline inside a tile's edge.
@@ -127,7 +147,7 @@ impl SemanticToken {
     pub fn group(self) -> &'static str {
         match self {
             Self::Accent | Self::AccentHover | Self::AccentSubtle => "accent",
-            Self::AvatarOrange | Self::AvatarYellow | Self::AvatarCyan | Self::AvatarGreen | Self::AvatarRed | Self::AvatarPink | Self::AvatarBlue | Self::AvatarPurple | Self::AvatarText | Self::AvatarRing => "avatar",
+            Self::AvatarOrange | Self::AvatarYellow | Self::AvatarCyan | Self::AvatarGreen | Self::AvatarRed | Self::AvatarPink | Self::AvatarBlue | Self::AvatarPurple | Self::AvatarGray | Self::AvatarBorderOrange | Self::AvatarBorderYellow | Self::AvatarBorderCyan | Self::AvatarBorderGreen | Self::AvatarBorderRed | Self::AvatarBorderPink | Self::AvatarBorderBlue | Self::AvatarBorderPurple | Self::AvatarBorderGray | Self::AvatarText | Self::AvatarRing => "avatar",
             Self::BgBase | Self::BgWeak | Self::BgStrong => "background",
             Self::BorderStrong | Self::BorderBase | Self::BorderWeak | Self::BorderFocus => "border",
             Self::IconStrong | Self::IconBase | Self::IconWeak | Self::IconWeaker | Self::IconOnAccent => "icon",

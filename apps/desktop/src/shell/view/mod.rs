@@ -613,6 +613,19 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
     }
     // Without a titlebar row, the toggle rides the sidebar header's line (`sidebar-toggle.tsx`).
     if side_tabs && chrome().sidebar_header() {
+        let lights_end = chrome().lights_end.max(chrome().caption_w);
+        if cfg!(target_os = "macos") && sidebar::compact(s)
+            && let Some((x, y)) = mac_titlebar(chrome().layout, zoom, false).traffic_lights_origin()
+            && lights_end > x / zoom
+        {
+            let pad = (7.0 / zoom).min(8.0);
+            let radius = 7.0 / zoom + pad;
+            root = root.child(el().key("traffic-lights-plate")
+                .absolute(x / zoom - pad, y / zoom - pad)
+                .size(lights_end - x / zoom + 2.0 * pad, 2.0 * radius)
+                .radius(radius).fill(p.layer2).border(chrome().hairline, p.border)
+                .inert().a11y_hidden());
+        }
         root = root.child(sidebar_toggle(s, p, *s.sidebar_open, w));
     }
     let foot_clear = sb.foot_clear;

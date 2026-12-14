@@ -47,10 +47,15 @@ mod zip;
 /// Упаковывает уже проверенные относительные пути и текстовые ресурсы артефакта.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn zip_text_files(files: &std::collections::BTreeMap<String, String>) -> std::io::Result<Vec<u8>> {
+    zip_files(files.iter().map(|(path, text)| (path.as_str(), text.as_bytes())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn zip_files<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut archive = zip::Zip::new(&mut bytes, [0, 33]);
-    for (name, text) in files {
-        archive.add(name, text.as_bytes())?;
+    for (name, data) in files {
+        archive.add(name, data)?;
     }
     archive.finish()?;
     Ok(bytes)

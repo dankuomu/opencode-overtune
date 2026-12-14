@@ -46,7 +46,7 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
 ///
 /// With no search, each provider's shown models go newest first and the providers in Desktop's
 /// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
-pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
+pub(super) fn model_items(pk: &Pickers, current: &str, grouped: bool) -> Vec<Item> {
     let balance = balance_twins(&pk.catalog.models);
     // Rows are grouped by the provider's id; the header says its name as sent.
     let item = |m: &Model, group: &str, heading: &str, note: bool| Item {
@@ -102,7 +102,7 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
         };
         let cur = find(current);
         let favorites = go_first(dedup_aliases(prefs.favorites.iter().filter_map(|k| find(k)), current, prefs));
-        let recent = go_first(dedup_aliases(
+        let mut recent = go_first(dedup_aliases(
             prefs.recent.iter()
                 .filter_map(|k| find(k))
                 .filter(|m| !favorites.iter().any(|f| same_name(m, f)))
@@ -110,6 +110,7 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
             current,
             prefs,
         ));
+        if grouped { recent.truncate(3); }
         let mut rest: Vec<(usize, &Model)> = dedup_aliases(
             pk.catalog.models.iter()
                 .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m) && !favorites.iter().chain(&recent).any(|x| same_name(m, x))),

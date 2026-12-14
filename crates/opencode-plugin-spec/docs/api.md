@@ -145,6 +145,7 @@ The sessions the app holds. Halves: window, app.
 |---|---|---|
 | `.Get` | `(sessionId: string, server?: string) => Session \| null` | A session by id. Since 1.14, pass `server` (`ServerInfo.key`, `local` for the app's own server) to read from another connected server. |
 | `.List` | `(options?: SessionListOptions) => Session[]` | Known sessions, optionally filtered by server (`*` for all connected servers) and directory. Since 1.14. |
+| `.CatalogVersion` | `() => number` | Reactive stamp for active session catalog membership, server switches and peer snapshots. Pair with Sessions.Changed for active session metadata and status updates. Since 1.21. |
 | `.Routed` | `() => Session \| null` | The session this window shows. Always `null \| undefined` in the app half. |
 | `.Open` | `() => Session[]` | The sessions of open tabs. |
 | `.Changed` | `Signal<[Session]>` | Fires with a session after it changes. |
@@ -319,6 +320,7 @@ Panels, settings and drafts in this window. Halves: window.
 | `.StoredPanels` | `(sessionId?: string) => string[]` | Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session. Since 1.15. |
 | `.ScrollGet` | `(key: string) => number \| null` | Returns the in-memory per-window scroll offset stored under `key` (not persisted across app restarts), or `null \| undefined` if unset. Since 1.15. |
 | `.ScrollSet` | `(key: string, offset: number) => void` | Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts). Since 1.15. |
+| `.ScrollToRow` | `(listKey: string, rowKey: string) => void` | Smoothly centers a keyed virtual row in a list keyed `<plugin-id>:<listKey>`. Instant under reduced motion. Since 1.21. |
 | `.OpenSettings` | `(pageId?: string) => void` | Opens Settings at one of this plugin's pages, or at the top. |
 | `.NewDraft` | `(directory: string, prompt?: string) => void` | Opens a new session's draft in a folder, with a prompt typed in. |
 | `.OpenDraft` | `(spec: DraftSpec) => void` | Opens a new session's draft in a folder on a listed server, with a prompt typed in. Does nothing while the server is not listed. |
@@ -891,6 +893,16 @@ A `Color` is one of these tokens, or `ui.hex("#RRGGBB")`. The host resolves toke
 | `avatar-pink` | avatar | A letter tile's fill, the sixth of eight. |
 | `avatar-blue` | avatar | A letter tile's fill, the seventh of eight. |
 | `avatar-purple` | avatar | A letter tile's fill, the eighth of eight. |
+| `avatar-gray` | avatar | The neutral project avatar fill. Falls back to `surface-3` on older hosts. Since 1.21. |
+| `avatar-border-orange` | avatar | The orange project avatar outline. Falls back to `avatar-orange` on older hosts. Since 1.21. |
+| `avatar-border-yellow` | avatar | The yellow project avatar outline. Falls back to `avatar-yellow` on older hosts. Since 1.21. |
+| `avatar-border-cyan` | avatar | The cyan project avatar outline. Falls back to `avatar-cyan` on older hosts. Since 1.21. |
+| `avatar-border-green` | avatar | The green project avatar outline. Falls back to `avatar-green` on older hosts. Since 1.21. |
+| `avatar-border-red` | avatar | The red project avatar outline. Falls back to `avatar-red` on older hosts. Since 1.21. |
+| `avatar-border-pink` | avatar | The pink project avatar outline. Falls back to `avatar-pink` on older hosts. Since 1.21. |
+| `avatar-border-blue` | avatar | The blue project avatar outline. Falls back to `avatar-blue` on older hosts. Since 1.21. |
+| `avatar-border-purple` | avatar | The purple project avatar outline. Falls back to `avatar-purple` on older hosts. Since 1.21. |
+| `avatar-border-gray` | avatar | The gray project avatar outline. Falls back to `avatar-ring` on older hosts. Since 1.21. |
 | `avatar-text` | avatar | The letter on a tile. |
 | `avatar-ring` | avatar | The hairline inside a tile's edge. |
 | `markdown-heading` | markdown | Markdown heading text color. Falls back to `text-strong` on older hosts. Since 1.15. |
@@ -2166,6 +2178,7 @@ Also takes every field of [`UiBoxProps`](#uiboxprops).
 
 | Field | Type | Description |
 |---|---|---|
+| `stickyHeaders` | `number[] \| undefined` | Zero-based sticky section indices in the frame's sole inline virtualList child (scrollY: false). Set scrollY on the frame and give header rows an opaque fill. Since 1.21. |
 | `helpDelay` | `number \| undefined` | Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay. Since 1.21. |
 | `direction` | `UiDirection \| undefined` | Stack direction: `"col"` (default), `"row"` or `"box"`. |
 | `borderSides` | `number[] \| undefined` | Per-side border widths in points: `{ top, right, bottom, left }`. Overrides `borderWidth`. |
@@ -2991,6 +3004,7 @@ A session as the app holds it.
 | `agent` | `string \| undefined` | The agent it runs with, such as `build`. |
 | `variant` | `string \| undefined` | The model variant it runs with, such as `high`. `null \| undefined` for the model's default. |
 | `busy` | `boolean` | A turn is running. |
+| `waitingForSubagents` | `boolean \| undefined` | Only descendants are running; the session's own turn has settled. Since 1.21. |
 | `version` | `number` | Changes whenever anything here does: put it in a memo's version. |
 | `messagesVersion` | `number` | Changes when its newest messages or its inbox's waiting input do, not as older ones are read or the reader scrolls: the version for a read of its newest messages. |
 | `cost` | `number` | What it cost in USD, its subagents' sessions included. |

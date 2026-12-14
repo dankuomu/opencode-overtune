@@ -309,6 +309,24 @@ pub fn message_menu_slots(app: &App, p: &Pal, session: &str, message: &str, role
     })
 }
 
+pub(crate) fn subscription_quota(app: &App, p: &Pal, provider: &str) -> Option<El> {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let i = plugins.find("overtune-models-setup")?;
+    let plugin = &plugins.list[i];
+    if !plugin.half.is_builtin("overtune-models-setup") { return None; }
+    if !plugin.running() {
+        dormant::want_now(app, "overtune-models-setup");
+        return None;
+    }
+    let render = plugin.half.contribs.borrow().slots.iter()
+        .find(|slot| slot.spec.at == SlotName::HomeMain)?.f("render")?.clone();
+    let (server, dir) = active_context(app);
+    let surface = format!("slot:home.main:quota-{provider}");
+    render_opt_lazy(app, p, i, &surface, &render, hash_of(&(server, &dir, provider)), || {
+        map([("quota", opt_str(Some(provider))), ("directory", opt_str(dir.as_deref()))])
+    })
+}
+
 pub fn composer_toolbar_slot(app: &App, p: &Pal, provider: &str, model: &str, width: u8) -> Option<El> {
     let (i, _, id, render) = find_slots(app, SlotName::ComposerToolbar.as_str()).into_iter().min_by_key(|hit| hit.1)?;
     let (server, _) = active_context(app);

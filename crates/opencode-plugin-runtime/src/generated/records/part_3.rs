@@ -157,6 +157,7 @@ pub mod session {
     pub const KEY_AGENT: Key = Key::new("agent");
     pub const KEY_VARIANT: Key = Key::new("variant");
     pub const KEY_BUSY: Key = Key::new("busy");
+    pub const KEY_WAITING_FOR_SUBAGENTS: Key = Key::new("waitingForSubagents");
     pub const KEY_VERSION: Key = Key::new("version");
     pub const KEY_MESSAGES_VERSION: Key = Key::new("messagesVersion");
     pub const KEY_COST: Key = Key::new("cost");
@@ -187,6 +188,7 @@ impl EncodeVal for spec::Session {
         let v_agent = self.agent.map(|v| v.encode_val(ctx));
         let v_variant = self.variant.map(|v| v.encode_val(ctx));
         let v_busy = self.busy.encode_val(ctx);
+        let v_waiting_for_subagents = self.waiting_for_subagents.map(|v| v.encode_val(ctx));
         let v_version = self.version.encode_val(ctx);
         let v_messages_version = self.messages_version.encode_val(ctx);
         let v_cost = self.cost.encode_val(ctx);
@@ -203,7 +205,7 @@ impl EncodeVal for spec::Session {
         let v_messages = self.messages.map(|v| v.encode_val(ctx));
         let v_last_error_status = self.last_error_status.map(|v| v.encode_val(ctx));
         let v_status = self.status.map(|v| v.encode_val(ctx));
-        record(ctx, 26, |out| {
+        record(ctx, 27, |out| {
             out.key_val(session::KEY_ID, v_id);
             out.key_val(session::KEY_SERVER_ID, v_server_id);
             out.key_val(session::KEY_DIRECTORY, v_directory);
@@ -214,6 +216,7 @@ impl EncodeVal for spec::Session {
             if let Some(v) = v_agent { out.key_val(session::KEY_AGENT, v); }
             if let Some(v) = v_variant { out.key_val(session::KEY_VARIANT, v); }
             out.key_val(session::KEY_BUSY, v_busy);
+            if let Some(v) = v_waiting_for_subagents { out.key_val(session::KEY_WAITING_FOR_SUBAGENTS, v); }
             out.key_val(session::KEY_VERSION, v_version);
             out.key_val(session::KEY_MESSAGES_VERSION, v_messages_version);
             out.key_val(session::KEY_COST, v_cost);

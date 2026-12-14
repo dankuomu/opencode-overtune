@@ -29,6 +29,8 @@ pub mod presets;
 pub mod provider_box;
 pub use opencode_search::model_search as search;
 mod shared;
+mod sections;
+pub use sections::Subscriptions;
 pub mod view;
 pub mod workspace;
 
@@ -173,6 +175,7 @@ pub struct PickerCatalog {
 /// Window-scoped composer picker UI state (open overlay, search, highlight, picks, hover, prefs).
 #[derive(Default)]
 pub struct PickersState {
+    pub(super) sections: [sections::Disclosure; 7],
     /// Open popover menu from the model picker's OpenCode header (Account switcher or Go usage).
     pub header_menu: workspace::HeaderMenu,
     /// Explicit state machine for the open overlay (`Closed | Model | Menu`).

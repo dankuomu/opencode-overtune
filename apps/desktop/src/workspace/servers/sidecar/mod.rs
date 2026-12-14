@@ -705,6 +705,9 @@ fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBoo
         );
         shell_env::apply_saved_service_env(&mut env, saved);
     }
+    if !reuse {
+        shell_env::apply_overtune_defaults(&mut env);
+    }
 
     let bundled_version = if reuse || !resolved.bundled { None } else { resolved.version.clone() };
     let version = match policy {

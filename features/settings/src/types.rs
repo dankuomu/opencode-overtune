@@ -45,14 +45,15 @@ impl Scheme {
 named_enum! {
     /// Where the tabs live (`settings.json`'s `"tabLayout"`).
     TabLayout {
-        /// "Top tabs": a strip in the titlebar. Desktop's default.
+        /// "Top tabs": a strip in the titlebar.
         Horizontal => "horizontal", "settings.general.row.interfaceMode.top",
         /// "Side tabs": a list in the sidebar.
         Vertical => "vertical", "settings.general.row.interfaceMode.side",
         /// "Inbox": the sidebar sorts sessions by what needs you.
         Inbox => "inbox", "settings.general.row.interfaceMode.inbox",
+        /// Overtune uses its project tree by default instead of upstream Desktop's top tabs (`packages/app/src/settings/model.tsx`).
         Overtune => "overtune", ["Overtune"],
-    } default Horizontal
+    } default Overtune
 }
 
 impl TabLayout {

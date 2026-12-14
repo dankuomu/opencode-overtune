@@ -20,7 +20,7 @@ thread_local! {
 /// Shared, zero-clone picker item list returned by [`super::PickerHost::picker_items`] and
 /// [`super::PickerHost::picker_items_for`].
 #[derive(Clone)]
-pub struct PickerItems(Rc<[Item]>);
+pub struct PickerItems(Rc<[Item]>, pub(super) Option<Rc<[super::sections::Section]>>);
 
 impl Default for PickerItems {
     #[inline]
@@ -33,7 +33,7 @@ impl PickerItems {
     /// Returns a shared empty item list with zero heap allocations.
     #[inline]
     pub fn empty() -> Self {
-        EMPTY_ITEMS.with(|empty| Self(Rc::clone(empty)))
+        EMPTY_ITEMS.with(|empty| Self(Rc::clone(empty), None))
     }
 
     /// Freezes a freshly constructed `Vec<Item>` into a shared slice.
@@ -42,7 +42,7 @@ impl PickerItems {
         if items.is_empty() {
             Self::empty()
         } else {
-            Self(Rc::from(items))
+            Self(Rc::from(items), None)
         }
     }
 
@@ -119,6 +119,7 @@ impl<'a> IntoIterator for &'a PickerItems {
 /// preference list (`favorites`, `recent`, `user` visibility), and active UI locale.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ModelItemsStamp {
+    subscriptions: Option<super::Subscriptions>,
     catalog_id: u64,
     catalog_ver: u64,
     models_ptr: usize,
@@ -129,13 +130,14 @@ struct ModelItemsStamp {
 }
 
 impl ModelItemsStamp {
-    fn capture(pk: &Pickers, cat: &PickerCatalog, state: &PickersState) -> Self {
+    fn capture(pk: &Pickers, cat: &PickerCatalog, state: &PickersState, subscriptions: Option<super::Subscriptions>) -> Self {
         let prefs = &state.prefs;
         let mut h = FxHasher::default();
         prefs.favorites.hash(&mut h);
         prefs.recent.hash(&mut h);
         prefs.user.hash(&mut h);
         Self {
+            subscriptions,
             catalog_id: Tracked::id(&pk.catalog),
             catalog_ver: Tracked::version(&pk.catalog),
             models_ptr: Arc::as_ptr(&cat.models.0).addr(),
@@ -228,17 +230,22 @@ impl Pickers {
         &self,
         current_provider: &str,
         current_id: &str,
-        build: impl FnOnce() -> Vec<Item>,
+        subscriptions: Option<super::Subscriptions>,
+        build: impl FnOnce(bool) -> Vec<Item>,
     ) -> PickerItems {
         // Subscribe the enclosing `rune::region` to both cells even on a cache hit.
         let cat = &*self.catalog;
         let state = &*self.state;
-        let stamp = ModelItemsStamp::capture(self, cat, state);
+        let stamp = ModelItemsStamp::capture(self, cat, state, subscriptions);
         let provider_filter = state.provider_filter.as_deref();
         if let Some(hit) = state.items_cache.get(&stamp, &state.search.text, provider_filter, current_provider, current_id) {
             return hit;
         }
-        let built = PickerItems::from_vec(build());
+        let built = match subscriptions {
+            Some(plans) if state.search.text.trim().is_empty() && provider_filter.is_none() =>
+                super::sections::group(self, plans, build(true)),
+            _ => PickerItems::from_vec(build(false)),
+        };
         state.items_cache.store(stamp, &state.search.text, provider_filter, current_provider, current_id, built.clone());
         built
     }

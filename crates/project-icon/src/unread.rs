@@ -51,7 +51,8 @@ impl Icons {
         let size = (PT * self.scale()).round().clamp(1.0, 256.0) as u32;
         let variant = chosen_color(p.color).unwrap_or(8);
         let chosen = (variant < 8).then_some(variant);
-        let image = self.found(&p);
+        let avatar = p.image.and_then(find::avatar_variant);
+        let image = self.found(pal, &p, avatar.as_ref());
         let (art, src) = match &image {
             Some(Shown::Tile(i, src)) if src.width() > 0 && src.height() > 0 => (Art::Tile(i.id()), Some(src)),
             Some(Shown::Mark(i, src)) if src.width() > 0 && src.height() > 0 => (Art::Mark(i.id()), Some(src)),

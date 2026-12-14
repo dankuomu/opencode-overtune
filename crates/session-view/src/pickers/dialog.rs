@@ -153,11 +153,30 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
     let ws_header = s.picker_workspace_header();
     let flyout_model = pk.hover.flyout_model();
     let max_vp_h = (SIZE.height(f32::INFINITY) - (pop::SEARCH_H + 2.0 * LIST.inset + 1.0)).max(240.0);
-    let total_h = exact_list_height(&items, ws_header.is_some());
+    let sections = items.1.as_deref().unwrap_or_default();
+    let offset = sections.iter().map(|section| section.shown).sum::<usize>();
+    let tail = &items[offset..];
+    let total_h = if sections.is_empty() {
+        exact_list_height(tail, ws_header.is_some())
+    } else {
+        let h: f32 = sections.iter().map(|section| section.extent()).sum();
+        h + if tail.is_empty() { LIST.inset - LIST.row_gap } else { exact_list_height(tail, ws_header.is_some()) }
+    };
     let window = pop::ViewportWindow::read("picker-scroll", "picker-options", max_vp_h).clamped(total_h, max_vp_h);
     let mut list = pop::List::new("picker-options", LIST).stuck_headers(p).windowed(window);
     let mut group = "";
-    for item in &items {
+    let mut start = 0;
+    for section in sections {
+        section.header(s, p, &mut list);
+        for item in &items[start..start + section.shown] {
+            let lit = active.as_deref() == Some(item.key.as_str());
+            let flyout = flyout_model == Some(item.key.as_str());
+            list.option_lazy(lit, flyout, || memo_model_row(s, p, item, lit, item.key == selected, "", flyout));
+        }
+        start += section.shown;
+        section.footer::<S>(p, &mut list);
+    }
+    for item in tail {
         let mut is_first_in_group = false;
         if item.group != group {
             let heading = if item.heading.is_empty() { item.group.as_str() } else { item.heading.as_str() };
@@ -181,7 +200,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
         let query = &pk.search.text;
         list.option_lazy(lit, pin, || memo_model_row(s, p, item, lit, is_selected, query, has_flyout));
     }
-    if items.is_empty() {
+    if items.is_empty() && sections.is_empty() {
         list.other(el().key("picker-empty").w_full().h(EMPTY_H).center().transition(Transition::none())
             .child(text(opencode_i18n::t!("dialog.model.empty")).font(UI).color(p.muted)), EMPTY_H);
     }

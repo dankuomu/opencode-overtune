@@ -171,7 +171,8 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let focused = !pill.popover_backed && plugins.titlebar_focus.as_deref() == Some(key);
     // packages/gui-plugins/src/updater/renderer.tsx: в узкой панели подпись не помещается.
     let compact = vertical && crate::view::sidebar::compact(app);
-    let open = !compact && (hovered || active || focused);
+    let update = vertical && key.starts_with("updater.") && app.tab_layout() == crate::layout_state::TabLayout::Overtune;
+    let open = !compact && (update || hovered || active || focused);
     let side = if vertical { 28.0 } else { 20.0 };
     let busy = pill.busy;
     let reduced = *app.appearance_state.reduced_motion;

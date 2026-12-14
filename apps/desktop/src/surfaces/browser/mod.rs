@@ -154,6 +154,7 @@ mod native {
     #[derive(Default)]
     pub struct BrowserPane {
         pub host: BrowserHost,
+        pub(crate) cover: Option<Box<crate::plugin_host::native::browser::covers::Cover>>,
         /// Each session's pages, oldest first.
         pub session_tabs: HashMap<String, Vec<u64>>,
         /// DevTools calls a plugin waits on, by the engine's request id.

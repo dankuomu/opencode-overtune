@@ -761,6 +761,7 @@ fn browser_pane_bytes(browser: &crate::browser::BrowserPane) -> usize {
     let mut total = browser
         .host
         .estimated_bytes()
+        .saturating_add(browser.cover.as_deref().map_or(0, std::mem::size_of_val))
         .saturating_add(string_map_bytes(&browser.session_tabs))
         .saturating_add(table_bytes::<u64, crate::browser::PendingDevtools>(browser.devtools.capacity()))
         .saturating_add(table_bytes::<u64, crate::browser::preview::PreviewTabBinding>(browser.preview_bindings.capacity()))

@@ -82,6 +82,7 @@ pub fn options(half: Rc<Half>) -> ScriptOptions {
         || half.tier == crate::plugin_host::Tier::Dev;
     let log_half = half.clone();
     let around_half = half.clone();
+    let row_owner = half.id.clone();
     let mut options = ScriptOptions::new()
         .with_ui(kind == Kind::Window)
         .completion_limits(CompletionLimits::DEFAULT)
@@ -92,7 +93,7 @@ pub fn options(half: Rc<Half>) -> ScriptOptions {
         .setup(move |host| setup(host, &half))
         .start(move |ctx, module, vm| start(ctx, module, vm, kind))
         .around(move |state, tx, run| around(state, tx, run, &around_half))
-        .around_read(around_read)
+        .around_read(move |state, run| around_read(state, &row_owner, run))
         .on_log(move |level, line| {
             if level == LogLevel::Error {
                 surfaces::note_error();
@@ -211,9 +212,9 @@ fn around(state: &mut dyn Any, mut tx: Option<&mut Tx>, run: &mut dyn FnMut(Opti
     }
 }
 
-fn around_read(state: &dyn Any, run: &mut dyn FnMut()) {
+fn around_read(state: &dyn Any, owner: &Rc<str>, run: &mut dyn FnMut()) {
     match state.downcast_ref::<App>() {
-        Some(app) => cx::enter(app, run),
+        Some(app) => cx::enter(app, || cx::rendering_surface(owner, "virtualList", &Data::Nil, run)),
         None => run(),
     }
 }

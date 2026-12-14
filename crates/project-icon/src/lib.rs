@@ -298,6 +298,7 @@ struct Job {
     #[cfg(not(target_arch = "wasm32"))]
     name: String,
     server: Option<String>,
+    avatar: Option<(Color, Color)>,
     #[cfg(not(target_arch = "wasm32"))]
     repo: bool,
     previous: Option<Key>,
@@ -381,7 +382,7 @@ impl Icons {
     }
 
     /// The project's real icon once it's found and decoded.
-    fn found(&self, p: &Project) -> Option<Shown> {
+    fn found(&self, pal: &Palette, p: &Project, variant: Option<&find::Avatar>) -> Option<Shown> {
         let server = p.image.filter(|u| find::is_data_image(u));
         if server.is_none() && (p.directory.is_empty() || self.no_repo) {
             return None;
@@ -390,7 +391,11 @@ impl Icons {
         if server.is_none() {
             return None;
         }
-        let stamp = server.map_or((0, 0), stamp);
+        let mut stamp = server.map_or((0, 0), stamp);
+        let avatar = variant.map(|v| {
+            stamp.1 ^= desktop_palette_hash(pal, Some(v.index));
+            (pal.avatars[v.index].0, pal.fg)
+        });
         let dir = if p.directory.is_empty() { format!("id:{}", p.id) } else { p.directory.to_owned() };
         // Two servers can hold the same folder with different images: each image is its own entry.
         let entry = if server.is_some() { format!("{dir}\n{stamp:?}") } else { dir.clone() };
@@ -407,6 +412,7 @@ impl Icons {
                         #[cfg(not(target_arch = "wasm32"))]
                         name: p.name.to_owned(),
                         server: server.map(str::to_owned),
+                        avatar,
                         #[cfg(not(target_arch = "wasm32"))]
                         repo: !self.no_repo,
                         previous,
@@ -472,7 +478,17 @@ impl Icons {
     }
 
     fn found_view(&self, pal: &Palette, project: &Project, size_pt: f32, held: Option<&str>) -> Option<El> {
-        let shown = self.found(project)?;
+        let variant = project.image.and_then(find::avatar_variant);
+        if let Some(find::Avatar { index, letters: Some(letters) }) = variant {
+            if let Some(num) = held {
+                return Some(keycap::shortcut(pal, num, size_pt));
+            }
+            let width: f32 = letters.chars().map(|c| if "WMЖШЩЮЫ".contains(c) { 1.0 } else { 0.73 }).sum();
+            let font = TextStyle::new(size_pt * (0.9 / width).min(0.5), 530.0).lh(size_pt);
+            let tile = el().size(size_pt, size_pt).radius(size_pt / 4.0).fill(pal.avatars[index].0).center();
+            return Some(tile.child(text(letters).font(font).color(pal.fg)));
+        }
+        let shown = self.found(pal, project, variant.as_ref())?;
         if let Some(num) = held {
             return Some(keycap::shortcut(pal, num, size_pt));
         }
@@ -671,7 +687,10 @@ fn run(cache: &ImageCache, job: &Job) -> Option<(Key, Option<Shown>)> {
             return Some((key, None));
         }
         match find::data_url(url) {
-            Some(Data::Svg(bytes)) => {
+            Some(Data::Svg(mut bytes)) => {
+                if let Some(colors) = job.avatar {
+                    find::tint_avatar(&mut bytes, colors);
+                }
                 let hash = styles::fnv(&bytes);
                 #[cfg(not(target_arch = "wasm32"))]
                 let miniature = unread::svg_miniature(&bytes)?;

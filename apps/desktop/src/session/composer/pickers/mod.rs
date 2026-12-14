@@ -170,6 +170,27 @@ impl PickerHost for App {
     fn model_budget_left(&self, key: &str) -> Option<f64> {
         rune::Tracked::untracked(&self.plugins).model_budget_left(key)
     }
+    fn picker_subscriptions(&self) -> Option<Subscriptions> {
+        if self.narrow() || !self.plugins.plugin_available("overtune-models-setup") {
+            return None;
+        }
+        let dir = match &*self.route {
+            Route::Session { id, .. } => self.session_untracked(id).map(|s| s.directory.as_str()),
+            _ => Some(self.draft_dir()),
+        };
+        let integrations = self.integrations(dir.filter(|d| !d.is_empty())).unwrap_or_default();
+        let active = |id: &str, method: &str| integrations.iter().find(|i| i.id == id)
+            .and_then(|i| i.connections.iter().find(|c| c.credential))
+            .is_some_and(|c| c.method == method && c.status.is_none());
+        Some(Subscriptions {
+            openai: active("openai", "oauth"),
+            anthropic: active("anthropic", "oauth"),
+            claude_agent: active("claude-agent", "external"),
+        })
+    }
+    fn picker_quota(&self, p: &Pal, provider: &str) -> Option<El> {
+        crate::plugin_host::ui::slots::subscription_quota(self, p, provider)
+    }
     fn picker_workspace_header(&self) -> Option<WorkspaceHeaderInfo> {
         let group = session_view::pickers::workspace::console_provider_group(&self.composer_ext.pickers)?;
         let dir = match &*self.route {
@@ -219,7 +240,12 @@ impl PickerHost for App {
     }
     fn picker_model_action(&mut self, action: ModelAction, tx: &mut Tx) {
         if action == ModelAction::Connect {
-            self.open_connect(None, false, tx);
+            self.close_picker(false);
+            if !self.plugins.plugin_available("overtune-models-setup")
+                || !crate::plugin_host::run_command(self, "overtune-models-setup.open", tx)
+            {
+                self.open_connect(None, false, tx);
+            }
         }
     }
     fn picker_open_unpaid(&mut self, tx: &mut Tx) -> bool {

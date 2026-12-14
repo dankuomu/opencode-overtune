@@ -19,6 +19,8 @@ pub(super) use models::{cmp_provider_rank, provider_rank};
 /// Host hooks for the agent, model and effort pickers. The provided methods are the pickers'
 /// behaviour; a host overrides only the hooks above them.
 pub trait PickerHost: ComposerHost {
+    fn picker_subscriptions(&self) -> Option<super::Subscriptions> { None }
+    fn picker_quota(&self, _p: &Pal, _provider: &str) -> Option<El> { None }
     /// The host's localized budget label and whether the model has reached its cap.
     fn model_budget(&self, _key: &str) -> Option<(String, bool)> { None }
     /// Remaining budget in US dollars for `key` (`provider:id`), for the composer model trigger badge (`opencode#66845`).
@@ -185,7 +187,8 @@ pub trait PickerHost: ComposerHost {
             Kind::Model => pk.cached_model_items(
                 &selection.model.provider,
                 &selection.model.id,
-                || models::model_items(pk, &selection.model.key()),
+                self.picker_subscriptions(),
+                |grouped| models::model_items(pk, &selection.model.key(), grouped),
             ),
             Kind::Agent => PickerItems::from_vec(
                 pk.catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect(),

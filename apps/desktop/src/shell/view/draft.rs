@@ -58,7 +58,12 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
     // on Frame 1 so there is zero vertical jump.
     let fallback_h = (panel_h > 0.0).then(|| if *s.diag.debug { (panel_h - 28.0).max(0.0) } else { panel_h });
     let draft_h = rune::memo::layout_with("draft", |r| r[3]).or(fallback_h);
-    let above_h = draft_h.map(|h| (0.25375 * h - 48.0).max(0.0));
+    let after = crate::plugin_host::draft_composer_after_slots(s, p);
+    let extended = !after.is_empty();
+    let above_h = draft_h.map(|h| {
+        let space = 0.25375 * h - 48.0;
+        if extended { space.min(h - 700.0) } else { space }.max(0.0)
+    });
     // Isolate `draft-composer` from raw `panel_sz`: only the folder path visibility
     // (`width > 560.0`) depends on panel width, so wide-window sidebar toggles still update
     // `egg::view::wordmark` with exact `width` (preserving `#3720` splash alignment and egg
@@ -92,7 +97,6 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
     });
     let first_run = super::home::first_run::card(s, p);
     let has_first_run = first_run.is_some();
-    let after = crate::plugin_host::draft_composer_after_slots(s, p);
     let content = col()
         .key("draft-content")
         .w_full()
@@ -100,7 +104,7 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
         .child(crate::egg::view::wordmark(s, p, width, above_h.map(|a| 48.0 + a), p.dark))
         .child(wrap)
         .children(first_run)
-        .children((!after.is_empty()).then(|| col().key("plugin-draft-composer-after").w_full().mt(12.0).gap(8.0).children(after)));
+        .children(extended.then(|| col().key("plugin-draft-composer-after").w_full().mt(12.0).gap(8.0).children(after)));
     let above = match above_h {
         Some(h) => el().key("above").h(h).shrink(),
         None => el().key("above").grow(0.3),
@@ -112,11 +116,17 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
     let root = col().key("draft").transition(rune::Transition::none()).grow(1.0).w_full();
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::under(s).into_iter().flatten());
+    let root = root.child(row().key("header").h(48.0).pl(14.0).center_y().window_drag().child(collapsed_slot(s)));
+    let column = col().key("draft-column").w_full().px(24.0).center().child(content);
+    let root = if extended {
+        root.child(session_view::scroller::scroller("draft-setup").build::<App>(
+            p, col().grow(1.0).min_h(0.0).w_full().clip_soft(0.0),
+            col().w_full().pb(32.0).child(above).child(column),
+        ))
+    } else {
+        root.child(above).child(column).child(el().key("below").grow(0.7))
+    };
     let root = root
-        .child(row().key("header").h(48.0).pl(14.0).center_y().window_drag().child(collapsed_slot(s)))
-        .child(above)
-        .child(col().key("draft-column").w_full().px(24.0).center().child(content))
-        .child(el().key("below").grow(0.7))
         .children((!has_first_run).then(|| super::home::tip::new_session(s, p)).flatten());
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::over(s, p));

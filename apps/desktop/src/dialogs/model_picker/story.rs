@@ -183,6 +183,22 @@ rune_register::register!(crate::stories::STORY_LIST: Story = [
 ]);
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+    ("model-picker-subscriptions", |s| {
+        use opencode_kit::integration::{Connection, Integration};
+
+        crate::open_scene(s);
+        s.finish_stream();
+        let account = |id: &str, method: &str| Integration {
+            id: id.into(),
+            connections: vec![Connection {
+                credential: true, id: format!("cred-{id}"), label: id.into(), method: method.into(), status: None, identity: None,
+            }],
+            ..Default::default()
+        };
+        s.seed_catalogs(vec![account("openai", "oauth"), account("anthropic", "oauth"), account("deepseek", "key")], vec![]);
+        s.composer_ext.pickers.prefs.recent = vec!["openai:gpt-6-astra".into(), "anthropic:claude-opus-5-5".into()];
+        s.open_picker(Kind::Model);
+    }),
     ("model-picker-free-group", |s| {
         seed_free_group_catalog(s, false);
         s.open_picker(Kind::Model);

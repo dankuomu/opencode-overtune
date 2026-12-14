@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::hash::BuildHasher;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -143,6 +145,101 @@ fn config_dir_with(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| rune::dirs::home_from(&var).map(|home| home.join(".config")))?;
     Some(base.join("opencode"))
+}
+
+/// `packages/core/src/config.ts`: явный слой идёт после глобального и перед проектным.
+fn overtune_layer(dir: &Path, custom_dir: bool) -> Option<String> {
+    use crate::plugin_host::services::app_meta::strip_jsonc;
+    use serde_json::Value;
+
+    const DEFAULTS: &str = include_str!("../../../../assets/overtune-agents.json");
+    let mut bundled: Value = serde_json::from_str(DEFAULTS).ok()?;
+    let agents = bundled["agents"].as_object_mut()?;
+    let mut configured = custom_dir;
+    for name in ["opencode.json", "opencode.jsonc", "config.json", "agent", "agents", "mode", "modes"] {
+        let path = dir.join(name);
+        let meta = match path.symlink_metadata() {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            result => result.ok()?,
+        };
+        configured = true;
+        if name.contains('.') {
+            if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+                return None;
+            }
+            let raw = std::fs::read_to_string(path).ok()?;
+            let config: Value = serde_json::from_str(&strip_jsonc(raw.trim_start_matches('\u{feff}'))).ok()?;
+            for key in ["agent", "agents", "mode"] {
+                if let Some(items) = config.get(key) {
+                    let items = items.as_object()?;
+                    agents.retain(|id, _| !items.contains_key(id));
+                }
+            }
+        } else {
+            if !meta.is_dir() {
+                return None;
+            }
+            for entry in std::fs::read_dir(path).ok()? {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "md") {
+                    continue;
+                }
+                agents.remove(path.file_stem()?.to_str()?);
+                let meta = entry.metadata().ok()?;
+                if !meta.is_file() || meta.len() > 1024 * 1024 {
+                    return None;
+                }
+                let raw = std::fs::read_to_string(path).ok()?;
+                let mut lines = raw.lines();
+                if lines.next().is_some_and(|line| line.trim_start_matches('\u{feff}').trim() == "---") {
+                    for line in lines.take_while(|line| line.trim() != "---") {
+                        if let Some((key, value)) = line.split_once(':')
+                            && key.trim().trim_matches(['"', '\'']) == "name"
+                        {
+                            agents.remove(value.split('#').next()?.trim().trim_matches(['"', '\'']));
+                        }
+                    }
+                }
+            }
+        }
+        if agents.is_empty() {
+            return None;
+        }
+    }
+    if !configured {
+        return Some(DEFAULTS.to_owned());
+    }
+    Some(serde_json::json!({"agents": agents}).to_string())
+}
+
+/// Дополняет конфигурацию запуска локального сервиса, не изменяя файлы пользователя.
+pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) {
+    let var = |key: &str| super::lookup_env(Some(env), key);
+    if ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"]
+        .into_iter()
+        .any(|key| var(key).is_some_and(|value| !value.is_empty()))
+    {
+        return;
+    }
+    let Some(config_dir) = config_dir_with(var) else { return };
+    let custom_dir = var("OPENCODE_CONFIG_DIR").is_some_and(|v| !v.is_empty());
+    let Some(layer) = overtune_layer(&config_dir, custom_dir) else { return };
+    let Some(cache) = crate::dirs::cache() else { return };
+    let path = cache.join(format!("overtune-agents-{:016x}.json", rustc_hash::FxBuildHasher.hash_one(&layer)));
+    let Some(config_path) = path.to_str() else { return };
+    let staged = std::fs::create_dir_all(&cache).and_then(|()| {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => file.write_all(layer.as_bytes()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err),
+        }
+    });
+    if let Err(err) = staged {
+        eprintln!("opencode-rune: could not stage Overtune agent defaults: {err}");
+    } else if std::fs::read_to_string(&path).is_ok_and(|text| text == layer) {
+        env.insert("OPENCODE_CONFIG".into(), config_path.to_owned());
+    }
 }
 
 #[derive(serde::Deserialize)]

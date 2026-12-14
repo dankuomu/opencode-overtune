@@ -516,6 +516,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y()
         .frame_motion(INSTANT)
         .child(copy)
+        .children(reply.filter(|_| shown).and_then(|i| s.reply_action(p, t, i)))
         .children((!items.is_empty()).then(|| meta_row(p, items)));
     let wrapper = row().key("reply-footer").h(COPY).gap(4.0).center_y()
         .children(sources.as_ref().filter(|_| shown || footer_vis).map(|c| crate::sources_chip::chip(s, p, c)))

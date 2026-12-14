@@ -1,0 +1,7 @@
+#:schema ../plugin.schema.json
+id = "overtune-models-setup"
+name = "Overtune Models Setup"
+version = "1.0.0"
+contract = "1.21"
+description = "Connect subscriptions, API keys and OpenAI-compatible servers"
+entry = "init.js"

@@ -55,6 +55,16 @@ type SemanticToken =
     | "avatar-pink" // A letter tile's fill, the sixth of eight.
     | "avatar-blue" // A letter tile's fill, the seventh of eight.
     | "avatar-purple" // A letter tile's fill, the eighth of eight.
+    | "avatar-gray" // The neutral project avatar fill. Since 1.21.
+    | "avatar-border-orange" // The orange project avatar outline. Since 1.21.
+    | "avatar-border-yellow" // The yellow project avatar outline. Since 1.21.
+    | "avatar-border-cyan" // The cyan project avatar outline. Since 1.21.
+    | "avatar-border-green" // The green project avatar outline. Since 1.21.
+    | "avatar-border-red" // The red project avatar outline. Since 1.21.
+    | "avatar-border-pink" // The pink project avatar outline. Since 1.21.
+    | "avatar-border-blue" // The blue project avatar outline. Since 1.21.
+    | "avatar-border-purple" // The purple project avatar outline. Since 1.21.
+    | "avatar-border-gray" // The gray project avatar outline. Since 1.21.
     | "avatar-text" // The letter on a tile.
     | "avatar-ring" // The hairline inside a tile's edge.
     | "markdown-heading" // Markdown heading text color. Since 1.15.
@@ -1292,6 +1302,11 @@ interface UiFrameProps {
     matchedCrop?: boolean;
     /** The default text and icon color for descendants. */
     color?: Color;
+    /**
+     * Zero-based sticky section indices in the frame's sole inline virtualList child (scrollY: false). Set scrollY on the frame and give header rows an opaque fill.
+     * @since 1.21
+     */
+    stickyHeaders?: number[];
     /**
      * Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay.
      * @since 1.21
@@ -3064,6 +3079,11 @@ interface UiListboxProps {
     /** The default text and icon color for descendants. */
     color?: Color;
     /**
+     * Zero-based sticky section indices in the frame's sole inline virtualList child (scrollY: false). Set scrollY on the frame and give header rows an opaque fill.
+     * @since 1.21
+     */
+    stickyHeaders?: number[];
+    /**
      * Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay.
      * @since 1.21
      */
@@ -3367,6 +3387,11 @@ interface UiOptionProps {
     matchedCrop?: boolean;
     /** The default text and icon color for descendants. */
     color?: Color;
+    /**
+     * Zero-based sticky section indices in the frame's sole inline virtualList child (scrollY: false). Set scrollY on the frame and give header rows an opaque fill.
+     * @since 1.21
+     */
+    stickyHeaders?: number[];
     /**
      * Seconds the pointer must rest on the frame before its tooltip opens. Defaults to the host delay.
      * @since 1.21
@@ -6084,6 +6109,11 @@ interface Session {
     variant?: string;
     /** A turn is running. */
     busy: boolean;
+    /**
+     * Only descendants are running; the session's own turn has settled.
+     * @since 1.21
+     */
+    waitingForSubagents?: boolean;
     /** Changes whenever anything here does: put it in a memo's version. */
     version: number;
     /** Changes when its newest messages or its inbox's waiting input do, not as older ones are read or the reader scrolls: the version for a read of its newest messages. */
@@ -9836,6 +9866,11 @@ interface SessionsService {
      * @since 1.14
      */
     List(options?: SessionListOptions): Session[];
+    /**
+     * Reactive stamp for active session catalog membership, server switches and peer snapshots. Pair with Sessions.Changed for active session metadata and status updates.
+     * @since 1.21
+     */
+    CatalogVersion(): number;
     /** The session this window shows. Always `null | undefined` in the app half. */
     Routed(): Session | null;
     /** The sessions of open tabs. */
@@ -10122,6 +10157,11 @@ interface LayoutService {
      * @since 1.15
      */
     ScrollSet(key: string, offset: number): void;
+    /**
+     * Smoothly centers a keyed virtual row in a list keyed `<plugin-id>:<listKey>`. Instant under reduced motion.
+     * @since 1.21
+     */
+    ScrollToRow(listKey: string, rowKey: string): void;
     /** Opens Settings at one of this plugin's pages, or at the top. */
     OpenSettings(pageId?: string): void;
     /** Opens a new session's draft in a folder, with a prompt typed in. */
