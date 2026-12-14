@@ -1,0 +1,71 @@
+name: Overtune publish local builds
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version (X.Y.Z)
+        required: true
+        type: string
+      sequence:
+        description: Manifest build number, greater than the installed release
+        required: true
+        type: string
+      publish:
+        description: Publish the draft release after signing
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'dankuomu/opencode-overtune' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+      SEQUENCE: ${{ inputs.sequence }}
+      TAG: v${{ inputs.version }}
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SEQUENCE" =~ ^[1-9][0-9]*$ ]]
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/sign-overtune.mjs
+            features/updater/overtune-keys.json
+      - name: Download installers from the draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          gh release download "$TAG" --pattern "Overtune-stable-${VERSION}-macos-arm64.dmg" --pattern "Overtune-stable-${VERSION}-macos-x64.dmg" --pattern "Overtune-stable-${VERSION}-windows-x64.exe" --dir dist
+          test -s "dist/Overtune-stable-${VERSION}-macos-arm64.dmg"
+          test -s "dist/Overtune-stable-${VERSION}-macos-x64.dmg"
+          test -s "dist/Overtune-stable-${VERSION}-windows-x64.exe"
+          ls -lh dist
+      - name: Sign release manifest
+        env:
+          OVERTUNE_SIGNING_KEY: ${{ secrets.OVERTUNE_STABLE_SIGNING_KEY }}
+          OVERTUNE_CHANNEL: stable
+          OVERTUNE_SEQUENCE: ${{ inputs.sequence }}
+          OPENCODE_RUNE_VERSION: ${{ inputs.version }}
+        run: node scripts/sign-overtune.mjs dist
+      - name: Upload manifest and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" dist/manifest.json --clobber
+          if [[ "${{ inputs.publish }}" == "true" ]]; then
+            gh release edit "$TAG" --draft=false --latest
+          fi
