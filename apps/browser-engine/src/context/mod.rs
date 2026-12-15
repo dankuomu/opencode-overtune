@@ -51,6 +51,7 @@ use crate::wire::{ContextKind, RemoteProxyConfig};
 mod extensions;
 mod isolated;
 mod prefs;
+mod research;
 
 pub use extensions::{
     DefaultRequestContextHandler, canonical_extension_load_path, disallow_extension_file_access,
@@ -265,6 +266,11 @@ impl ContextPool {
                 (ContextKey::Artifact(aid.to_owned()), None, false)
             }
             ContextKind::Private => (ContextKey::Private(tab_id), None, false),
+            ContextKind::Research => {
+                let proxy = research::proxy().ok_or_else(|| ProxyFatal::new("browser.proxy.required"))?;
+                validate_proxy(&proxy).map_err(ProxyFatal::new)?;
+                (ContextKey::Private(tab_id), Some(proxy), true)
+            }
             ContextKind::RemoteServer { server_id, proxy } => {
                 let sid = server_id.trim();
                 if sid.is_empty() {
@@ -483,7 +489,7 @@ impl ContextPool {
 
     fn key_for_drop(kind: &ContextKind) -> Option<ContextKey> {
         match kind {
-            ContextKind::Default | ContextKind::Private => None,
+            ContextKind::Default | ContextKind::Private | ContextKind::Research => None,
             ContextKind::Preview { workspace, grant } => Some(ContextKey::Preview {
                 workspace: workspace.trim().to_owned(),
                 grant: grant.trim().to_owned(),

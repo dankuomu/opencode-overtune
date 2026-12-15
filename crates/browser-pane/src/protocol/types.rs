@@ -241,6 +241,7 @@ pub enum ContextKind {
     },
     /// Per-tab ephemeral private context (keyed strictly by `tab_id`).
     Private,
+    Research,
     /// Per-remote-server isolated context keyed strictly by canonical server identity.
     RemoteServer {
         #[serde(alias = "partition")]
@@ -279,7 +280,7 @@ impl ContextKind {
     pub fn is_supported(&self, partitions: bool, remote_proxy: bool) -> bool {
         match self {
             Self::Default => true,
-            Self::Preview { .. } | Self::Artifact { .. } | Self::Private => partitions,
+            Self::Preview { .. } | Self::Artifact { .. } | Self::Private | Self::Research => partitions,
             // Remote servers ALWAYS require an authenticated loopback tunnel proxy (never direct).
             Self::RemoteServer { .. } => partitions && remote_proxy,
         }

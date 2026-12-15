@@ -16,6 +16,9 @@ use opencode_kit::model::ModelRef;
 
 pub use session_view::pickers::*;
 
+mod agents;
+pub(crate) use agents::label as agent_label;
+
 /// Background staleness threshold for refreshing provider/model catalogs on picker open or when
 /// viewing a synced session whose model is absent from the currently loaded catalog.
 const CATALOG_STALE_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
@@ -82,8 +85,19 @@ impl PickerHost for App {
             crate::attachments::stage_incompatible_audio(self);
         }
     }
+    // packages/desktop/crates/session-view/src/pickers/host.rs: выбор только для новых сессий.
+    fn picker_draft_agent(&self, requested: &str) -> String {
+        agents::Source::current(self).draft(self, requested)
+    }
+    fn picker_pins_draft_agent(&self) -> bool {
+        agents::Source::current(self) == agents::Source::Builtin
+    }
+    fn picker_agents(&self) -> PickerItems {
+        agents::Source::current(self).items(self)
+    }
     fn picker_agent_enabled(&self) -> bool {
         self.settings.show_agent
+            || agents::Source::current(self) != agents::Source::Server
             || matches!(
                 rune::Tracked::untracked(&self.route),
                 Route::Session { id, .. } if self.session_untracked(id).is_some_and(|i| i.parent.is_some())

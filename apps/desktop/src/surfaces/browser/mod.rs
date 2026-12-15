@@ -123,6 +123,7 @@ mod web {
         pub(crate) fn note_closing_browser_tab_viewport(&self, _: crate::panels::SessionPane, _: u64) {}
         pub fn set_browser_window_minimized(&mut self, _: bool) {}
         pub fn close_browser_tabs_for_session(&mut self, _: &str) {}
+        pub fn forget_browser_tab(&mut self, _: u64) {}
         pub fn hibernate_browser_tabs_for_session(&mut self, _: &str) {}
         pub fn hibernate_orphaned_browser_tabs(&mut self) {}
     }
@@ -534,6 +535,7 @@ mod native {
         /// Context and optional `TabDriver` inherited by a pop-up or "Open link/image in new tab"
         /// triggered from `opener_tab_id`:
         /// - Live `RemoteServer` opener -> same `RemoteServer` with current registered loopback proxy.
+        /// - Live `Research` opener -> fresh `Research` context with the same network restrictions.
         /// - Live `Preview` / `Artifact` / `Private` opener -> fresh `ContextKind::Private`.
         /// - Live `Default` opener -> `ContextKind::Default` (never active server).
         /// - Already-closed opener -> `None` (refuse the open; NEVER downgrade to direct `Private`).
@@ -551,6 +553,7 @@ mod native {
                     }
                 }
                 browser_pane::ContextKind::Default if t.preview.is_none() => browser_pane::ContextKind::Default,
+                browser_pane::ContextKind::Research => browser_pane::ContextKind::Research,
                 _ => browser_pane::ContextKind::Private,
             };
             let driver = t.prompts.agent_driven.then(|| t.prompts.driver.clone().unwrap_or(browser_pane::TabDriver::Agent));

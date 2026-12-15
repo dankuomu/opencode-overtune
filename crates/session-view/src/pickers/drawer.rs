@@ -11,7 +11,7 @@
 use rune::{El, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
-use super::{FAVORITES, FREE, Item, Kind, ModelAction, PickerHost, RECENT};
+use super::{FREE, Item, Kind, ModelAction, PickerHost};
 use crate::palette::{Elevate as _, Pal};
 use crate::popover as pop;
 use crate::style::INSTANT;
@@ -56,13 +56,16 @@ fn models<S: PickerHost>(s: &S, p: &Pal) -> El {
         .elevate(p.raised)
         .child(field);
     let selected = s.picker_current(Kind::Model);
-    let items: Vec<Item> = s.picker_items().into_iter().filter(|i| i.group != FAVORITES && i.group != RECENT).collect();
+    // Provider rows only: the shared model-row source already scopes the narrow drawer list
+    // (no synthetic Favorites/Recent quick-access rows), matching keyboard highlight and Enter.
+    let items = s.picker_items();
+    let active = pk.active.resolve(items.iter().map(|i| i.row_key.as_str()));
     let mut groups = col().key("picker-drawer-groups").w_full().gap(12.0).pt(4.0).pb(16.0);
     let mut at = 0;
     while at < items.len() {
         let group = items[at].group.clone();
         let end = items[at..].iter().position(|i| i.group != group).map_or(items.len(), |n| at + n);
-        groups = groups.child(provider(s, p, &items[at..end], &selected));
+        groups = groups.child(provider(s, p, &items[at..end], &selected, active.as_deref()));
         at = end;
     }
     if items.is_empty() {
@@ -88,7 +91,7 @@ fn models<S: PickerHost>(s: &S, p: &Pal) -> El {
 }
 
 /// A provider's section (`settings-models-provider`): its header over a `catalog` card.
-fn provider<S: PickerHost>(s: &S, p: &Pal, items: &[Item], selected: &str) -> El {
+fn provider<S: PickerHost>(s: &S, p: &Pal, items: &[Item], selected: &str, active: Option<&str>) -> El {
     let first = &items[0];
     let mark_id = if first.group == FREE { "opencode" } else { first.group.as_str() };
     let name = if first.group == FREE {
@@ -113,10 +116,12 @@ fn provider<S: PickerHost>(s: &S, p: &Pal, items: &[Item], selected: &str) -> El
         col().key("card").w_full().radius(8.0).fill(p.layer1).box_shadow(Pal::ring_in(p.border_muted)),
         |card, (i, item)| {
             let pick = item.key.clone();
+            let row_key = item.row_key.clone();
+            let lit = active == Some(row_key.as_str());
             let starred = s.pickers().prefs.is_favorite(&item.key);
             let corners = [if i == 0 { 8.0 } else { 0.0 }, if i == 0 { 8.0 } else { 0.0 }, if i + 1 == n { 8.0 } else { 0.0 }, if i + 1 == n { 8.0 } else { 0.0 }];
             let mut opt = row()
-                .key(format!("option-{}", item.key))
+                .key(format!("option-{row_key}"))
                 .role("option")
                 .label(item.label.clone())
                 .w_full()
@@ -125,7 +130,8 @@ fn provider<S: PickerHost>(s: &S, p: &Pal, items: &[Item], selected: &str) -> El
                 .gap(16.0)
                 .center_y()
                 .corners(corners)
-                .hover(p.hover)
+                .fill(if lit { p.row_active } else { rune::Color::TRANSPARENT })
+                .hover(if lit { rune::Color::TRANSPARENT } else { p.hover })
                 .hover_motion(INSTANT, INSTANT)
                 .on_press(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
                 .child(row().key("name").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y()
@@ -190,10 +196,11 @@ fn menu<S: PickerHost>(s: &S, p: &Pal, kind: Kind) -> El {
         col().key("picker-drawer-menu").w_full().gap(2.0).padding(2.0).radius(6.0).fill(if p.dark { p.layer1 } else { p.bg_base }).elevate(p.raised),
         |card, item| {
             let pick = item.key.clone();
+            let row_key = item.row_key.clone();
             let on = item.key == selected;
             card.child(
                 row()
-                    .key(format!("option-{}", item.key))
+                    .key(format!("option-{row_key}"))
                     .role("option")
                     .label(item.label.clone())
                     .w_full()
@@ -208,7 +215,15 @@ fn menu<S: PickerHost>(s: &S, p: &Pal, kind: Kind) -> El {
                     .hover(if on { rune::Color::TRANSPARENT } else { p.hover })
                     .hover_motion(INSTANT, INSTANT)
                     .on_press(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
-                    .child(text(item.label.clone()).font(MENU).color(p.text).truncate().grow(1.0).shrink().min_w(0.0))
+                    .child(if kind == Kind::Agent && !item.note.is_empty() {
+                        row().center_y().gap(6.0).grow(1.0).shrink().min_w(0.0)
+                            .child(text(item.label.clone()).font(MENU).color(p.text))
+                            .child(row().grow(1.0).shrink().min_w(0.0).justify_end()
+                                .child(text(item.note.clone()).font(MENU).color(p.muted).truncate().min_w(0.0)))
+                    } else {
+                        text(item.label.clone()).font(MENU).color(p.text).truncate().grow(1.0).shrink().min_w(0.0)
+                    })
+                    .children((!on && kind == Kind::Agent && !item.note.is_empty()).then(|| el().w(20.0)))
                     .children(on.then(|| icon(&ic::CHECK, 16.0).color(p.icon_muted).ml(4.0))),
             )
         },

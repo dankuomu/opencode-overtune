@@ -266,12 +266,18 @@ fn start_tabs_open(
     }
     require_remote_proxy_if_remote(att, app)?;
     let raw_url = cmd.action.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty());
-    let focus = cmd.action.get("focus").and_then(Value::as_bool).unwrap_or(true);
+    let research = att.research_mode(app).ok_or_else(|| op_fail("Browser session mode is not available yet."))?;
+    let focus = !research && cmd.action.get("focus").and_then(Value::as_bool).unwrap_or(true);
     let target_url = match raw_url {
         Some(u) => normalize_nav_url(att, app, u)?,
         None => "about:blank".to_owned(),
     };
 
+    if research && (!app.browser_context_for_session(Some(&att.session_id)).is_default()
+        || !SessionAttachment::research_url(&target_url))
+    {
+        return Err(op_fail("Research requires a public HTTPS URL and a local isolated browser."));
+    }
     let sid = att.session_id.clone();
     let preview = match app.resolve_preview_target(Some(&sid), &target_url, true) {
         crate::browser::preview::PreviewTarget::Preview { display_url, spec } => Some((display_url, spec)),
@@ -284,6 +290,10 @@ fn start_tabs_open(
         Some((display_url, spec)) => {
             Some(app.open_resolved_preview_tab(Some(&sid), &display_url, spec, None, focus, Some(browser_pane::TabDriver::Agent)))
         }
+        None if research => Some(app.open_new_browser_tab_with_context(
+            Some(&sid), &target_url, None, false, false, browser_pane::ContextKind::Research,
+            Some(browser_pane::TabDriver::Agent),
+        )),
         None => Some(app.open_new_agent_browser_tab_for_session(Some(&sid), &target_url, None, focus)),
     };
     let was = crate::panels::panes_shown(app);
@@ -389,6 +399,9 @@ fn start_navigate(att: &mut SessionAttachment, app: &mut App, cmd: &Command, now
     let raw_url = require_str_arg(cmd, "url", "Missing url.")?;
     let host_id = resolve_tab_and_guard(att, app, wire_id, "navigate")?;
     let candidate = normalize_nav_url(att, app, raw_url)?;
+    if att.research_mode(app) != Some(false) && !SessionAttachment::research_url(&candidate) {
+        return Err(op_fail("Research requires a public HTTPS URL."));
+    }
     let (commit_base, prev_rejected) = prepare_agent_nav(att, app, host_id, true);
     match app.resolve_preview_target(Some(&att.session_id), &candidate, true) {
         crate::browser::preview::PreviewTarget::Preview { display_url, spec } => {

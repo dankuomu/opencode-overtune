@@ -6,8 +6,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::hash::BuildHasher;
-use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -147,99 +145,130 @@ fn config_dir_with(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     Some(base.join("opencode"))
 }
 
-/// `packages/core/src/config.ts`: явный слой идёт после глобального и перед проектным.
-fn overtune_layer(dir: &Path, custom_dir: bool) -> Option<String> {
+fn bundled_directory(label: &str, files: &[(&str, &str)]) -> std::io::Result<String> {
+    let cache = crate::dirs::cache().ok_or_else(|| std::io::Error::other("Нет каталога кеша"));
+    cache.and_then(|dir| write_bundle(dir, label, files)).or_else(|err| {
+        let data = crate::dirs::data().ok_or(err)?;
+        write_bundle(data.join("bundles"), label, files)
+    })
+}
+
+fn write_bundle(cache: std::path::PathBuf, label: &str, files: &[(&str, &str)]) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    std::fs::create_dir_all(&cache)?;
+    let mut hash = Sha256::new();
+    for (name, contents) in files {
+        hash.update(name);
+        hash.update(contents);
+    }
+    let version = cache.join(format!("overtune-{:x}", hash.finalize()));
+    let ensure_dir = |path: &std::path::Path| match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.symlink_metadata()?.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    };
+    ensure_dir(&version)?;
+    let dir = version.join(label);
+    ensure_dir(&dir)?;
+    for &(name, contents) in files {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent().filter(|p| *p != dir) {
+            ensure_dir(parent)?;
+        }
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => return Err(std::io::Error::other("Неверный тип файла в кеше Overtune")),
+            Ok(meta) if meta.len() == contents.len() as u64 && std::fs::read(&path)? == contents.as_bytes() => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|err| std::io::Error::other(err.to_string()))?;
+        let temp = path.with_extension(format!("{:032x}.tmp", u128::from_le_bytes(nonce)));
+        let mut file = std::fs::File::create_new(&temp)?;
+        let result = file.write_all(contents.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(err) = result.and_then(|_| std::fs::rename(&temp, &path)) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+    }
+    dir.into_os_string().into_string().map_err(|_| std::io::Error::other("Путь к ресурсам не в UTF-8"))
+}
+
+/// `packages/core/src/config.ts`: дополняем только окружение дочернего сервиса.
+/// Выбор агента принадлежит черновику, а не общему серверу OpenCode.
+pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Result<(), String> {
     use crate::plugin_host::services::app_meta::strip_jsonc;
     use serde_json::Value;
 
-    const DEFAULTS: &str = include_str!("../../../../assets/overtune-agents.json");
-    let mut bundled: Value = serde_json::from_str(DEFAULTS).ok()?;
-    let agents = bundled["agents"].as_object_mut()?;
-    let mut configured = custom_dir;
-    for name in ["opencode.json", "opencode.jsonc", "config.json", "agent", "agents", "mode", "modes"] {
-        let path = dir.join(name);
-        let meta = match path.symlink_metadata() {
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            result => result.ok()?,
-        };
-        configured = true;
-        if name.contains('.') {
-            if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
-                return None;
-            }
-            let raw = std::fs::read_to_string(path).ok()?;
-            let config: Value = serde_json::from_str(&strip_jsonc(raw.trim_start_matches('\u{feff}'))).ok()?;
-            for key in ["agent", "agents", "mode"] {
-                if let Some(items) = config.get(key) {
-                    let items = items.as_object()?;
-                    agents.retain(|id, _| !items.contains_key(id));
-                }
-            }
-        } else {
-            if !meta.is_dir() {
-                return None;
-            }
-            for entry in std::fs::read_dir(path).ok()? {
-                let entry = entry.ok()?;
-                let path = entry.path();
-                if path.extension().is_none_or(|ext| ext != "md") {
-                    continue;
-                }
-                agents.remove(path.file_stem()?.to_str()?);
-                let meta = entry.metadata().ok()?;
-                if !meta.is_file() || meta.len() > 1024 * 1024 {
-                    return None;
-                }
-                let raw = std::fs::read_to_string(path).ok()?;
-                let mut lines = raw.lines();
-                if lines.next().is_some_and(|line| line.trim_start_matches('\u{feff}').trim() == "---") {
-                    for line in lines.take_while(|line| line.trim() != "---") {
-                        if let Some((key, value)) = line.split_once(':')
-                            && key.trim().trim_matches(['"', '\'']) == "name"
-                        {
-                            agents.remove(value.split('#').next()?.trim().trim_matches(['"', '\'']));
-                        }
-                    }
-                }
-            }
-        }
-        if agents.is_empty() {
-            return None;
-        }
+    let var = |key: &str| super::lookup_env(Some(env), key).filter(|v| !v.is_empty());
+    let mut bundled: Value = serde_json::from_str(include_str!("../../../../assets/overtune-agents.json"))
+        .expect("Неверный формат встроенных агентов Overtune");
+    let profiles = bundled.as_object_mut().unwrap().remove("agents").unwrap().to_string();
+    let configured = var("OPENCODE_CONFIG").is_some() || var("OPENCODE_CONFIG_DIR").is_some()
+        || config_dir_with(var).is_some_and(|dir| {
+            ["opencode.json", "opencode.jsonc", "config.json", "agent", "agents", "mode", "modes"]
+                .iter().any(|name| dir.join(name).exists())
+        });
+    if configured {
+        bundled.as_object_mut().unwrap().remove("plugins");
     }
-    if !configured {
-        return Some(DEFAULTS.to_owned());
+    let mut layer = if let Some(raw) = var("OPENCODE_CONFIG_CONTENT") {
+        let invalid = "Overtune: неверный OPENCODE_CONFIG_CONTENT";
+        let raw = raw.to_str().ok_or(invalid)?;
+        let mut user = serde_json::from_str::<Value>(&strip_jsonc(raw.trim_start_matches('\u{feff}')))
+            .map_err(|err| format!("{invalid} ({}:{})", err.line(), err.column()))?;
+        let config = user.as_object_mut().ok_or(invalid)?;
+        if config.get("agents").is_some_and(|agents| !agents.is_object()) {
+            return Err("Overtune: agents должен быть объектом".into());
+        }
+        user
+    } else {
+        bundled
+    };
+    const CONTINUATION: &str = include_str!("../../../../assets/hypertune-continuation.mjs");
+    const PACKAGE: &str = r#"{"name":"overtune-hypertune","version":"1.0.0","type":"module","exports":{"./server":"./hypertune-continuation.mjs"}}"#;
+    if layer.get("plugins").is_none() {
+        layer["plugins"] = Value::Array(Vec::new());
     }
-    Some(serde_json::json!({"agents": agents}).to_string())
-}
-
-/// Дополняет конфигурацию запуска локального сервиса, не изменяя файлы пользователя.
-pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) {
-    let var = |key: &str| super::lookup_env(Some(env), key);
-    if ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"]
-        .into_iter()
-        .any(|key| var(key).is_some_and(|value| !value.is_empty()))
     {
-        return;
-    }
-    let Some(config_dir) = config_dir_with(var) else { return };
-    let custom_dir = var("OPENCODE_CONFIG_DIR").is_some_and(|v| !v.is_empty());
-    let Some(layer) = overtune_layer(&config_dir, custom_dir) else { return };
-    let Some(cache) = crate::dirs::cache() else { return };
-    let path = cache.join(format!("overtune-agents-{:016x}.json", rustc_hash::FxBuildHasher.hash_one(&layer)));
-    let Some(config_path) = path.to_str() else { return };
-    let staged = std::fs::create_dir_all(&cache).and_then(|()| {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => file.write_all(layer.as_bytes()),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(err),
+        let paths = layer["plugins"].as_array_mut().ok_or("Overtune: plugins должен быть массивом")?;
+        let files = [("hypertune-continuation.mjs", CONTINUATION), ("profiles.json", &profiles), ("package.json", PACKAGE)];
+        match bundled_directory("overtune-hypertune", &files) {
+            Ok(path) => paths.push(Value::String(path)),
+            Err(err) => eprintln!("Overtune: встроенные режимы недоступны: {err}"),
         }
-    });
-    if let Err(err) = staged {
-        eprintln!("opencode-rune: could not stage Overtune agent defaults: {err}");
-    } else if std::fs::read_to_string(&path).is_ok_and(|text| text == layer) {
-        env.insert("OPENCODE_CONFIG".into(), config_path.to_owned());
     }
+    const ARTIFACTS: &str = include_str!("../../../../../../skills/overtune-artifacts/SKILL.md");
+    const CONVERTER: &str = include_str!("../../../../../../skills/overtune-artifacts/scripts/pdf_to_slides.py");
+    const FORKS: &str = include_str!("../../../../../../skills/overtune-forks/SKILL.md");
+    const SESSIONS: &str = include_str!("../../../../../../skills/overtune-sessions/SKILL.md");
+    if layer.get("skills").is_none() {
+        layer["skills"] = Value::Array(Vec::new());
+    }
+    {
+        let skills = &mut layer["skills"];
+        let paths = match skills {
+            Value::Object(options) => options.entry("paths").or_insert_with(|| Value::Array(Vec::new())),
+            value => value,
+        };
+        let paths = paths.as_array_mut().ok_or("Overtune: skills или skills.paths должен быть массивом")?;
+        for (name, files) in [
+            ("overtune-artifacts", &[("scripts/pdf_to_slides.py", CONVERTER), ("SKILL.md", ARTIFACTS)][..]),
+            ("overtune-forks", &[("SKILL.md", FORKS)][..]),
+            ("overtune-sessions", &[("SKILL.md", SESSIONS)][..]),
+        ] {
+            match bundled_directory(name, files) {
+                Ok(path) => paths.push(Value::String(path)),
+                Err(err) => eprintln!("Overtune: не удалось подключить навык {name}: {err}"),
+            }
+        }
+    }
+    env.insert("OPENCODE_CONFIG_CONTENT".into(), layer.to_string());
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]

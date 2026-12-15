@@ -183,7 +183,7 @@ impl PermissionScope {
             }
             ContextKind::Preview { .. }
             | ContextKind::Artifact { .. }
-            | ContextKind::Private => Self::VisitOnly,
+            | ContextKind::Private | ContextKind::Research => Self::VisitOnly,
         }
     }
 }

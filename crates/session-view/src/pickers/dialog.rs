@@ -151,7 +151,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
     let active = s.picker_active();
     let selected = pk.standard_key(&s.picker_current(Kind::Model));
     let ws_header = s.picker_workspace_header();
-    let flyout_model = pk.hover.flyout_model();
+    let flyout_row = pk.hover.flyout_row();
     let max_vp_h = (SIZE.height(f32::INFINITY) - (pop::SEARCH_H + 2.0 * LIST.inset + 1.0)).max(240.0);
     let sections = items.1.as_deref().unwrap_or_default();
     let offset = sections.iter().map(|section| section.shown).sum::<usize>();
@@ -169,8 +169,8 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
     for section in sections {
         section.header(s, p, &mut list);
         for item in &items[start..start + section.shown] {
-            let lit = active.as_deref() == Some(item.key.as_str());
-            let flyout = flyout_model == Some(item.key.as_str());
+            let lit = active.as_deref() == Some(item.row_key.as_str());
+            let flyout = flyout_row == Some(item.row_key.as_str());
             list.option_lazy(lit, flyout, || memo_model_row(s, p, item, lit, item.key == selected, "", flyout));
         }
         start += section.shown;
@@ -184,7 +184,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
             if item.workspace == Some(WorkspaceRole::Lead)
                 && let Some(info) = ws_header.as_ref()
             {
-                let first_row_key = Some(format!("option-{}", item.key));
+                let first_row_key = Some(format!("option-{}", item.row_key));
                 let h = workspace::lead_header_height(item);
                 list.custom_header(p, key, workspace::lead_header(s, p, info, item, first_row_key), h);
             } else {
@@ -193,8 +193,8 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
             group = &item.group;
             is_first_in_group = true;
         }
-        let lit = active.as_deref() == Some(item.key.as_str());
-        let has_flyout = flyout_model == Some(item.key.as_str());
+        let lit = active.as_deref() == Some(item.row_key.as_str());
+        let has_flyout = flyout_row == Some(item.row_key.as_str());
         let pin = has_flyout || (is_first_in_group && ws_header.is_some() && item.workspace == Some(WorkspaceRole::Lead));
         let is_selected = item.key == selected;
         let query = &pk.search.text;
@@ -237,7 +237,7 @@ fn memo_model_row<S: PickerHost>(
     let mut h = FxHasher::default();
     (TypeId::of::<S>(), p.theme, p.generation, p.dark, p.forced, p.readable).hash(&mut h);
     (opencode_i18n::locale().id(), opencode_i18n::direction() as u8).hash(&mut h);
-    (item.key.as_str(), item.label.as_str(), item.group.as_str(), item.note.as_str(), item.free, item.balance, item.latest).hash(&mut h);
+    (item.row_key.as_str(), item.key.as_str(), item.label.as_str(), item.group.as_str(), item.note.as_str(), item.free, item.balance, item.latest).hash(&mut h);
     (lit, selected, starred, has_flyout).hash(&mut h);
     (
         mark.as_ref().map(|r| (r.start, r.end)),
@@ -247,7 +247,7 @@ fn memo_model_row<S: PickerHost>(
         .hash(&mut h);
     let inputs = ModelRowInputs { lit, selected, starred, mark, budget, effort };
     // `rune::memo` assigns its ID as the root element's key, preserving `option-*` lookups.
-    rune::memo(format!("option-{}", item.key), h.finish(), || model_row(s, p, item, inputs))
+    rune::memo(format!("option-{}", item.row_key), h.finish(), || model_row(s, p, item, inputs))
 }
 
 /// A model's row (`select-dialog.tsx:911-979`, `select-dialog.css:177-218`): its check slot, its
@@ -255,8 +255,8 @@ fn memo_model_row<S: PickerHost>(
 /// and on the lit row the effort it would run with and a chevron. A press picks it.
 fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs) -> El {
     let ModelRowInputs { lit, selected, starred, mark, budget, effort } = inputs;
-    let key = item.key.clone();
-    let pick = key.clone();
+    let pick = item.key.clone();
+    let row_key = item.row_key.clone();
     let name = match mark {
         Some(r) => rich(item.label.clone(), vec![Span::new(r.start, r.end).color(p.accent)]),
         None => text(item.label.clone()),
@@ -321,8 +321,9 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs)
         r = r.description(desc_parts.join(", "));
     }
     // The pointer on it, and its hover change (not `on_hover`: its commit would animate the
-    // highlight from row to row), are the flyout's (`hover::row`).
-    hover::row::<S>(r, &key).children(flyout::anchor(s, &key))
+    // highlight from row to row), are the flyout's (`hover::row`), keyed by the row's UI
+    // identity so Recent/Favorites and provider rows never share hover or flyout state.
+    hover::row::<S>(r, &row_key).children(flyout::anchor(s, &row_key))
 }
 
 /// Where the query first shows in a model's name, ignoring case: the one stretch Desktop's

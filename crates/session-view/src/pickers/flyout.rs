@@ -31,13 +31,14 @@ const BALANCE: TextStyle = TextStyle::new(12.0, 440.0).lh(20.0);
 
 /// The flyout's actions, for any [`PickerHost`].
 pub trait EffortFlyout: PickerHost + Sized + 'static {
-    /// Opens the model `key`'s flyout beside its row, or closes it when it's open.
-    fn toggle_effort_flyout(&mut self, key: &str) {
-        self.pin_effort_flyout(key, &mut Tx::default());
+    /// Opens the flyout beside the model row with UI identity `row` (`Item::row_key`), or closes
+    /// it when it's open.
+    fn toggle_effort_flyout(&mut self, row: &str) {
+        self.pin_effort_flyout(row, &mut Tx::default());
         self.pickers_mut().search.focused = true;
     }
 
-    /// Picks the model `key` with `effort` ("" for its default).
+    /// Picks the canonical model `key` (`provider:id`) with `effort` ("" for its default).
     fn choose_effort(&mut self, key: &str, effort: &str, tx: &mut Tx) {
         self.pickers_mut().stage_effort(key, effort);
         self.choose_picker_tx(key, tx);
@@ -46,11 +47,11 @@ pub trait EffortFlyout: PickerHost + Sized + 'static {
 
 impl<S: PickerHost + 'static> EffortFlyout for S {}
 
-/// What the flyout hangs from, inside the model row `key` while its flyout is open: a line
-/// across the row 2 pt above it, so the flyout's first option, 2 pt into it, lands level with
-/// the row.
-pub fn anchor<S: PickerHost>(s: &S, key: &str) -> Option<El> {
-    (s.pickers().hover.flyout_model() == Some(key) && s.pickers().open() == Some(Kind::Model)).then_some(())?;
+/// What the flyout hangs from, inside the model row with UI identity `row` while its flyout is
+/// open: a line across the row 2 pt above it, so the flyout's first option, 2 pt into it, lands
+/// level with the row.
+pub fn anchor<S: PickerHost>(s: &S, row: &str) -> Option<El> {
+    (s.pickers().hover.flyout_row() == Some(row) && s.pickers().open() == Some(Kind::Model)).then_some(())?;
     Some(el().key("effort-anchor").pin(Some(0.0), Some(-MENU.inset), Some(0.0), None).h(0.0).transition(Transition::none()))
 }
 
@@ -59,9 +60,10 @@ pub fn anchor<S: PickerHost>(s: &S, key: &str) -> Option<El> {
 /// so VoiceOver and UI Automation announce flyout navigation while focus remains in the search box.
 pub fn active_option_key<S: PickerHost>(s: &S) -> Option<String> {
     let pk = s.pickers();
-    let flyout = pk.hover.flyout_model().filter(|_| pk.open() == Some(Kind::Model))?;
+    let row_id = pk.hover.flyout_row().filter(|_| pk.open() == Some(Kind::Model))?;
     let i = pk.hover.option()?;
-    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
+    let key = s.picker_key_for_row(row_id)?;
+    let model = pk.catalog.models.find_key(&key)?;
     Some(match i {
         0 => "effort-default".to_owned(),
         i => model.variants.get(i - 1).map_or_else(|| "effort-favorite".into(), |v| format!("effort-{v}")),
@@ -71,12 +73,16 @@ pub fn active_option_key<S: PickerHost>(s: &S) -> Option<String> {
 /// The flyout, when one is open.
 pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
     let pk = s.pickers();
-    let flyout = pk.hover.flyout_model().filter(|_| pk.open() == Some(Kind::Model))?;
-    let bills_balance = s.picker_items().iter().find(|it| it.key == flyout)?.balance;
-    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
+    let row_id = pk.hover.flyout_row().filter(|_| pk.open() == Some(Kind::Model))?;
+    let (key, bills_balance) = {
+        let items = s.picker_items();
+        let item = items.iter().find(|it| it.row_key == row_id)?;
+        (item.key.clone(), item.balance)
+    };
+    let model = pk.catalog.models.find_key(&key)?;
     let keyed = active_option_key(s);
     let lit = keyed.as_deref().or_else(|| pk.hover.lit());
-    let now = s.model_effort(flyout).unwrap_or_default();
+    let now = s.model_effort(&key).unwrap_or_default();
     let mut list = col().key("effort-options").w_full().py(MENU.inset);
     if bills_balance {
         list = list
@@ -90,7 +96,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
             )
             .child(separator(p, "balance-rule"));
     }
-    if let Some((label, reached)) = s.model_budget(flyout) {
+    if let Some((label, reached)) = s.model_budget(&key) {
         list = list.child(text(label).font(UI).color(if reached { p.v2.danger.fg } else { p.muted }).padding(8.0)).child(separator(p, "budget-rule"));
     }
     let measure = |text: &str, style| rune::text::measure(text, &[], style, None).0;
@@ -105,19 +111,19 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
         let is_checked = if default { is_default_effort(&now) } else { effort == now };
         let check = icon(&ic::CHECK, pop::SLOT).color(p.icon);
         let indicator = row().key("indicator").size(pop::SLOT, pop::SLOT).center().children(is_checked.then_some(check));
-        let key = flyout.to_owned();
-        list = list.child(item::<S>(p, lit, &id, "menuitemradio", Some(is_checked), &label, indicator, move |s: &mut S, tx: &mut Tx| s.choose_effort(&key, &effort, tx)));
+        let pick = key.clone();
+        list = list.child(item::<S>(p, lit, &id, "menuitemradio", Some(is_checked), &label, indicator, move |s: &mut S, tx: &mut Tx| s.choose_effort(&pick, &effort, tx)));
     }
     list = list.child(separator(p, "effort-separator"));
-    let favorite = if pk.prefs.is_favorite(flyout) { opencode_i18n::t!("dialog.model.unfavorite") } else { opencode_i18n::t!("dialog.model.favorite") };
+    let favorite = if pk.prefs.is_favorite(&key) { opencode_i18n::t!("dialog.model.unfavorite") } else { opencode_i18n::t!("dialog.model.favorite") };
     let fav_caps = crate::keymap::Bind::Favorite.keycaps();
     flyout_w = flyout_w.max(row_chrome + measure(favorite, UI) + crate::keycap::chord_width(&fav_caps, crate::keycap::Size::Sm));
-    let key = flyout.to_owned();
+    let pick = key.clone();
     let fav_lit = lit == Some("effort-favorite");
     list = list.child(item::<S>(p, lit, "effort-favorite", "menuitem", None, favorite, keycaps(p, fav_caps, fav_lit), move |s: &mut S, tx: &mut Tx| {
         tx.instant();
         // The row moves between Favorites and its group, so the flyout would be left beside nothing.
-        s.toggle_favorite(&key, true);
+        s.toggle_favorite(&pick, true);
         s.model_flyout_dismissed(tx);
     }));
     list = list.child(separator(p, "details-separator"));
@@ -144,12 +150,12 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
 /// layer (`select-dialog-machine.ts:560-564`). Returns `None` when Rune's default `anchored`
 /// placement already matches `placeFlyout`.
 fn slide_inward_dx(w: f32) -> Option<f32> {
-    let row = rune::memo::layout("effort-anchor")?;
+    let anchor_rect = rune::memo::layout("effort-anchor")?;
     let layer = rune::memo::layout("picker-model-scrim")?;
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
     let (l_left, l_right) = (layer[0], layer[0] + layer[2]);
-    let end = if rtl { row[0] - GAP - w } else { row[0] + row[2] + GAP };
-    let start = if rtl { row[0] + row[2] + GAP } else { row[0] - GAP - w };
+    let end = if rtl { anchor_rect[0] - GAP - w } else { anchor_rect[0] + anchor_rect[2] + GAP };
+    let start = if rtl { anchor_rect[0] + anchor_rect[2] + GAP } else { anchor_rect[0] - GAP - w };
     let fits = |x: f32| x >= l_left + MARGIN && x + w <= l_right - MARGIN;
     let over = end.clamp(l_left + MARGIN, (l_right - MARGIN - w).max(l_left + MARGIN));
     let target_x = if fits(end) { end } else if fits(start) { start } else { over };

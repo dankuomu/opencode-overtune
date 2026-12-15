@@ -59,13 +59,18 @@ pub trait PickerHost: ComposerHost {
     fn picker_changed(&mut self, _scope: &str) {}
     /// Whether switching agents is enabled by host settings (`general.showCustomAgents`).
     fn picker_agent_enabled(&self) -> bool { true }
+    fn picker_pins_draft_agent(&self) -> bool { false }
+    fn picker_draft_agent(&self, requested: &str) -> String { requested.to_owned() }
+    fn picker_agents(&self) -> PickerItems {
+        PickerItems::from_vec(self.pickers().catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect())
+    }
     /// Whether the toolbar shows the agent's picker (`packages/app/src/composer/model.ts`
     /// `agentOptions`, `packages/app/src/composer/editor/editor.tsx`): shown whenever agent
     /// switching is enabled and selectable agents are present (including `Build`), on a subagent
     /// page, or while the agent menu is already open.
     fn picker_show_agent(&self) -> bool {
         self.picker_subagent().is_some()
-            || (self.picker_agent_enabled() && (!self.pickers().catalog.agents.is_empty() || self.pickers().open() == Some(Kind::Agent)))
+            || (self.picker_agent_enabled() && (self.picker_pins_draft_agent() || !self.pickers().catalog.agents.is_empty() || self.pickers().open() == Some(Kind::Agent)))
     }
     /// A key the model search field doesn't use, for the host's own shortcuts.
     fn picker_search_key(&mut self, _ev: &KeyEvent, _tx: &mut Tx) -> bool { false }
@@ -110,7 +115,8 @@ pub trait PickerHost: ComposerHost {
     fn durable(&self) -> Selection {
         let pk = self.pickers();
         let info = self.picker_running();
-        let agent = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str()), self.picker_agent_enabled()).to_owned();
+        let effective = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str()), self.picker_agent_enabled());
+        let agent = if self.picker_draft() { self.picker_draft_agent(effective) } else { effective.to_owned() };
         if let Some(model) = info.map(|i| i.model).filter(|m| !m.id.is_empty()) {
             return Selection { model, agent, effort: Effort::Chosen };
         }
@@ -127,7 +133,13 @@ pub trait PickerHost: ComposerHost {
 
     fn selection(&self) -> Selection {
         match self.pickers().selections.get(&self.picker_scope()) {
-            Some(pick) => self.with_inherited(pick.clone()),
+            Some(pick) => {
+                let mut selected = pick.clone();
+                if self.picker_draft() {
+                    selected.agent = self.picker_draft_agent(&pick.agent);
+                }
+                self.with_inherited(selected)
+            }
             None => self.durable(),
         }
     }
@@ -161,7 +173,7 @@ pub trait PickerHost: ComposerHost {
             // Omit the client fallback before `/api/agent` lands so the server applies its
             // configured `default_agent` instead of pinning `build`
             // (`packages/app/src/providers/models/agent.ts:5-7`).
-            let agent = (!picked.agent.is_empty() && (has_override || !pk.catalog.agents.is_empty())).then(|| picked.agent.clone());
+            let agent = (!picked.agent.is_empty() && (has_override || self.picker_pins_draft_agent() || !pk.catalog.agents.is_empty())).then(|| picked.agent.clone());
             let model = (!picked.model.id.is_empty()).then(|| picked.model.clone());
             return (agent, model);
         }
@@ -188,11 +200,10 @@ pub trait PickerHost: ComposerHost {
                 &selection.model.provider,
                 &selection.model.id,
                 self.picker_subscriptions(),
+                crate::style::narrow(),
                 |grouped| models::model_items(pk, &selection.model.key(), grouped),
             ),
-            Kind::Agent => PickerItems::from_vec(
-                pk.catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect(),
-            ),
+            Kind::Agent => self.picker_agents(),
             Kind::Effort => {
                 let variants = pk.catalog.models.iter().find(|m| m.id() == selection.model.id && m.provider() == selection.model.provider);
                 PickerItems::from_vec(
@@ -245,15 +256,21 @@ pub trait PickerHost: ComposerHost {
         true
     }
 
-    /// Stars or unstars a model (⌘F on the highlighted row, or Favorite in its flyout).
+    /// Stars or unstars the canonical model `key` (⌘F on the highlighted row, or Favorite in its
+    /// flyout).
     fn toggle_favorite(&mut self, key: &str, by_pointer: bool) {
-        let pk = self.pickers_mut();
-        pk.toggle_favorite_key(key);
+        self.pickers_mut().toggle_favorite_key(key);
         // The row moves between groups; the highlight goes with it, and typing still searches.
-        // From the keys the list follows the row to its new place; a press in the flyout
-        // leaves the list where it is, as a row the pointer lit is not scrolled to when the
-        // list reorders (official `search-list.tsx` `setActive(key, "pointer")`, opencode#65649).
-        if by_pointer { pk.point(key.to_owned()) } else { pk.activate(key.to_owned()) }
+        // The canonical model key is shared by Recent/Favorites and provider rows, so follow the
+        // rebuilt row's UI identity. From the keys the list follows the row to its new place; a
+        // press in the flyout leaves the list where it is, as a row the pointer lit is not
+        // scrolled to when the list reorders (official `search-list.tsx`
+        // `setActive(key, "pointer")`, opencode#65649).
+        let row = self.picker_items().iter().find(|i| i.key == key).map(|i| i.row_key.clone());
+        let pk = self.pickers_mut();
+        if let Some(row) = row {
+            if by_pointer { pk.point(row) } else { pk.activate(row) }
+        }
         let focused = pk.open() == Some(Kind::Model);
         pk.search.focused = focused;
     }
@@ -268,6 +285,28 @@ pub trait PickerHost: ComposerHost {
     fn has_speeds(&self) -> bool { !self.pickers().speeds_for(&self.selection().model.key()).is_empty() }
     fn has_faster_speed(&self) -> bool { self.pickers().speeds_for(&self.selection().model.key()).iter().any(|sp| sp.faster) }
     fn current_speed(&self) -> Option<String> { self.pickers().speed_of(&self.selection().model.key()).map(str::to_owned) }
+
+    /// Fast or Ultrafast speed active on the selected model, if any. Standard and other speeds
+    /// return `None`. Speed comes from structured `experimental.speed` metadata or the
+    /// catalog's speed-tier id suffix, never from free-text model names; provider input price
+    /// ratios are not token-usage multipliers, so the warning stays generic. Official has no
+    /// token-usage warning of its own.
+    fn speed_usage_warning(&self) -> Option<&'static str> {
+        let pk = self.pickers();
+        let key = self.selection().model.key();
+        let speed = pk
+            .speed_of(&key)
+            .or_else(|| pk.catalog.models.speed(&key).map(|sp| sp.id.as_str()))
+            .or_else(|| {
+                let model = pk.catalog.models.find_key(&key)?;
+                Some(super::order::speed_tier_of_id(model.id()))
+            })?;
+        match speed {
+            "fast" => Some("fast"),
+            "ultrafast" => Some("ultrafast"),
+            _ => None,
+        }
+    }
     fn toggle_fast_speed(&mut self) {
         let speeds = self.pickers().speeds_for(&self.selection().model.key());
         let next = if self.current_speed().is_some() { Some("standard".to_owned()) } else { super::presets::toggle_speed(&speeds) };
@@ -285,14 +324,28 @@ pub trait PickerHost: ComposerHost {
         }
     }
 
+    /// UI identity of the active row (`Item::row_key`), used by highlight, hover, flyout, scroll
+    /// and DOM/memo ids. A model's canonical `Item::key` may repeat in two sections.
     fn picker_active(&self) -> Option<String> {
         let items = self.picker_items();
         let pk = self.pickers();
         if pk.open() == Some(Kind::Model) {
-            pk.active.resolve(items.iter().map(|i| i.key.as_str()))
+            pk.active.resolve(items.iter().map(|i| i.row_key.as_str()))
         } else {
-            pk.menu.menu_active().filter(|k| items.iter().any(|i| i.key == *k)).map(str::to_owned)
+            pk.menu.menu_active().filter(|k| items.iter().any(|i| i.row_key == *k)).map(str::to_owned)
         }
+    }
+
+    /// Canonical value key (`Item::key`) of the row with UI identity `row`: `provider:id` for a
+    /// model.
+    fn picker_key_for_row(&self, row: &str) -> Option<String> {
+        self.picker_items().iter().find(|i| i.row_key == row).map(|i| i.key.clone())
+    }
+
+    /// Canonical value key of the active row, for selection, favorites, effort and commands.
+    fn picker_active_key(&self) -> Option<String> {
+        let row = self.picker_active()?;
+        self.picker_key_for_row(&row)
     }
 
     fn apply_menu_effect(&mut self, effect: menu::Effect, tx: &mut Tx) {
@@ -333,7 +386,7 @@ pub trait PickerHost: ComposerHost {
             self.picker_agent_opening(tx);
         }
         let item_keys: Vec<String> = if menu::MenuKind::from_kind(kind).is_some() {
-            self.picker_items_for(kind).iter().map(|i| i.key.clone()).collect()
+            self.picker_items_for(kind).iter().map(|i| i.row_key.clone()).collect()
         } else {
             Vec::new()
         };
@@ -360,9 +413,9 @@ pub trait PickerHost: ComposerHost {
             }
         }
         if self.pickers().open() == Some(Kind::Model) && !self.picker_model_presets()
-            && let Some(key) = self.picker_active()
+            && let Some(row) = self.picker_active()
         {
-            self.flyout_event(hover::machine::Event::Highlight { id: &key, option: None }, tx);
+            self.flyout_event(hover::machine::Event::Highlight { id: &row, option: None }, tx);
         }
     }
 
@@ -390,9 +443,9 @@ pub trait PickerHost: ComposerHost {
         self.apply_menu_effect(eff, tx);
         self.picker_model_opening(tx);
         if self.pickers().open() == Some(Kind::Model)
-            && let Some(key) = self.picker_active()
+            && let Some(row) = self.picker_active()
         {
-            self.flyout_event(hover::machine::Event::Highlight { id: &key, option: None }, tx);
+            self.flyout_event(hover::machine::Event::Highlight { id: &row, option: None }, tx);
         }
         tx.instant();
     }
@@ -429,6 +482,8 @@ pub trait PickerHost: ComposerHost {
 
     fn choose_picker(&mut self, key: &str) { self.choose_picker_tx(key, &mut Tx::default()); }
 
+    /// Chooses the item with canonical key `key` (a model's `provider:id`), independent of which
+    /// UI row in Recent/Favorites or a provider group was picked.
     fn choose_picker_tx(&mut self, key: &str, tx: &mut Tx) {
         let Some(kind) = self.pickers().open() else { return };
         // Never accept a stale, filtered-out item or a non-option (including empty results).

@@ -450,6 +450,16 @@ pub(crate) fn live_server_for_key(s: &App, key: &ServerKey) -> Option<Server> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn default_agent<'a>(s: &'a App, key: &ServerKey) -> Option<&'a str> {
+    let catalog = if *key == s.checkout.slot.active {
+        Tracked::untracked(&s.composer_ext.pickers.catalog)
+    } else {
+        Tracked::untracked(&parked_half(s, key)?.pickers)
+    };
+    catalog.agents.first().map(String::as_str)
+}
+
 /// Reads a parked server's `sessions` and `running` without swapping checkouts or subscribing.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_parked_session_data<R>(

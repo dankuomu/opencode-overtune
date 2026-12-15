@@ -299,6 +299,7 @@ pub fn context_scope_id(kind: &ContextKind, tab_id: u64) -> Option<String> {
         }
         ContextKind::Artifact { artifact_id } => Some(format!("artifact:{}", artifact_id.trim())),
         ContextKind::Private => Some(format!("private:{tab_id}")),
+        ContextKind::Research => Some(format!("research:{tab_id}")),
         ContextKind::RemoteServer { server_id, .. } => {
             Some(format!("remote:{}", server_id.trim()))
         }

@@ -190,6 +190,20 @@ impl Deref for SharedProviderIntegrations {
 #[derive(Clone)]
 pub struct SharedAgents(pub(in crate::pickers) Arc<ParsedAgents>);
 
+impl SharedAgents {
+    pub fn system_hash(system: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        system.hash(&mut hash);
+        hash.finish()
+    }
+
+    pub fn system_hash_for(&self, id: &str) -> Option<u64> {
+        let index = self.iter().position(|name| name == id)?;
+        self.0.systems.get(index).copied()
+    }
+}
+
 impl Default for SharedAgents {
     fn default() -> Self { Self(empty_agents_arc()) }
 }

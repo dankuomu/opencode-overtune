@@ -705,8 +705,8 @@ fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBoo
         );
         shell_env::apply_saved_service_env(&mut env, saved);
     }
-    if !reuse {
-        shell_env::apply_overtune_defaults(&mut env);
+    if !reuse && let Err(err) = shell_env::apply_overtune_defaults(&mut env) {
+        eprintln!("{err}; запускаем OpenCode с исходной конфигурацией");
     }
 
     let bundled_version = if reuse || !resolved.bundled { None } else { resolved.version.clone() };

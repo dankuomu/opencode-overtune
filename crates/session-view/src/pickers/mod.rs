@@ -110,7 +110,12 @@ pub fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
 
 #[derive(Clone, Default)]
 pub struct Item {
+    /// Canonical value key: `provider:id` for a model, the option id for a menu.
     pub key: String,
+    /// UI row identity, unique within the open list. A model may appear once in Recent/Favorites
+    /// and once in its provider group with the same canonical `key`, so active/hover/flyout/scroll
+    /// and DOM/memo ids must use this instead of `key` (issue #1).
+    pub row_key: String,
     pub label: String,
     /// The group's identity, which keeps its rows under one header: a provider's id, or
     /// Favorites and Recent.
@@ -129,7 +134,9 @@ pub struct Item {
 
 impl Item {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Item {
-        Item { key: key.into(), label: label.into(), ..Item::default() }
+        let key = key.into();
+        let row_key = key.clone();
+        Item { key, row_key, label: label.into(), ..Item::default() }
     }
 }
 
@@ -334,9 +341,13 @@ impl Pickers {
         }
         // A fixture may name its providers too, as the server's `/api/provider` does.
         self.load_providers(&fixture["providers"]);
+        if fixture["agents"].as_array().is_some_and(|items| items.iter().any(Value::is_object)) {
+            self.load_agents(&fixture["agents"]);
+            return;
+        }
         let agents: Box<[String]> = fixture["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(tight_string).collect();
         let cat = &mut *self.catalog;
-        cat.set_agents_arc(Arc::new(shared::ParsedAgents { agents, agent_models: HashMap::new() }));
+        cat.set_agents_arc(Arc::new(shared::ParsedAgents { agents, ..Default::default() }));
     }
 
     /// The server's `/api/provider`: the name a model's group header says, where `/api/model`
@@ -390,9 +401,8 @@ impl Pickers {
     }
 
     pub fn load_agents(&mut self, agents: &Value) {
-        let (agents, agent_models) = parse_agents_parts(agents);
         let cat = &mut *self.catalog;
-        cat.set_agents_arc(Arc::new(shared::ParsedAgents { agents, agent_models }));
+        cat.set_agents_arc(Arc::new(parse_agents_parts(agents)));
         cat.cache.active_agents = 0;
     }
 
@@ -664,7 +674,7 @@ fn parse_model_list(models: &Value, names: &HashMap<String, String>, now: i64) -
     }).collect()
 }
 
-fn parse_agents_parts(agents: &Value) -> (Box<[String]>, HashMap<String, ModelRef>) {
+fn parse_agents_parts(agents: &Value) -> shared::ParsedAgents {
     let s = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_owned();
     let agents: Vec<&Value> = agents.as_array().into_iter().flatten()
         .filter(|a| a["mode"].as_str() != Some("subagent") && !a["hidden"].as_bool().unwrap_or(false)).collect();
@@ -678,7 +688,11 @@ fn parse_agents_parts(agents: &Value) -> (Box<[String]>, HashMap<String, ModelRe
         let model = ModelRef { id: s(m, "id"), provider: s(m, "providerID"), variant: normalized_variant(m["variant"].as_str().unwrap_or("")).to_owned() };
         (!model.id.is_empty()).then(|| (id.to_owned(), model))
     }).collect();
-    (list, agent_models)
+    let systems = agents.iter().filter_map(|a| {
+        id_of(a)?;
+        Some(a["systemHash"].as_u64().unwrap_or_else(|| SharedAgents::system_hash(a["system"].as_str().unwrap_or_default())))
+    }).collect();
+    shared::ParsedAgents { agents: list, systems, agent_models }
 }
 
 fn parse_config_value(config: &Value) -> Option<ModelRef> {

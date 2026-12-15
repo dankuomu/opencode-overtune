@@ -52,6 +52,7 @@ impl<'a> JsonScanner<'a> {
         let mut arr = ArrWriter::start(&mut out);
         self.read_array(depth, |sc, d| {
             let (mut mode, mut hidden, mut id, mut name, mut native) = (None, None, None, None, None);
+            let mut system = None;
             let (mut mid, mut mprov, mut mvar) = (None, None, None);
             sc.read_opt_object(d, |sc, k, fd| {
                 match k {
@@ -60,6 +61,7 @@ impl<'a> JsonScanner<'a> {
                     "id" => id = sc.read_opt_string(fd)?,
                     "name" => name = sc.read_opt_string(fd)?,
                     "native" => native = sc.read_opt_bool(fd)?,
+                    "system" => system = sc.read_opt_string(fd)?,
                     "model" => {
                         (mid, mprov, mvar) = (None, None, None);
                         sc.read_opt_object(fd, |sc, mk, md| {
@@ -78,7 +80,7 @@ impl<'a> JsonScanner<'a> {
             })?;
             if mode.as_deref() == Some("subagent") || hidden.unwrap_or(false) { return Ok(()); }
             let agent = RawAgent {
-                id: id.as_deref(), name: name.as_deref(), native,
+                id: id.as_deref(), name: name.as_deref(), native, system: system.as_deref(),
                 model_id: mid.as_deref(), model_provider: mprov.as_deref(), model_variant: mvar.as_deref(),
             };
             write_slim_agent_item(&mut arr, &agent).map_err(json_err)

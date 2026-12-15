@@ -103,6 +103,7 @@ const MAX_HELD_MEDIA_GATES: usize = 16;
 /// Per-tab held CEF prompt callbacks and agent-driven isolation flag.
 #[derive(Default)]
 pub struct TabPrompts {
+    pub research: bool,
     pub agent_driven: AtomicBool,
     /// Born agent-driven or preview, or agent-driven since: a page's `window.print()` and the
     /// browser's print command do nothing here, for the life of the tab (`clipboard_gate` has the
@@ -777,6 +778,9 @@ wrap_life_span_handler! {
             } else {
                 raw
             };
+            if self.prompts.research && !browser_policy::research_url(&url) {
+                return 1;
+            }
             // Pop-ups are never permitted to open `file://` or non-HTTP(S) schemes (`chromium.ts:448-468`).
             if let Some(why) = browser_policy::frame_guard(&url, true, &[]) {
                 let _ = self.out_tx.send(EngineMsg::Refused {

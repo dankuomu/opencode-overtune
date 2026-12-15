@@ -487,8 +487,7 @@ impl Pickers {
         if self.try_apply_cached_agents(content_id) {
             return;
         }
-        let (agents, agent_models) = parse_agents_parts(agents);
-        let arc = global_agents().intern(content_id, ParsedAgents { agents, agent_models });
+        let arc = global_agents().intern(content_id, parse_agents_parts(agents));
         self.install_agents_arc(content_id, arc);
     }
 
