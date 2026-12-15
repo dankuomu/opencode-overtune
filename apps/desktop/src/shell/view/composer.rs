@@ -385,7 +385,23 @@ impl ComposerHost for App {
         toolbar::trailing(self, p, scope)
     }
     fn composer_below_toolbar(&self, p: &Pal) -> Option<El> {
-        crate::dictation::status(self, p)
+        // A selected Fast or Ultrafast speed warns before Send, including models picked from
+        // Recent; shell mode sends no model request, so it keeps no warning (issue #2).
+        let warning = (!self.composer_shell_mode())
+            .then(|| session_view::pickers::view::speed_usage_notice(self, p))
+            .flatten();
+        let dictation = crate::dictation::status(self, p);
+        match (warning, dictation) {
+            (None, None) => None,
+            (Some(warning), None) => Some(warning),
+            (None, Some(dictation)) => Some(dictation),
+            (Some(warning), Some(dictation)) => Some(
+                rune::col()
+                    .key("composer-notices")
+                    .w_full()
+                    .children([warning, dictation]),
+            ),
+        }
     }
     fn composer_held_height(&self) -> Option<f32> {
         self.kernel.slots.get(&crate::suggestions::SUGGEST).state.held_height()

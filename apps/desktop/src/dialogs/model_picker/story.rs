@@ -37,6 +37,10 @@ fn favorite_key(s: &mut App) {
     s.picker_key(&ev, &mut rune::Tx::default());
 }
 
+fn model_row_key(s: &App, key: &str) -> String {
+    s.picker_items().iter().find(|item| item.key == key).map(|item| item.row_key.clone()).unwrap_or_else(|| key.to_owned())
+}
+
 fn open(s: &mut App, _: &mut Play<App>) {
     s.finish_stream();
     let efforts = serde_json::json!([{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}]);
@@ -101,10 +105,12 @@ fn open(s: &mut App, _: &mut Play<App>) {
     }
     s.open_picker(Kind::Model);
     if variant == 1 {
-        s.toggle_effort_flyout(CURRENT);
+        let row = model_row_key(s, CURRENT);
+        s.toggle_effort_flyout(&row);
     }
     if variant == 3 {
-        s.composer_ext.pickers.activate(CURRENT.into());
+        let row = model_row_key(s, CURRENT);
+        s.composer_ext.pickers.activate(row);
         s.picker_key(&rune::KeyEvent { key: rune::Key::Right, mods: Default::default() }, &mut rune::Tx::default());
     }
     if variant == 4 {
@@ -117,9 +123,60 @@ fn open(s: &mut App, _: &mut Play<App>) {
         s.composer_ext.pickers.query_changed();
     }
     if variant == 7 {
-        s.composer_ext.pickers.activate("acme:nimbus-3".into());
+        let row = model_row_key(s, "acme:nimbus-3");
+        s.composer_ext.pickers.activate(row);
         favorite_key(s);
     }
+}
+
+fn seed_recent_provider(s: &mut App) {
+    crate::open_scene(s);
+    s.finish_stream();
+    let models = serde_json::json!([
+        {"id": "gpt-6.2-sol", "providerID": "openai", "name": "GPT-6.2 Sol", "variants": [], "cost": [{"input": 2.0}]},
+        {"id": "gpt-6.3-astra", "providerID": "openai", "name": "GPT-6.3 Astra", "variants": [], "cost": [{"input": 3.0}]},
+        {"id": "claude-opus-5-5", "providerID": "opencode", "name": "Claude Opus 5.5", "variants": [], "cost": [{"input": 3.0}]},
+    ]);
+    s.composer_ext.pickers.load_live(&models, &serde_json::json!([{"id": "build"}]));
+    s.composer_ext.pickers.load_providers(&serde_json::json!([
+        {"id": "openai", "name": "OpenAI"},
+        {"id": "opencode", "name": "Anomaly / OpenCode"},
+    ]));
+    s.composer_ext.pickers.prefs = Default::default();
+    s.composer_ext.pickers.prefs.recent = vec!["openai:gpt-6.2-sol".into(), "openai:gpt-6.3-astra".into()];
+    s.composer.focused = false;
+    s.open_picker(Kind::Model);
+    // Real keyboard step from the first row to the second Recent row: its UI row identity must
+    // differ from the provider rows so one row is lit and Enter picks that row's canonical key.
+    s.picker_key(&rune::KeyEvent { key: rune::Key::Down, mods: Default::default() }, &mut rune::Tx::default());
+}
+
+fn speed_model(id: &str, name: &str, speed: &str, input: f64) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "providerID": "openai",
+        "name": name,
+        "variants": [],
+        "cost": [{"input": input}],
+        "speed": { "base": "gpt-6.2-sol", "id": speed, "faster": true },
+    })
+}
+
+fn seed_speed_scene(s: &mut App) {
+    crate::open_scene(s);
+    s.finish_stream();
+    let models = serde_json::json!([
+        {"id": "gpt-6.2-sol", "providerID": "openai", "name": "GPT-6.2 Sol", "variants": [], "cost": [{"input": 2.0}]},
+        speed_model("gpt-6.2-sol-fast", "GPT-6.2 Sol Fast", "fast", 4.0),
+        speed_model("gpt-6.2-sol-ultrafast", "GPT-6.2 Sol Ultrafast", "ultrafast", 12.0),
+        // An ordinary model whose display name ends in "Fast": free text must not trigger the warning.
+        {"id": "fast-brand", "providerID": "openai", "name": "GPT-6.2 Fast", "variants": [], "cost": [{"input": 2.0}]},
+    ]);
+    s.composer_ext.pickers.load_live(&models, &serde_json::json!([{"id": "build"}]));
+    s.composer_ext.pickers.load_providers(&serde_json::json!([{"id": "openai", "name": "OpenAI"}]));
+    s.composer_ext.pickers.prefs = Default::default();
+    s.composer_ext.pickers.prefs.recent = vec!["openai:gpt-6.2-sol".into()];
+    s.composer.focused = false;
 }
 
 fn seed_free_group_catalog(s: &mut App, zen_copy: bool) {
@@ -183,6 +240,29 @@ rune_register::register!(crate::stories::STORY_LIST: Story = [
 ]);
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+    ("model-picker-recent-provider", |s: &mut App| seed_recent_provider(s)),
+    ("model-speed-warning-fast-recent", |s| {
+        seed_speed_scene(s);
+        s.composer_ext.pickers.prefs.set_speed("openai:gpt-6.2-sol", Some("fast"));
+        s.open_picker(Kind::Model);
+        s.choose_picker("openai:gpt-6.2-sol");
+    }),
+    ("model-speed-warning-ultrafast", |s| {
+        seed_speed_scene(s);
+        s.open_picker(Kind::Model);
+        s.choose_picker("openai:gpt-6.2-sol");
+        s.apply_selection_for(Kind::Speed, "ultrafast");
+    }),
+    ("model-speed-warning-standard", |s| {
+        seed_speed_scene(s);
+        s.open_picker(Kind::Model);
+        s.choose_picker("openai:gpt-6.2-sol");
+    }),
+    ("model-speed-warning-brand-fast", |s| {
+        seed_speed_scene(s);
+        s.open_picker(Kind::Model);
+        s.choose_picker("openai:fast-brand");
+    }),
     ("model-picker-subscriptions", |s| {
         use opencode_kit::integration::{Connection, Integration};
 
@@ -206,8 +286,9 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("model-picker-balance-twin", |s| {
         seed_free_group_catalog(s, true);
         s.open_picker(Kind::Model);
-        s.composer_ext.pickers.activate("opencode:kimi".into());
-        s.toggle_effort_flyout("opencode:kimi");
+        let row = model_row_key(s, "opencode:kimi");
+        s.composer_ext.pickers.activate(row.clone());
+        s.toggle_effort_flyout(&row);
     }),
     ("manage-models-free-group", |s| {
         seed_free_group_catalog(s, false);

@@ -139,7 +139,7 @@ impl ToolbarModelMeta {
                 };
                 narrow::text_w(effort.as_ref(), UI)
             });
-            let agent = self.show_agent.then(|| model::capitalize(&self.selected.agent));
+            let agent = self.show_agent.then(|| crate::pickers::agent_label(&s.composer_ext.pickers.catalog.agents, &self.selected.agent));
             let model_name = s.composer_ext.pickers.model_name(model);
             let provider = s.composer_ext.pickers.provider_label(model);
             let model_w = if self.presets {
@@ -198,7 +198,7 @@ pub(super) fn items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
         session_view::style::dock_w().to_bits(),
         session_view::scroller::device_scale().to_bits(),
         session_view::style::hover_none(),
-        (s.narrow(), s.layout.narrow.sm()),
+        (s.narrow(), s.layout.narrow.sm(), s.tab_layout() == crate::layout_state::TabLayout::Overtune && s.active_session_id().is_some()),
         crate::keymap::overrides::version(),
         crate::speech::listening(s),
         (queues, editing_ready, has_queue, meta.has_effort, crate::plugin_host::composer_surfaces_version(s)),

@@ -25,53 +25,55 @@ pub(super) fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
                 if !items.is_empty() {
                     if open == Kind::Model {
                         let active = s.picker_active();
-                        let at = items.iter().position(|i| Some(&i.key) == active.as_ref());
-                        let key = items[cycle(items.len(), at, step)].key.clone();
-                        s.flyout_event(hover::machine::Event::Highlight { id: &key, option: None }, tx);
+                        let at = items.iter().position(|i| Some(i.row_key.as_str()) == active.as_deref());
+                        let row = items[cycle(items.len(), at, step)].row_key.clone();
+                        s.flyout_event(hover::machine::Event::Highlight { id: &row, option: None }, tx);
                         s.pickers_mut().hover.navigated = true;
-                        tx.scroll_into_view_in("picker-scroll", format!("option-{key}"));
-                        s.pickers_mut().activate(key);
+                        let scroll = if crate::style::narrow() { "picker-drawer-scroll" } else { "picker-scroll" };
+                        tx.scroll_into_view_in(scroll, format!("option-{row}"));
+                        s.pickers_mut().activate(row);
                     } else {
-                        let keys: Vec<String> = items.iter().map(|i| i.key.clone()).collect();
+                        let keys: Vec<String> = items.iter().map(|i| i.row_key.clone()).collect();
                         let eff = menu::step(&mut s.pickers_mut().menu, menu::Event::Step { step, items: &keys });
                         s.apply_menu_effect(eff, tx);
                     }
                 }
             }
             Some(Nav::Choose) if s.pickers().search.preedit().is_none() => {
-                if let Some(key) = s.picker_active() { s.choose_picker_tx(&key, tx); }
+                if let Some(key) = s.picker_active_key() { s.choose_picker_tx(&key, tx); }
             }
             Some(Nav::Choose) => {}
             None if is_space && open != Kind::Model => {
-                if let Some(key) = s.picker_active() { s.choose_picker_tx(&key, tx); }
+                if let Some(key) = s.picker_active_key() { s.choose_picker_tx(&key, tx); }
             }
             None if matches!(ev.key, Key::Home | Key::End) && ev.mods == Default::default() && open != Kind::Model => {
-                let keys: Vec<String> = s.picker_items().iter().map(|i| i.key.clone()).collect();
+                let keys: Vec<String> = s.picker_items().iter().map(|i| i.row_key.clone()).collect();
                 let eff = menu::step(&mut s.pickers_mut().menu, menu::Event::Jump { last: ev.key == Key::End, items: &keys });
                 s.apply_menu_effect(eff, tx);
             }
             None if crate::keymap::Bind::Favorite.matches_tx(ev, tx) && open == Kind::Model => {
-                if let Some(key) = s.picker_active() { s.toggle_favorite(&key, false); }
+                if let Some(key) = s.picker_active_key() { s.toggle_favorite(&key, false); }
                 s.model_list_keyed();
             }
             // As in Desktop's list: ← → change the lit model's effort, or while searching edit
             // the query until the arrows have moved through the results (`select-dialog.tsx:897-908`).
             None if matches!(ev.key, Key::Left | Key::Right) && ev.mods == Default::default()
                 && open == Kind::Model && (s.pickers().search.text.is_empty() || s.pickers().hover.navigated) => {
-                let Some(key) = s.picker_active() else { return false };
+                let Some(row) = s.picker_active() else { return false };
                 // Right to left, ← is forward (`select-dialog.tsx:904`).
                 let step = match (ev.key == Key::Right, opencode_i18n::direction()) {
                     (true, opencode_i18n::Direction::Ltr) | (false, opencode_i18n::Direction::Rtl) => 1,
                     (false, opencode_i18n::Direction::Ltr) | (true, opencode_i18n::Direction::Rtl) => -1,
                 };
                 if step < 0 {
+                    let Some(key) = s.picker_active_key() else { return false };
                     if s.step_effort(&key, step) {
                         s.model_list_keyed();
                         return true;
                     }
                     return false;
                 }
-                s.flyout_event(hover::machine::Event::Highlight { id: &key, option: Some(0) }, tx);
+                s.flyout_event(hover::machine::Event::Highlight { id: &row, option: Some(0) }, tx);
             }
             // Add project (`project.open`, which Desktop binds while its location dialog shows).
             None if open == Kind::Project && crate::keymap::Bind::OpenProject.matches_tx(ev, tx) => s.picker_choose_project(ADD_PROJECT_KEY, tx),
@@ -105,8 +107,9 @@ pub(super) fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
 
 fn flyout_key<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(index) = s.pickers().hover.option() else { return false };
-    let Some(id) = s.pickers().hover.flyout_model().map(str::to_owned) else { return false };
-    let Some(model) = s.pickers().catalog.models.iter().find(|m| m.key.as_ref() == id) else { return false };
+    let Some(row) = s.pickers().hover.flyout_row().map(str::to_owned) else { return false };
+    let Some(id) = s.picker_key_for_row(&row) else { return false };
+    let Some(model) = s.pickers().catalog.models.iter().find(|m| m.key.as_ref() == id.as_str()) else { return false };
     let count = model.variants.len() + 2;
     let backward = if opencode_i18n::direction() == opencode_i18n::Direction::Ltr { Key::Left } else { Key::Right };
     let option = match &ev.key {
@@ -123,6 +126,6 @@ fn flyout_key<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => return false,
     };
-    s.flyout_event(hover::machine::Event::Highlight { id: &id, option }, tx);
+    s.flyout_event(hover::machine::Event::Highlight { id: &row, option }, tx);
     true
 }

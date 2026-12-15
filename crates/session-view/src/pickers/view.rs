@@ -10,7 +10,7 @@ use super::provider_box::Look;
 use super::{ADD_PROJECT_KEY, Kind, PickerHost};
 use crate::palette::Pal;
 use crate::popover::{self as pop, MENU, Opt};
-use crate::style::UI;
+use crate::style::{UI, UI_SMALL};
 
 /// The open picker over everything: the model dialog, or a menu over a scrim that closes it.
 pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
@@ -288,6 +288,30 @@ pub fn speed_trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> Option<El>
     Some(trigger(s, p, Kind::Speed, &speed, p.muted, chevron))
 }
 
+/// Persistent common warning under the composer toolbar while a Fast or Ultrafast speed is
+/// active (issue #2). Official has no token-usage warning, so the copy is app-owned
+/// (`rune.composer.*`).
+pub fn speed_usage_notice<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
+    s.speed_usage_warning()?;
+    Some(
+        row()
+            .key("speed-usage-warning")
+            .role("status")
+            .w_full()
+            .px(16.0)
+            .pb(12.0)
+            .gap(8.0)
+            .center_y()
+            .child(icon(&ic::WARNING, 14.0).color(p.warning))
+            .child(
+                text(opencode_i18n::t!("rune.composer.speedUsageWarning"))
+                    .font(UI_SMALL)
+                    .color(p.muted)
+                    .wrap(),
+            ),
+    )
+}
+
 /// The effort's button. "Default", the absence of a choice, shows only while the pointer is
 /// over the composer, keyboard focus is on the effort button itself, or its list is open
 /// (`editor.css:87`); it keeps its room meanwhile without leaking on prompt keyboard focus.
@@ -309,7 +333,11 @@ pub fn picker<S: PickerHost>(s: &S, p: &Pal) -> El {
     let items = s.picker_items();
     // The widest option with `gap` before its check, the row's padding and the surface's inset.
     let hug = |gap: f32| {
-        let label = items.iter().map(|i| rune::text::measure(&i.label, &[], crate::style::UI, None).0).fold(0.0, f32::max);
+        let measure = |s: &str| rune::text::measure(s, &[], UI, None).0;
+        let label = items.iter().map(|i| {
+            let note = if kind == Kind::Agent && !i.note.is_empty() { MENU.gap + measure(&i.note) } else { 0.0 };
+            measure(&i.label) + note
+        }).fold(0.0, f32::max);
         label + gap + pop::SLOT + MENU.pad_l + MENU.pad_r + 2.0 * MENU.inset
     };
     let width = match kind {
@@ -337,19 +365,27 @@ pub fn picker<S: PickerHost>(s: &S, p: &Pal) -> El {
             group = &item.group;
         }
         let key = item.key.clone();
-        let is_active = active.as_deref() == Some(key.as_str());
-        let mut o = Opt::new(format!("option-{key}"), item.label.clone()).active(is_active).checked(!is_add && item.key == selected);
+        let row_key = item.row_key.clone();
+        let is_active = active.as_deref() == Some(row_key.as_str());
+        let mut o = Opt::new(format!("option-{row_key}"), item.label.clone()).active(is_active).checked(!is_add && item.key == selected);
         if is_add {
             let tone = if is_active { crate::keycap::Tone::Selected } else { crate::keycap::Tone::Row };
             o = o.role("menuitem").lead(icon(&ic::PLUS, 16.0).color(p.icon_muted)).trailing(crate::keycap::chord(p, crate::keymap::Bind::OpenProject.keycaps(), crate::keycap::Size::Md, tone).key("hint"));
         } else {
             o = o.slides();
+            if kind == Kind::Agent && !item.note.is_empty() {
+                o = o.after(row().grow(1.0).shrink().min_w(0.0).justify_end()
+                    .child(text(item.note.clone()).font(UI).color(p.muted).truncate_fade()));
+                if !o.checked {
+                    o = o.trailing(el().w(pop::SLOT));
+                }
+            }
             if kind == Kind::Project && let Some(lead) = s.picker_project_lead(p, &item.key, &item.label) {
                 o = o.lead(lead);
             }
         }
-        let hover_key = key.clone();
-        let row = pop::option_tx(
+        let hover_key = row_key;
+        let option = pop::option_tx(
             p,
             MENU,
             o,
@@ -360,9 +396,9 @@ pub fn picker<S: PickerHost>(s: &S, p: &Pal) -> El {
         .tab_index(-1)
         .no_focus_ring();
         if is_add {
-            footer = Some(row);
+            footer = Some(option);
         } else {
-            list.option(row, is_active);
+            list.option(option, is_active);
         }
     }
     list.slide(s.knobs(), p, &s.pickers().search.text);

@@ -21,7 +21,7 @@ In OpenCode Code Mode, use `search({query:"artifact"})` and inspect the returned
 
 | Native tool | Input and use |
 |---|---|
-| `tools.opencode.artifact_create` | Supply `title`, `provider: "local"`, `visibility: "local"`, `entry` and `files` for a new static artifact. |
+| `tools.opencode.artifact_create` | Supply `title`, `provider: "local"`, `visibility: "local"`, `entry` and either `files` (UTF-8 text files) or `directory` (a local folder that may also contain binary assets such as rendered PDF pages), whichever the discovered tool advertises. Pass one, not both. |
 | `tools.opencode.artifact_read` | Pass `{id}`. Inspect `info`, `source`, `files` and `omitted` before editing. A snapshot is not a lock or proof of the current revision. |
 | `tools.opencode.artifact_update` | For an ordinary, explicitly requested edit only, send `{id, entry, files}`. This replaces files, not a patch. Never use for a Rune version, a review or a fallback. |
 
@@ -43,6 +43,19 @@ Use the normal local artifact creation tool. There is no server-side Slides type
 - `deck.json`: `{"v":4,"title":"Project","cover":"intro","order":["intro","goals"]}`. Keep unique stable IDs (1–96 ASCII letters, digits, underscores or hyphens). Never renumber existing IDs.
 - `index.html`: a standalone document with one direct child `<main>` containing all 16:9 slides as sibling `<section data-slide="intro">` elements. Hide inactive sections with `hidden`. Do not nest sections. Put speaker notes in a hidden `<aside>` per slide. Use unique element IDs for edit targets. Use real HTML text rather than a canvas for editable PowerPoint output.
 - One standalone `<id>.html` per slide, with the same styles, content and notes, visible by default. Keep navigation outside the sections, in a direct child `<nav>` of the body. Ignore navigation keys in text fields and editable elements. Verify the manifest, entry and individual files agree after every change.
+
+### Source PDF presentation
+
+When the user supplies a multi-page PDF as the source for a presentation:
+
+- Each source PDF page becomes exactly one slide in the same deck, in source page order. Never put several pages on one slide, stack them into a single long page or strip, crop across page boundaries, or merge adjacent pages.
+- Run the bundled converter (stdlib + the already-installed `pdftoppm`; no installs or network):
+  ```
+  python3 <skill-dir>/scripts/pdf_to_slides.py <source.pdf> --out <new-folder>
+  ```
+  From the repository root that is `python3 skills/overtune-artifacts/scripts/pdf_to_slides.py <source.pdf> --out <new-folder>`. The script never overwrites an existing folder, renders one JPEG per PDF page at the source aspect ratio with the longer side capped by `--max-side` (default 1280 px), and writes deterministic `deck.json`, `index.html` and `page-N.html` files with each page embedded as a UTF-8 JPEG data URI. It enforces the Slides/artifact limits (1–512 pages, 25 MiB per file, 100 MiB total; the duplicated data URIs in `index.html` count). If `pdftoppm` is missing or the script rejects a limit, stop and report that instead of faking the conversion.
+- Publish the created folder with the normal local creation tool: pass its `files` map (all files are UTF-8 text, so the same map works for `artifact_update`) or, when the tool advertises it, its `directory`. Keep the generated `page-1..page-N` IDs and order; do not rewrite or merge the pages.
+- Keep `object-fit: contain` in the 16:9 slide frame so a page with a different aspect ratio gets letterboxing rather than cropping or stretching. Verify the slide count equals the source PDF page count and every slide is individually navigable.
 
 ## Review and version copies in Rune
 

@@ -113,6 +113,39 @@ pub fn destination_origin(input: &str) -> Option<String> {
     Some(format!("{scheme}://{host_port}"))
 }
 
+/// Проверяет адрес исследовательской вкладки до загрузки и при перенаправлениях.
+pub fn research_url(input: &str) -> bool {
+    let Some(rest) = input.strip_prefix("https://") else { return false };
+    if !is_public_http_url(input) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains(':') && !authority.ends_with(']') && !authority.ends_with(":443") {
+        return false;
+    }
+    let (page, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    if !fragment.is_empty() {
+        let Some(decoded) = percent_decode(fragment) else { return false };
+        if decoded.contains('=') && !decoded.split('&').all(|field| {
+            field.split_once('=').is_some_and(|(key, value)| {
+                matches!(key, "page" | "section" | "line") && value.parse::<u32>().is_ok()
+            })
+        }) {
+            return false;
+        }
+    }
+    let Some((_, query)) = page.split_once('?') else { return true };
+    query.split('&').all(|pair| {
+        let raw = pair.split_once('=').map_or(pair, |(key, _)| key);
+        let Some(decoded) = percent_decode(raw) else { return false };
+        let key = decoded.to_ascii_lowercase().replace(['-', '_', '.', '+', ' '], "");
+        let key = key.trim();
+        !matches!(key, "code" | "sig" | "jwt" | "auth" | "session" | "key")
+            && !["token", "secret", "password", "passwd", "signature", "apikey", "accesskey", "authorization", "credential"]
+                .iter().any(|part| key.contains(part))
+    })
+}
+
 /// Whether `input` is an `http:` or `https:` URL refused solely for embedded credentials (`policy.ts:80`).
 pub fn is_http_with_credentials(input: &str) -> bool {
     let trimmed = input.trim();

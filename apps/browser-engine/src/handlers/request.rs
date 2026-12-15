@@ -49,6 +49,9 @@ wrap_resource_request_handler! {
                 return if is_about_blank(&url) { ReturnValue::CONTINUE } else { ReturnValue::CANCEL };
             }
             let roots = self.file_roots.lock().unwrap().clone();
+            if self.prompts.research && !is_about_blank(&url) && !browser_policy::research_url(&url) {
+                return ReturnValue::CANCEL;
+            }
             if browser_policy::subresource_allowed(&url, &roots) {
                 ReturnValue::CONTINUE
             } else {
@@ -70,7 +73,9 @@ wrap_resource_request_handler! {
                 return;
             }
             let target = new_url.to_string();
-            if crate::extensions::manifest::is_pdf_extension_url(&target) {
+            if (self.prompts.research && !browser_policy::research_url(&target))
+                || crate::extensions::manifest::is_pdf_extension_url(&target)
+            {
                 *new_url = CefString::from("");
                 return;
             }
@@ -234,6 +239,10 @@ wrap_request_handler! {
             let (url, referrer) = request
                 .map(|r| (CefString::from(&r.url()).to_string(), CefString::from(&r.referrer_url()).to_string()))
                 .unwrap_or_default();
+            if self.prompts.research && !is_about_blank(&url) && !browser_policy::research_url(&url) {
+                emit_refused(&self.out_tx, self.tab_id, browser_policy::Refusal::Blocked);
+                return 1;
+            }
             // Fail closed before `on_request_context_initialized` finishes verifying prefs
             // (and while a remote context is suspended): cancel every non-`about:blank` navigation.
             if !self.context_ready.load(Ordering::Acquire) {
@@ -338,6 +347,9 @@ wrap_request_handler! {
                 return 1;
             }
             let url = target_url.map(CefString::to_string).unwrap_or_default();
+            if self.prompts.research && !browser_policy::research_url(&url) {
+                return 1;
+            }
             // With the PDF viewer off, Chromium swaps a PDF in a sub-frame for its own placeholder, a
             // `data:` page of about 30 kB, and opens it through here without a gesture; CEF would load
             // it in the main frame, over the page. It stays cancelled, but silently: no top-level

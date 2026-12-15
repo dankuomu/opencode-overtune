@@ -34,10 +34,13 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
 
 /// The model list, as Desktop's (`packages/app/src/providers/models/picker-sections.ts`
 /// `pickerSections`, `select-dialog.tsx`): with no search, Favorites then Recent lead it, each
-/// only when it has a model (with their provider after the name), and their models leave their
-/// provider's group, so none is listed twice. Console workspace providers list together at the
-/// first managed provider's position (even when a search hides the workspace root). Free models
-/// leave their provider for a group of their own, always last (both when browsing and searching).
+/// only when it has a model (with their provider after the name), and their models also stay in
+/// their provider's group. Official hides Favorites/Recent models in the provider group to avoid
+/// listing them twice, but that makes quick access remove models from their provider; Overtune
+/// issue #1 keeps each model once in Recent/Favorites and once in its provider list. Console
+/// workspace providers list together at the first managed provider's position (even when a
+/// search hides the workspace root). Free models leave their provider for a group of their own,
+/// always last (both when browsing and searching).
 ///
 /// A search lists what it finds best first (an exact field match, then prefix, substring, or
 /// letters in order, with the newest model breaking ties), each provider's models together:
@@ -48,12 +51,18 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
 /// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
 pub(super) fn model_items(pk: &Pickers, current: &str, grouped: bool) -> Vec<Item> {
     let balance = balance_twins(&pk.catalog.models);
-    // Rows are grouped by the provider's id; the header says its name as sent.
-    let item = |m: &Model, group: &str, heading: &str, note: bool| Item {
-        key: m.key.to_string(), label: m.name.to_string(), group: group.to_owned(), heading: heading.to_owned(),
-        note: if note { m.group.to_string() } else { String::new() }, free: m.free(),
-        balance: m.provider() == "opencode" && balance.contains(m.id()), latest: m.latest(),
-        workspace: None,
+    // Rows are grouped by the provider's id; the header says its name as sent. `row_key` includes
+    // the section group so the same model's Recent/Favorites row and provider row have distinct
+    // UI identities while `key` stays the canonical `provider:id` for selection (issue #1).
+    let item = |m: &Model, group: &str, heading: &str, note: bool| {
+        let key = m.key.to_string();
+        let row_key = format!("{group}:{key}");
+        Item {
+            key, row_key, label: m.name.to_string(), group: group.to_owned(), heading: heading.to_owned(),
+            note: if note { m.group.to_string() } else { String::new() }, free: m.free(),
+            balance: m.provider() == "opencode" && balance.contains(m.id()), latest: m.latest(),
+            workspace: None,
+        }
     };
     let current = &pk.standard_key(current);
     let provider_filter = pk.provider_filter.as_deref();
@@ -111,9 +120,10 @@ pub(super) fn model_items(pk: &Pickers, current: &str, grouped: bool) -> Vec<Ite
             prefs,
         ));
         if grouped { recent.truncate(3); }
+        // Recent/Favorites are quick access, not a replacement for the provider list (issue #1).
         let mut rest: Vec<(usize, &Model)> = dedup_aliases(
             pk.catalog.models.iter()
-                .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m) && !favorites.iter().chain(&recent).any(|x| same_name(m, x))),
+                .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m)),
             current,
             prefs,
         )

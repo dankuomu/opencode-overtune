@@ -132,6 +132,11 @@ impl EngineManager {
             is_allowed_ext_url = matched_ext;
             let target_url = if is_allowed_ext_url.is_some() {
                 url
+            } else if matches!(effective_context, crate::wire::ContextKind::Research)
+                && url != "about:blank" && !browser_policy::research_url(url)
+            {
+                refused_reason = Some(browser_policy::Refusal::Blocked.code().to_owned());
+                "about:blank"
             } else if let Some(why) = browser_policy::frame_guard(url, true, &file_roots) {
                 refused_reason = Some(why.code().to_owned());
                 "about:blank"
@@ -214,7 +219,9 @@ impl EngineManager {
             #[cfg(not(target_os = "linux"))]
             (),
         );
-        let prompts = Arc::new(crate::prompts::TabPrompts::default());
+        let mut prompts = crate::prompts::TabPrompts::default();
+        prompts.research = matches!(effective_context, crate::wire::ContextKind::Research);
+        let prompts = Arc::new(prompts);
         prompts.open_as(agent_driven, preview_grant.is_some());
         *prompts.proxy.lock().unwrap() = proxy_cfg;
         let favicon = Arc::new(crate::favicon::TabFavicon::default());

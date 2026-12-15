@@ -78,6 +78,7 @@
   "rune.composer.shell.needsSession.description": "Сначала отправьте промпт, чтобы начать сессию.",
   "rune.composer.shell.noQueue": "Команды оболочки нельзя поставить в очередь",
   "rune.composer.shell.noQueue.description": "Нажмите Enter, чтобы выполнить сейчас.",
+  "rune.composer.speedUsageWarning": "Режимы Fast и Ultrafast могут расходовать больше токенов, чем стандартный.",
   "rune.composer.starting": "Запуск сессии…",
   "rune.composer.uploading": "Загрузка…",
   "rune.connect.form.placeholder": "Введите свой ответ…",

@@ -11,11 +11,38 @@ use super::{SessionAttachment, captures};
 use crate::App;
 
 impl SessionAttachment {
+    pub(in super::super) fn research_url(raw: &str) -> bool {
+        url::Url::parse(raw).is_ok_and(|url| browser_policy::research_url(url.as_str()))
+    }
+
+    pub(in super::super) fn research_mode(&self, app: &App) -> Option<bool> {
+        let restricted = |agent: &str| {
+            let id = if agent.is_empty() { crate::servers::runtime::default_agent(app, &self.server_key)? } else { agent };
+            Some(matches!(id, "overtune-mode-plantune" | "overtune-mode-chattune"))
+        };
+        if self.server_key == *crate::servers::runtime::active(app) {
+            return app.session_untracked(&self.session_id).and_then(|s| restricted(s.agent.as_str()));
+        }
+        crate::servers::runtime::with_parked_session_data(app, &self.server_key, |sessions, _| {
+            sessions.iter().find(|s| s.id == self.session_id).and_then(|s| restricted(s.agent.as_str()))
+        }).flatten()
+    }
+
+    fn visible_tab(context: &browser_pane::ContextKind, research: Option<bool>) -> bool {
+        let Some(research) = research else { return false };
+        match context {
+            browser_pane::ContextKind::Private => false,
+            browser_pane::ContextKind::Research => research,
+            _ => !research,
+        }
+    }
+
     /// Reconciles this session's `tab_<uuid> <-> host_tab_id` map against `BrowserHost` strictly
     /// scoped to `self.session_id`, excluding `ContextKind::Private` tabs.
     pub fn sync_tabs(&mut self, app: &mut App) -> (BrowserState, u64) {
         self.renderer_epoch
             .get_or_insert_with(|| app.workspace_panes.browser.host.renderer_epoch());
+        let research = self.research_mode(app);
         let host_ids: Vec<u64> = app
             .workspace_panes
             .browser
@@ -29,7 +56,8 @@ impl SessionAttachment {
                             .browser
                             .host
                             .tab(id)
-                            .is_some_and(|t| !matches!(t.context, browser_pane::ContextKind::Private))
+                            .is_some_and(|t| Self::visible_tab(&t.context, research)
+                                && (research == Some(false) || t.url.is_empty() || t.url == "about:blank" || Self::research_url(&t.url)))
                     })
                     .collect()
             })
@@ -208,7 +236,9 @@ impl SessionAttachment {
                     .into(),
             );
         };
-        if matches!(tab.context, browser_pane::ContextKind::Private) {
+        if !Self::visible_tab(&tab.context, self.research_mode(app))
+            || (tab.context == browser_pane::ContextKind::Research && !Self::research_url(&tab.url))
+        {
             return Err("Agent browser tools cannot access private tabs.".into());
         }
         Ok(host_id)

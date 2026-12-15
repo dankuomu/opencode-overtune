@@ -213,6 +213,7 @@ pub enum ContextKind {
     },
     /// Per-tab ephemeral private context (keyed strictly by `tab_id`).
     Private,
+    Research,
     /// Per-remote-server isolated context keyed strictly by canonical server identity.
     RemoteServer {
         #[serde(alias = "partition")]

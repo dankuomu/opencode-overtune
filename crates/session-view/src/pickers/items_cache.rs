@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rune::Tracked;
 use rustc_hash::FxHasher;
 
-use super::{Item, PickerCatalog, Pickers, PickersState};
+use super::{FAVORITES, Item, PickerCatalog, Pickers, PickersState, RECENT};
 
 thread_local! {
     static EMPTY_ITEMS: Rc<[Item]> = Rc::from([]);
@@ -120,6 +120,9 @@ impl<'a> IntoIterator for &'a PickerItems {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ModelItemsStamp {
     subscriptions: Option<super::Subscriptions>,
+    /// Narrow drawer rows are provider-only; kept apart from `subscriptions` because a wide
+    /// window with the models plugin disabled also has `subscriptions == None`.
+    drawer: bool,
     catalog_id: u64,
     catalog_ver: u64,
     models_ptr: usize,
@@ -130,7 +133,13 @@ struct ModelItemsStamp {
 }
 
 impl ModelItemsStamp {
-    fn capture(pk: &Pickers, cat: &PickerCatalog, state: &PickersState, subscriptions: Option<super::Subscriptions>) -> Self {
+    fn capture(
+        pk: &Pickers,
+        cat: &PickerCatalog,
+        state: &PickersState,
+        subscriptions: Option<super::Subscriptions>,
+        drawer: bool,
+    ) -> Self {
         let prefs = &state.prefs;
         let mut h = FxHasher::default();
         prefs.favorites.hash(&mut h);
@@ -138,6 +147,7 @@ impl ModelItemsStamp {
         prefs.user.hash(&mut h);
         Self {
             subscriptions,
+            drawer,
             catalog_id: Tracked::id(&pk.catalog),
             catalog_ver: Tracked::version(&pk.catalog),
             models_ptr: Arc::as_ptr(&cat.models.0).addr(),
@@ -231,20 +241,30 @@ impl Pickers {
         current_provider: &str,
         current_id: &str,
         subscriptions: Option<super::Subscriptions>,
+        drawer: bool,
         build: impl FnOnce(bool) -> Vec<Item>,
     ) -> PickerItems {
         // Subscribe the enclosing `rune::region` to both cells even on a cache hit.
         let cat = &*self.catalog;
         let state = &*self.state;
-        let stamp = ModelItemsStamp::capture(self, cat, state, subscriptions);
+        let stamp = ModelItemsStamp::capture(self, cat, state, subscriptions, drawer);
         let provider_filter = state.provider_filter.as_deref();
         if let Some(hit) = state.items_cache.get(&stamp, &state.search.text, provider_filter, current_provider, current_id) {
             return hit;
         }
-        let built = match subscriptions {
-            Some(plans) if state.search.text.trim().is_empty() && provider_filter.is_none() =>
-                super::sections::group(self, plans, build(true)),
-            _ => PickerItems::from_vec(build(false)),
+        let built = if drawer {
+            // The narrow model drawer renders provider rows only; its keyboard highlight and
+            // Enter resolution must use the same filtered rows, so filtering lives here in the
+            // shared row source instead of in the drawer renderer.
+            let mut items = build(false);
+            items.retain(|item| item.group != FAVORITES && item.group != RECENT);
+            PickerItems::from_vec(items)
+        } else {
+            match subscriptions {
+                Some(plans) if state.search.text.trim().is_empty() && provider_filter.is_none() =>
+                    super::sections::group(self, plans, build(true)),
+                _ => PickerItems::from_vec(build(false)),
+            }
         };
         state.items_cache.store(stamp, &state.search.text, provider_filter, current_provider, current_id, built.clone());
         built

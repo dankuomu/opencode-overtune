@@ -190,6 +190,7 @@
   "rune.composer.shell.needsSession.description": "Send a prompt first to start one.",
   "rune.composer.shell.noQueue": "Shell commands can't be queued",
   "rune.composer.shell.noQueue.description": "Press Enter to run it now.",
+  "rune.composer.speedUsageWarning": "Fast and Ultrafast speeds may use more tokens than Standard.",
   "rune.composer.starting": "Starting a session…",
   "rune.composer.uploading": "Uploading…",
   "rune.connect.form.placeholder": "Type your answer",

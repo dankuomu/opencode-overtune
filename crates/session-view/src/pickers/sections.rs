@@ -210,20 +210,8 @@ pub(super) fn group(pk: &Pickers, subscriptions: Subscriptions, items: Vec<Item>
     let mut groups: [Vec<Item>; GROUPS.len()] = std::array::from_fn(|_| Vec::new());
     let mut tail = Vec::new();
     for mut item in items {
-        if matches!(item.group.as_str(), FAVORITES | RECENT) {
-            let top = if item.group == RECENT {
-                Group::Recent
-            } else {
-                Group::Favorites
-            };
-            if pk.sections[top as usize] == Disclosure::Closed
-                && let Some(model) = pk.catalog.models.find_key(&item.key)
-            {
-                groups[top as usize].push(item.clone());
-                item.group = model.provider().to_owned();
-                item.heading = std::mem::take(&mut item.note);
-            }
-        }
+        // Favorites/Recent models also live in their provider's list, so a collapsed section
+        // needs no backfill into that group (issue #1).
         if item.workspace.is_some() || item.group == FREE {
             tail.push(item);
             continue;
