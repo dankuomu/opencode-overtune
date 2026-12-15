@@ -30,8 +30,9 @@ fn narrow_tabs_trigger(s: &App, p: &Pal) -> El {
     use crate::narrow::NarrowHost as _;
     use std::hash::{DefaultHasher, Hash, Hasher};
 
+    let show_avatar = s.tab_layout() != TabLayout::Overtune || s.active_session_id().is_none();
     if s.narrow_state().tabs.is_open() {
-        return crate::narrow::tabs::trigger(s, p);
+        return crate::narrow::tabs::trigger(s, p, show_avatar);
     }
     let _ = &*s.appearance_state.icons;
     let current = s.current_tab();
@@ -47,6 +48,7 @@ fn narrow_tabs_trigger(s: &App, p: &Pal) -> El {
             rune::Tracked::version(&s.appearance_state.icons),
         ),
         count,
+        show_avatar,
         current.as_deref(),
     )
         .hash(&mut h);
@@ -71,7 +73,7 @@ fn narrow_tabs_trigger(s: &App, p: &Pal) -> El {
         )
             .hash(&mut h);
     }
-    rune::memo("narrow-tabs-trigger", h.finish(), || crate::narrow::tabs::trigger(s, p))
+    rune::memo("narrow-tabs-trigger", h.finish(), || crate::narrow::tabs::trigger(s, p, show_avatar))
 }
 
 /// The row, where this layout and platform keep one.

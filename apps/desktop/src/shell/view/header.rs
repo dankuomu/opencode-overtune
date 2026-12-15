@@ -197,7 +197,7 @@ pub(super) fn header_with_context(
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         rune::text::font_epoch(),
-        (c.sidebar_header(), c.lights_end.to_bits(), s.narrow()),
+        (c.sidebar_header(), c.lights_end.to_bits(), s.narrow(), s.tab_layout() == crate::layout_state::TabLayout::Overtune),
         session_view::style::touch_controls(),
         opencode_kit::model::project_sandboxes_version(),
         s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
@@ -243,16 +243,28 @@ fn header_in_with_toggle(
     let proj = dir.map(|d| super::project_or_dir(project, d)).unwrap_or_default();
     let trail = info.map(|i| ancestors(s, i)).unwrap_or_default();
     let worktree = info.filter(|i| i.parent.is_none()).and(dir).and_then(|d| super::location::worktree_name(s, project, d));
-    let actions_ctx = header_actions_ctx(s, reserve_side, inset_end, status_el.is_some(), find_el.is_some());
-    let fit = fit(s, info, &proj, worktree.as_deref(), actions_ctx, scope);
-    let compact = fit.compact();
+    let overtune = s.tab_layout() == crate::layout_state::TabLayout::Overtune;
+    let fit = if overtune {
+        HeaderFit::Full
+    } else {
+        let actions_ctx = header_actions_ctx(s, reserve_side, inset_end, status_el.is_some(), find_el.is_some());
+        fit(s, info, &proj, worktree.as_deref(), actions_ctx, scope)
+    };
+    let compact = if overtune {
+        rune::memo::layout_with(&header_key(scope), |r| r[2] < 480.0).unwrap_or_else(|| s.narrow())
+    } else {
+        fit.compact()
+    };
 
     let mut location = row().key(session_scoped(scope, info, "header-location")).gap(0.0).center_y();
     let mut title_box = row().key(session_scoped(scope, info, "header-title")).gap(TITLE_GAP).center_y().grow(1.0).min_w(0.0);
     if let Some(info) = info {
-        let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse());
-        location = location.child(trigger);
-        location = location.child(separator(p, !trail.is_empty()));
+        // В Overtune проект уже виден в дереве (packages/app/src/session/session-identity-header.tsx).
+        if !overtune {
+            let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse());
+            location = location.child(trigger);
+            location = location.child(separator(p, !trail.is_empty()));
+        }
         if !trail.is_empty() {
             // Beside a subagent's ancestors the location takes at most 60% and gives way first.
             location = location.shrink().min_w(0.0);
@@ -337,6 +349,26 @@ fn header_in_with_toggle(
     // Mounted as a pinned top overlay sibling of `timeline-area` (while `header-sticky-spacer`
     // holds `.sticky_top(0.0)` inside the scroll view for `below_sticky` fade and 48 pt clearance).
     bar
+}
+
+pub(crate) fn narrow_actions_stamp(s: &App, id: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    (
+        id,
+        plugins::version(s),
+        plugins::context_snapshot(s, id, None).stamp,
+        crate::plugin_host::header_surfaces_version(s),
+        crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
+    ).hash(&mut h);
+    h.finish()
+}
+
+pub(crate) fn narrow_actions(s: &App, p: &Pal, info: &SessionInfo) -> El {
+    let compact = rune::memo::layout_with("narrow-location", |r| r[2] < 480.0).unwrap_or(true);
+    row().w_full().center_y().justify_end().gap(8.0)
+        .children(plugins::header_actions(s, p, info, None, compact, "", None))
 }
 
 /// `SessionHeaderSeparator`: a 13 pt `/` in `icon-faint`, `before` and `after` points of margin.
@@ -508,12 +540,15 @@ fn header_key(scope: &str) -> String {
 /// session's has Desktop's menu (a right-click, or the ⋯ button beside it) and renames when
 /// clicked; a subagent's is plain and takes at most 45% of the header.
 fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
+    let reduced = *s.appearance_state.reduced_motion;
     if info.parent.is_some() {
         // The page's one level-1 heading, as official's `<h1>`.
-        return vec![text(title_of(info)).key("title").role("heading").level(1).font(CRUMB).color(p.text).truncate_fade().px(4.0).py(6.0).shrink().min_w(0.0).dir(rune::Direction::Auto)];
+        let title = crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text, reduced)
+            .role("heading").level(1).px(4.0).py(6.0).shrink().min_w(0.0).dir(rune::Direction::Auto);
+        return vec![title];
     }
     let target = Target::on(crate::servers::runtime::active(s), &info.id, Spot::Header);
-    let dots_target = target.clone();
+
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let title = match crate::session_menu_view::field(s, p, &target, CRUMB) {
         // Done or cancelled, the rename hands focus back to the title's button (`message-timeline.tsx`).
@@ -533,16 +568,19 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
                 .child(if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
                     session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
                 } else {
-                    crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text)
+                    crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text, reduced)
                 });
             let t = row().key("title").dir(rune::Direction::Auto).role("heading").level(1).label(title_of(info)).min_w(0.0).shrink().child(b);
-            crate::session_menu::on(t, target)
+            crate::session_menu::on(t, target.clone())
         }
     };
+    if s.tab_layout() == crate::layout_state::TabLayout::Overtune {
+        return vec![title];
+    }
     // While its menu is open the `…` keeps its pressed wash and base ink (`[data-expanded]`,
     // `icon-button.css`), dropping hover; the title takes none.
     let dots = el().key("header-more").role("button").label_static(t!("common.moreOptions")).expanded(marked).size(28.0, 28.0).radius(6.0).center().focus_default(p).hover_motion(INSTANT, INSTANT)
-        .menu_button("header-more", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, dots_target.clone(), "header-more", tx))
+        .menu_button("header-more", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, target.clone(), "header-more", tx))
         .child(icon(&ic::OUTLINE_DOTS, 16.0).color(if marked { p.icon } else { p.icon_muted }));
     let dots = if marked { dots.fill(p.pressed) } else { dots.hover(p.hover).press(p.pressed) };
     vec![title, dots]

@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use opencode_kit::model::{SessionInfo, Transcript};
 use opencode_plugin_runtime::i18n::number as format_number;
-use opencode_plugin_runtime::ui_nodes::ring_icons;
+use opencode_plugin_runtime::ui_nodes::context_ring;
 use opencode_plugin_spec::{NumberFormat, NumberNotation, NumberStyle};
 use opencode_ui::odometer::odometer_end;
-use rune::{Align, El, Side, TextStyle, Tx, el, icon, row, text};
+use rune::{Align, El, Side, TextStyle, Tx, el, row, text};
 
 use crate::App;
 use crate::palette::Pal;
@@ -16,11 +16,6 @@ use crate::plugin_host::{Overlay, dormant, requests};
 use crate::view::INSTANT;
 
 use super::{native_enabled, plugin_message, scoped, with_colon_key};
-
-/// Ring icon dimensions for `ProgressCircle` in `compact` appearance (`ui_nodes.rs:694-700`).
-const RING_VIEW: f32 = 14.0;
-const RING_STROKE: f32 = 1.5;
-const RING_SIZE: f32 = 16.0;
 
 /// Usage metrics displayed in the header context ring (`indicator.tsx`).
 #[derive(Clone, Copy)]
@@ -154,7 +149,7 @@ pub(super) fn context_button(
         rune::Tracked::untracked(&s.plugins).half("context").map(|h| h.epoch.get()),
     );
     Some(rune::region_with(region_key.clone(), inputs, || {
-        let circle = compact_progress_circle(p, usage.percent.unwrap_or(0));
+        let circle = context_ring(p, usage.percent.unwrap_or(0));
         let btn_key = scoped(scope, "context-usage");
 
         if compact {
@@ -290,19 +285,4 @@ fn toggle_context_popover(app: &mut App, anchor: &str, tx: &mut Tx) {
     };
     crate::popover::motion::opening(&app.diag.knobs, tx);
     crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Header);
-}
-
-/// Compact 16 px `ProgressCircle` (`view: 14`, `stroke: 1.5`, `pal.q.layer4` track + `pal.icon`
-/// arc), sharing `opencode_plugin_runtime::ui_nodes::ring_icons`'s ephemeral icon cache.
-fn compact_progress_circle(p: &Pal, percent: u32) -> El {
-    let (track, arc) = ring_icons(RING_VIEW, RING_STROKE, percent.min(100));
-    let place = |e: El| e.pin(Some(0.0), Some(0.0), None, None);
-    let mut out = el().size(RING_SIZE, RING_SIZE);
-    if let Some(track) = track {
-        out = out.child(place(icon(track, RING_SIZE).color(p.q.layer4)));
-    }
-    if let Some(arc) = arc {
-        out = out.child(place(icon(arc, RING_SIZE).color(p.icon)));
-    }
-    out
 }

@@ -75,7 +75,18 @@ pub(super) fn tab_row(
     let editing = crate::session_menu_view::field(s, p, &target, UI_MED);
     let is_editing = editing.is_some();
     let ink = if highlighted || (!muted && mark.is_some()) { p.text } else { p.muted };
-    let make_title = || text(face.title.clone()).font(UI).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+    let reduced_motion = *s.appearance_state.reduced_motion;
+    let make_title = || {
+        text(face.title.clone())
+            .key(format!("title:{}", face.title))
+            .font(UI)
+            .color(ink)
+            .grow(1.0)
+            .shrink()
+            .a11y_hidden()
+            .dir(rune::Direction::Auto)
+            .transition(crate::title_change::title_transition(reduced_motion))
+    };
     let title_el = match editing {
         Some(field) => row().key("title").grow(1.0).shrink().min_w(0.0).child(field),
         None if status_el.is_some() || session_view::style::hover_none() => row()

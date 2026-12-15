@@ -171,13 +171,46 @@ module.exports.register = function (ctx, env) {
     function create_view(tab, key) {
         views.get(tab.Id)?.deck?.close();
         const comments = require("./artifact_comments.js").create(ctx, env, tab, key, { t, icon, notes, review });
-        const current = { key, state: PREVIEW, comments, change(event) {
+        let parts = null;
+        try { parts = JSON.parse(key); } catch {}
+        const current = { key, parts, tab, state: PREVIEW, comments, change(event) {
             comments.dismiss();
             current.state = step(current.state, event);
             refresh();
         } };
         views.set(tab.Id, current);
         return current;
+    }
+
+    // An agent save (`overtune.artifact.updated` from the host, shaped
+    // `{type, serverId, data:{id, sessionID}}`) refreshes only tabs showing that exact
+    // server + session + artifact, in place: no new tab, no focus change, no reload of other
+    // artifacts. The resource cache is dropped before reload so the new deck reads fresh files.
+    function refresh_saved(event) {
+        const data = event && event.data;
+        const id = data && data.id;
+        const sid = data && (data.sessionID || data.sessionId);
+        const server = event && event.serverId;
+        if (typeof id !== "string" || !ID.test(id) || typeof sid !== "string" || typeof server !== "string") return;
+        const hits = [];
+        for (const current of views.values()) {
+            const parts = current.parts;
+            if (!Array.isArray(parts) || parts[0] !== server || parts[1] !== sid || parts[2] !== id) continue;
+            hits.push(current);
+        }
+        if (!hits.length) return;
+        // Cache keys are per-server; the path prefix includes the query delimiter so `art_1`
+        // cannot drop `art_10`, and it drops the read before any reload starts so a render
+        // cannot repaint with the old resource.
+        Server.Invalidate(ROOT + "/" + id + "?");
+        for (const current of hits) {
+            const slide = current.deck?.current?.();
+            if (slide) current.resume = slide;
+            current.deck?.close();
+            delete current.deck;
+            if (current.tab && current.tab.IsOpen()) current.tab.Reload();
+        }
+        refresh();
     }
 
     function preview(view, props, tab) {
@@ -194,8 +227,10 @@ module.exports.register = function (ctx, env) {
         } else if (current.deck === undefined) {
             const data = resource(session, "/" + id).json?.data;
             if (data?.files && owns(session, data.info) && data.info.id === id) {
+                const initial = current.resume || review.initial_slide(key);
+                delete current.resume;
                 current.deck = require("./artifact_slides.js").create(ctx, env, tab, key, data, {
-                    t, comments, icon, strip, initial: review.initial_slide(key),
+                    t, comments, icon, strip, initial,
                 });
             }
         }
@@ -346,6 +381,7 @@ module.exports.register = function (ctx, env) {
         },
     });
     search.Changed.Connect(refresh);
+    Server.OnEvent("overtune.artifact.updated", { server: "*" }).Connect(refresh_saved);
     ctx.AddPanel({
         id: "artifacts", title: t("title"), icon: "file-tree", order: 14, transient: true,
         enabled: sid => Browser.Overtune() && Sessions.Get(sid) != null,

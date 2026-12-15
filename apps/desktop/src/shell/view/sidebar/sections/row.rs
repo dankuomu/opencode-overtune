@@ -102,7 +102,18 @@ fn build_pill(
     let is_editing = editing.is_some();
     let font = TextStyle { weight: UI_MED.weight, tracking: 0.0, ..UI };
     let ink = if active { p.text } else if picked { p.muted } else { p.faint };
-    let make_label = || text(face.title.clone()).font(font).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+    let reduced_motion = *s.appearance_state.reduced_motion;
+    let make_label = || {
+        text(face.title.clone())
+            .key(format!("title:{}", face.title))
+            .font(font)
+            .color(ink)
+            .grow(1.0)
+            .shrink()
+            .a11y_hidden()
+            .dir(rune::Direction::Auto)
+            .transition(crate::title_change::title_transition(reduced_motion))
+    };
     let title = match editing {
         Some(field) => row().key("title").grow(1.0).shrink().min_w(0.0).child(field),
         None if active || status.is_some() || drag_count.is_some() || session_view::style::hover_none() => {

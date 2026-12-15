@@ -295,6 +295,9 @@ impl PanelsHost for App {
             .and_then(|s| s.parse::<u64>().ok())
         {
             self.note_closing_browser_tab_viewport(pane, tid);
+            // The host owns the browser page: close it here so a failed, skipped, or dormant
+            // plugin `onClose` cannot leave a localhost/unresponsive page alive in the pane.
+            self.forget_browser_tab(tid);
         }
         if let Some(path) = key
             .strip_prefix("file:")

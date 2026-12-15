@@ -10,6 +10,7 @@ module.exports = plugin.defineWindow(ctx => {
     const t = key => I18n.T(key);
     const custom = require("./servers")(ctx, changed, t);
     const editors = { openrouter: ctx.CreateEditor(""), deepseek: ctx.CreateEditor("") };
+    let server_form = "closed";
     let scope;
     let saving = { kind: "idle" };
     let quotas = { kind: "idle" };
@@ -40,23 +41,26 @@ module.exports = plugin.defineWindow(ctx => {
         changed.Fire();
     }
 
-    function rings(source, inline = false) {
+    function rings(source) {
         const data = quotas.kind === "ready" ? quotas.windows[source] : null;
         const now = Date.now();
         const windows = [300, 10080].map(minutes => data?.find(item =>
             item.minutes === minutes && item.reset > now && Number.isFinite(item.left)
         )).filter(Boolean);
         if (!windows.length) return ui.text(t("connected"), { size: 12, color: "text-weak" });
-        return ui.row({ gap: 8, align: "center" }, windows.map(({ minutes, left }) => {
-            const label = t(minutes === 300 ? "hours" : "week");
-            const color = left <= 10 ? "status-danger" : minutes === 300 ? "avatar-cyan" : "avatar-purple";
-            const values = [ui.text(label, { size: 11, color: "text-weak" }),
-                ui.text(Math.round(left) + "%", { size: 12 })];
-            return ui.row({ gap: 4, align: "center" }, [
-                ui.progressCircle({ size: 18, strokeWidth: 3, percentage: left, track: "surface-4", progress: color }),
-                ...(inline ? values : [ui.col({ gap: 1 }, values)]),
-            ]);
-        }));
+        return ui.row({ gap: 5, align: "center", wrap: true }, [
+            ui.text(t("remaining"), { size: 11, color: "text-weak" }),
+            ...windows.map(({ minutes, left }) => {
+                const warning = left < 10 ? { progress: "status-danger" } : {};
+                if (Math.round(left) === 0) warning.track = "status-danger";
+                const period = t(minutes === 300 ? "hours" : "week");
+                const hint = period + " · " + t("remaining") + " " + left + "%";
+                return ui.row({ gap: 3, align: "center", label: hint, help: hint }, [
+                    ui.progressCircle({ size: 16, percentage: left, ...warning }),
+                    ui.text(period, { size: 11 }),
+                ]);
+            }),
+        ]);
     }
 
     function brand(name) {
@@ -75,7 +79,8 @@ module.exports = plugin.defineWindow(ctx => {
                 Dialog.Close();
                 Commands.Run("provider.connect", integration.id);
             }) }));
-        return ui.col({ ...CARD, key: name, justify: "center" }, content);
+        return ui.row({ ...CARD, key: name, minW: integration?.connected ? 235 : 192, minH: 40,
+            py: 6, justify: "between", opacity: source ? 1 : 0.65 }, content);
     }
 
     async function save_key(id, server, directory) {
@@ -108,6 +113,7 @@ module.exports = plugin.defineWindow(ctx => {
         const directory = props.directory || Composer.Directory();
         if (server !== scope) {
             scope = server;
+            server_form = "closed";
             for (const [id] of KEYS) editors[id].SetText("");
             custom.reset();
             saving = { kind: "idle" };
@@ -136,18 +142,24 @@ module.exports = plugin.defineWindow(ctx => {
             quotas = { kind: "idle" };
         }
         if (sources.length && quotas.kind === "idle") void refresh(server, sources);
-        if (props.quota) return rings(props.quota === "openai" ? "codex" : "claude", true);
-        const heading = key => ui.text(t(key), { size: 12, color: "text-weak" });
-        const rows = [heading("subscriptions"), ui.row({ gap: 7, w: "full" }, [
-            subscription(view, "OpenAI", openai, "codex"),
-            subscription(view, "Claude", claude, "claude"),
-            subscription(view, "Antigravity"),
-        ]), heading("keys")];
+        if (props.quota) return rings(props.quota === "openai" ? "codex" : "claude");
+        const heading = key => ui.text(t(key), { size: 12, color: "text-weak", wrap: true });
+        const rows = [
+            ui.text(t("title"), { size: 14, weight: "medium" }),
+            ui.text(t("description"), { size: 12, color: "text-weak", wrap: true }),
+            heading("subscriptions"),
+            ui.row({ gap: 7, w: "full", wrap: true }, [
+                subscription(view, "OpenAI", openai, "codex"),
+                subscription(view, "Claude", claude, "claude"),
+                subscription(view, "Antigravity"),
+            ]),
+            heading("keys"),
+        ];
         const connected = [];
         for (const [id, name] of KEYS) {
             const item = info(id);
             if (item.connections?.some(c => !c.status)) {
-                connected.push(ui.row({ ...CARD, key: id }, [brand(name), ui.box({ grow: 1 }),
+                connected.push(ui.row({ ...CARD, key: id, minW: 208 }, [brand(name), ui.box({ grow: 1 }),
                     ui.text(t("connected"), { size: 12, color: "status-success" })]));
                 continue;
             }
@@ -161,9 +173,20 @@ module.exports = plugin.defineWindow(ctx => {
                     disabled: busy || !item.methods?.some(m => m.type === "key") || !Server.CanWrite(), onPress: save }),
             ]));
         }
-        if (connected.length) rows.push(ui.row({ gap: 7, w: "full" }, connected));
+        if (connected.length) rows.push(ui.row({ gap: 7, w: "full", wrap: true }, connected));
         if (saving.kind === "error") rows.push(ui.text(t("failed"), { size: 12, color: "status-danger" }));
-        rows.push(heading("servers"), custom.render(view));
+        const expanded = server_form === "open";
+        rows.push(ui.row({ key: "server-disclosure", role: "button", label: t("servers"), w: "full",
+            align: "center", pad: 10, gap: 7, radius: 8, fill: "surface-1", hover: "surface-hover",
+            onPress: view.Handler(() => {
+                server_form = expanded ? "closed" : "open";
+                changed.Fire();
+            }),
+        }, [
+            ui.icon(expanded ? "chevron-down" : "chevron-right", { size: 14, color: "icon-weak" }),
+            ui.text(t("servers"), { size: 13, grow: 1, minW: 0, wrap: true }),
+        ]));
+        if (expanded) rows.push(heading("serverHint"), custom.render(view));
         return ui.col({ w: "full", gap: 7 }, rows);
     }
 
@@ -171,11 +194,12 @@ module.exports = plugin.defineWindow(ctx => {
     ctx.AddSlot({ id: "draft", at: "new-session.composer.after", render });
     ctx.AddDialog({ id: "setup", title: t("title"), size: "large",
         onDismiss: () => {
+            server_form = "closed";
             for (const [id] of KEYS) editors[id].SetText("");
             custom.reset();
         },
         render: (view, props) =>
-        ui.col({ w: "full", pad: 16, gap: 12 }, [ui.text(t("title"), { weight: "medium" }), render(view, props),
+        ui.col({ w: "full", pad: 16, gap: 12, scrollY: true }, [render(view, props),
             ui.button({ text: t("other"), variant: "ghost", onPress: view.Handler(() => {
                 Dialog.Close();
                 Commands.Run("provider.connect");

@@ -647,19 +647,40 @@ fn progress_circle(a: &mut NodeArgs) -> Result<El, String> {
     let stroke = a.number("strokeWidth").map_or(if indicator { 3.0 } else { 1.5 }, |s| s as f32);
     let size = a.number("size").map_or(view, |s| s as f32);
     let percent = a.number("percentage").unwrap_or(0.0).clamp(0.0, 100.0).round() as u32;
-    let (track, arc) = ring_icons(view, stroke, percent);
+    if !indicator && size == CONTEXT_RING_SIZE && a.get("strokeWidth").is_none()
+        && a.get("track").is_none() && a.get("progress").is_none()
+    {
+        return Ok(context_ring(&pal, percent));
+    }
+    Ok(progress_ring(
+        view, stroke, size, percent,
+        a.color("track").unwrap_or(pal.q.layer4),
+        a.color("progress").unwrap_or(pal.icon),
+        if indicator { a.color("overlay") } else { None },
+    ))
+}
+
+const CONTEXT_RING_SIZE: f32 = 16.0;
+
+/// Единое кольцо в шапке для контекста и подписок.
+pub fn context_ring(p: &Pal, percent: u32) -> El {
+    progress_ring(14.0, 1.5, CONTEXT_RING_SIZE, percent, p.q.layer4, p.icon, None)
+}
+
+fn progress_ring(view: f32, stroke: f32, size: f32, percent: u32, track_color: Color, progress: Color, overlay: Option<Color>) -> El {
+    let (track, arc) = ring_icons(view, stroke, percent.min(100));
     let place = |e: El| e.pin(Some(0.0), Some(0.0), None, None);
     let mut out = el().size(size, size);
     if let Some(track) = track {
-        out = out.child(place(rune_icon(&track, size).color(a.color("track").unwrap_or(pal.q.layer4))));
-        if let (true, Some(overlay)) = (indicator, a.color("overlay")) {
+        out = out.child(place(rune_icon(&track, size).color(track_color)));
+        if let Some(overlay) = overlay {
             out = out.child(place(rune_icon(track, size).color(overlay)));
         }
     }
     if let Some(arc) = arc {
-        out = out.child(place(rune_icon(arc, size).color(a.color("progress").unwrap_or(pal.icon))));
+        out = out.child(place(rune_icon(arc, size).color(progress)));
     }
-    Ok(out)
+    out
 }
 
 /// Maximum cached `(view, stroke, percent)` ring handles kept per thread.
@@ -675,7 +696,7 @@ fn insert_bounded<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, cap: usiz
 
 /// The ring's track and arc icons (`None` for an empty arc), sharing one cached track slot per
 /// `(view, stroke)` and bounded ephemeral arc entries regenerated transparently if evicted.
-pub fn ring_icons(view: f32, stroke: f32, percent: u32) -> (Option<OwnedIcon>, Option<OwnedIcon>) {
+fn ring_icons(view: f32, stroke: f32, percent: u32) -> (Option<OwnedIcon>, Option<OwnedIcon>) {
     thread_local! {
         static TRACKS: RefCell<HashMap<(u32, u32), DynamicIconId>> = RefCell::default();
         static ARCS: RefCell<HashMap<(u32, u32, u32), Option<DynamicIconId>>> = RefCell::default();

@@ -305,7 +305,7 @@ fn value(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: String, default: Val, per_s
     use crate::plugin_host::stores;
     let plugin = match name.as_str() {
         "slideStrip" if !per_session && vmx.half.is_builtin("overtune-sessions-tree") => Rc::from("browser"),
-        "showQuotaRings" if !per_session && vmx.half.is_builtin("overtune-sessions-tree") => Rc::from("opencode-daily"),
+        "showQuotaRings" | "quotaResetIcon" if !per_session && vmx.half.is_builtin("overtune-sessions-tree") => Rc::from("opencode-daily"),
         _ => vmx.half.id.clone(),
     };
     let default = Data::from_val(ctx, default);

@@ -680,6 +680,7 @@ pub fn closed(app: &mut App, plugin: &str, session: &str, tab: &str, tx: &mut Tx
     #[cfg(not(target_arch = "wasm32"))]
     if plugin == crate::surfaces::browser::PLUGIN
         && let Ok(id) = tab.parse::<u64>()
+        && app.workspace_panes.browser.host.tab(id).is_some()
     {
         app.workspace_panes.browser.closing_tabs.insert(id);
     }

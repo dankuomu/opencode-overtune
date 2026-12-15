@@ -175,7 +175,7 @@ impl App {
         self.react_with(e, None)
     }
 
-    fn react_with(&mut self, e: &StreamEvent, tx: Option<&mut Tx>) -> bool {
+    fn react_with(&mut self, e: &StreamEvent, mut tx: Option<&mut Tx>) -> bool {
         let (ty, data, done) = (e.ty.as_str(), e.data.as_ref(), &e.done);
         let sid = data["sessionID"].as_str().unwrap_or("");
         if let Some(raw) = e.raw_progress.as_deref() {
@@ -206,6 +206,10 @@ impl App {
                 self.fixture_run.served.record(ty, data);
             }
             crate::plugin_host::server_event(self, ty, &e.data);
+        }
+        for id in e.artifact_updates.iter() {
+            let data = Arc::new(serde_json::json!({ "id": id.as_ref(), "sessionID": sid }));
+            crate::plugin_host::server_event(self, "overtune.artifact.updated", &data);
         }
         if matches!(
             ty,
@@ -406,6 +410,13 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if done.renamed
+            && let Some(title) = data["title"].as_str()
+            && let Some(tx) = tx.as_deref_mut()
+        {
+            let server = servers::runtime::active(self).clone();
+            crate::title_change::session_title_updated(self, &server, sid, title, tx);
         }
         changed |= self.invalidate_catalogs_on_event(ty, data, tx);
         changed |= crate::session::meta::flags::on_sse_event(self, ty, data);

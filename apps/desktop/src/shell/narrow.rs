@@ -104,6 +104,9 @@ impl NarrowHost for App {
     fn location_bar_stamp(&self, session_id: &str) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
+        if self.tab_layout() == crate::layout_state::TabLayout::Overtune {
+            return Some(crate::view::narrow_actions_stamp(self, session_id));
+        }
         // Establish reactive subscriptions for projects, async icons, worktree inventory, and
         // location popup state without dereferencing `self.sessions` (so `SessionInfo.cost` ticks
         // never invalidate the narrow location bar or enclosing view).
@@ -167,6 +170,9 @@ impl NarrowHost for App {
 
     fn location_trigger(&self, p: &Pal, session_id: &str) -> Option<El> {
         let info = self.session_untracked(session_id)?;
+        if self.tab_layout() == crate::layout_state::TabLayout::Overtune {
+            return Some(crate::view::narrow_actions(self, p, info));
+        }
         let project = self.project_for_session(info);
         let name = crate::view::project_or_dir(project, &info.directory);
         let worktree = info

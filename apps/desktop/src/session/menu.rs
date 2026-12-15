@@ -402,6 +402,7 @@ impl Feature<App> for SessionMenuFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&MENUS);
+        builder.register_slot(&crate::title_change::ARRIVALS);
         builder.add_command(
             CommandEntry::<App>::from_key(
                 "rename",
@@ -593,5 +594,12 @@ impl Feature<App> for SessionMenuFeature {
                 |s, now, tx| poll_delete(s, now, tx),
             )
             .after("session_menu.poll_rename");
+        builder
+            .schedule(
+                crate::tick::stage::DERIVE_COMPOSER,
+                "session_menu.title_change",
+                |s, now, tx| crate::title_change::poll(s, now, tx),
+            )
+            .after("session_menu.poll_delete");
     }
 }

@@ -49,6 +49,9 @@ pub struct PreparedToolFinish {
     pub(crate) prepared: ToolPayload,
     /// Parsed file attachments from `content[]`.
     pub files: Vec<Attachment>,
+    /// Artifact IDs saved by a successful `execute` call's completed `opencode.artifact_update`
+    /// tool calls (from `metadata.toolCalls`, `packages/core/src/codemode/tool.ts:58-66`).
+    pub(crate) artifact_updates: Box<[Box<str>]>,
 }
 
 /// Worker-prepared `session.tool.progress` payload: `metadata` already scanned and spliced
@@ -123,6 +126,25 @@ impl PreparedToolPayload {
         match self {
             Self::Called(c) => c.wire_name.as_deref(),
             Self::Finished(f) => f.wire_name.as_deref(),
+        }
+    }
+
+    /// Known tool name, from the wire or the stream accumulator's `session.tool.input.started`
+    /// cache (success/failure events omit the name in the schema).
+    #[inline]
+    pub fn tool_name(&self) -> Option<&str> {
+        match self {
+            Self::Called(c) => c.scanned_name.as_deref().or(c.wire_name.as_deref()),
+            Self::Finished(f) => f.scanned_name.as_deref().or(f.wire_name.as_deref()),
+        }
+    }
+
+    /// Artifact IDs updated by a successful `execute` call (empty for all other events).
+    #[inline]
+    pub fn artifact_updates(&self) -> &[Box<str>] {
+        match self {
+            Self::Called(_) => &[],
+            Self::Finished(f) => &f.artifact_updates,
         }
     }
 
@@ -216,6 +238,11 @@ impl PreparedToolFinish {
         let meta_obj = raw_meta.filter(|m| m.trim_start().starts_with('{'));
         let has_wire_meta = meta_obj.is_some();
         let scan_name = known_name.unwrap_or("");
+        let artifact_updates = if ok && scan_name == "execute" {
+            artifact_updates_from_execute_meta(meta_obj.unwrap_or(""))
+        } else {
+            Box::new([])
+        };
         // Set `has_code = true` so `scan_output_facts` always computes `clean_output_lines` while
         // uncompressed text is hot in cache; `rebind_from_running` clears it if unneeded.
         #[allow(clippy::field_reassign_with_default)]
@@ -265,6 +292,7 @@ impl PreparedToolFinish {
             mutates_files_meta,
             prepared,
             files,
+            artifact_updates,
         }
     }
 
@@ -285,7 +313,62 @@ impl PreparedToolFinish {
             .saturating_add(self.scanned_name.as_deref().map_or(0, str::len))
             .saturating_add(self.prepared.heap_bytes())
             .saturating_add(files_bytes)
+            .saturating_add(self.artifact_updates.iter().fold(0usize, |acc, id| {
+                acc.saturating_add(id.len()).saturating_add(std::mem::size_of::<Box<str>>())
+            }))
     }
+}
+
+impl PreparedToolFinish {
+    /// Extracts completed artifact update IDs from a raw `session.tool.success` event's
+    /// `metadata.toolCalls` (used when an event arrives without the SSE worker's prepared payload).
+    pub fn artifact_updates_from_metadata(meta: &Value) -> Box<[Box<str>]> {
+        let Some(calls) = meta.get("toolCalls").and_then(Value::as_array) else {
+            return Box::new([]);
+        };
+        artifact_updates_from_calls(calls)
+    }
+}
+
+fn artifact_updates_from_calls(calls: &[Value]) -> Box<[Box<str>]> {
+    let mut out: Vec<Box<str>> = Vec::new();
+    for call in calls {
+        if call["status"] != "completed" {
+            continue;
+        }
+        let tool = call["tool"].as_str().unwrap_or("");
+        if !matches!(
+            tool,
+            "opencode.artifact_update" | "opencode_artifact_update" | "artifact_update"
+        ) {
+            continue;
+        }
+        let input = &call["input"];
+        let Some(id) = input["id"]
+            .as_str()
+            .or_else(|| input["artifactId"].as_str())
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !out.iter().any(|existing| existing.as_ref() == id) {
+            out.push(id.to_owned().into_boxed_str());
+        }
+    }
+    out.into_boxed_slice()
+}
+
+/// Extracts completed artifact update IDs from a `success` event's `metadata.toolCalls`.
+/// Only parses when the metadata mentions an artifact update at all, keeping ordinary tool
+/// calls zero-allocation.
+fn artifact_updates_from_execute_meta(raw_meta: &str) -> Box<[Box<str>]> {
+    if !raw_meta.contains("artifact_update") || !raw_meta.contains("\"toolCalls\"") {
+        return Box::new([]);
+    }
+    let Ok(meta) = crate::json::from_str::<Value>(raw_meta) else {
+        return Box::new([]);
+    };
+    PreparedToolFinish::artifact_updates_from_metadata(&meta)
 }
 
 impl ToolPayload {

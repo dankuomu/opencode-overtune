@@ -266,6 +266,20 @@ pub fn open_link(host: &mut dyn FilesHost, sid: &str, from: Option<&str>, href: 
     let base = from.map_or("", opencode_kit::path::parent);
     let dir = link_directory(host, sid);
     let home = host.home_directory().into_owned();
+    let trimmed = href.trim();
+    let plain = {
+        let m = tx.mods();
+        !m.shift && !m.ctrl && !m.cmd && !m.alt && !m.logo
+    };
+    // Artifact tool output carries the server-relative view route. Open it through the same
+    // isolated preview grant as `artifact://` and same-server absolute links instead of letting
+    // classify() treat it as a filesystem path (/api/... -> Link::Outside).
+    if plain
+        && trimmed.starts_with("/api/experimental/artifacts/")
+        && host.try_open_artifact_link(sid, trimmed)
+    {
+        return;
+    }
     let mut classified = classify(href, base, &dir, &home);
     if matches!(classified, Link::Outside { .. })
         && let Some(phys) = host.session_physical_directory(sid)
@@ -278,8 +292,6 @@ pub fn open_link(host: &mut dyn FilesHost, sid: &str, from: Option<&str>, href: 
     }
     match classified {
         Link::Web(url) => {
-            let m = tx.mods();
-            let plain = !m.shift && !m.ctrl && !m.cmd && !m.alt && !m.logo;
             if !(plain && host.try_open_artifact_link(sid, &url)) {
                 open_web(host, Some(sid), href, from.is_some(), tx);
             }
