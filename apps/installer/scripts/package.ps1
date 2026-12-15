@@ -86,6 +86,17 @@ function Invoke-Cargo([string[]] $Arguments) {
 if ($Payload) {
     $embed = (Resolve-Path $Payload).Path
 } else {
+    $engineOut = $null
+    if ($channel -like 'overtune-*') {
+        $engineOut = Join-Path $Out "browser-engine-$Arch"
+        & (Join-Path $root 'apps/browser-engine/scripts/package-windows.ps1') -Arch $Arch -Out $engineOut -Cargo $Cargo
+        $engineIndex = Get-Content -Raw (Join-Path $engineOut 'index.json') | ConvertFrom-Json
+        $engine = $engineIndex.release.targets."windows-$Arch"
+        $engineArchive = Join-Path $engineOut $engine.url
+        if ((Get-FileHash -Algorithm SHA256 $engineArchive).Hash -ne $engine.sha256) { throw 'Browser Engine SHA-256 mismatch' }
+        $env:OPENCODE_BROWSER_ENGINE_SOURCE = 'bundled'
+        $env:OPENCODE_BROWSER_ENGINE_TRUST = "sha256:$($engine.sha256)"
+    }
     $envTrainLayout = if ($env:OPENCODE_RUNE_PGO_TRAIN_LAYOUT) { $env:OPENCODE_RUNE_PGO_TRAIN_LAYOUT.Trim().ToLowerInvariant() } else { '' }
     if ($envTrainLayout -and $envTrainLayout -notin @('dll', 'one-file')) {
         throw "Invalid OPENCODE_RUNE_PGO_TRAIN_LAYOUT '$envTrainLayout' (expected 'dll' or 'one-file')."
@@ -176,6 +187,11 @@ if ($Payload) {
     $stage = Join-Path $Out 'stage'
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $stage | Out-Null
+    if ($engineOut) {
+        $engineStage = New-Item -ItemType Directory (Join-Path $stage 'browser-engine')
+        Copy-Item (Join-Path $engineOut 'index.json') $engineStage.FullName
+        Copy-Item $engineArchive $engineStage.FullName
+    }
     $exe = Join-Path $stage 'opencode-desktop.exe'
     if ($thin) {
         Copy-Item (Join-Path $appBin 'opencode-desktop-thin.exe') $exe
