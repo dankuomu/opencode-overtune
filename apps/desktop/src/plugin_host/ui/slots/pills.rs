@@ -66,21 +66,25 @@ pub(crate) fn composer_pill_fresh(
 
 /// Titlebar items: each plugin's dependency-memoized `show()` answer as a
 /// [`titlebar_pill`](titlebar_pill), in the titlebar or, `vertical`, the sidebar's footer.
-fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
+fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> (Vec<El>, Option<El>) {
+    let inline = vertical && app.tab_layout() == crate::layout_state::TabLayout::Overtune;
     // A check for updates someone asked for and closed the toast of runs on behind a pill drawn
     // here, natively, so the `updater` plugin's VM sleeps through it; a press opens the toast.
-    let mut out: Vec<El> = crate::updater::progress_pill(app)
+    let mut update = crate::updater::progress_pill(app)
         .map(|label| {
             let title = crate::updater::msg("pill.title", "Show update progress");
             let icon = (&titlebar_pill::DOWNLOAD).into();
             let pill = titlebar_pill::Pill { key: "updater.progress", label, title: Some(title), icon, busy: false, working: true, pressed: false, popover_backed: false, popover_open: false };
             titlebar_pill::view(app, p, vertical, pill, Some(crate::updater::progress_pill_pressed))
-        })
-        .into_iter()
-        .collect();
+        });
+    let progress = update.is_some();
+    let mut out = Vec::new();
+    if !inline {
+        out.extend(update.take());
+    }
     let plugins = rune::Tracked::untracked(&app.plugins);
     if !sync_answer_vms!(plugins, titlebar_items, titlebar_vms, titlebar_answers, k, k) {
-        return out;
+        return (out, update);
     }
     let open_pill = titlebar_pill::overlay_owner(plugins);
     for (i, pl) in plugins.listed() {
@@ -103,7 +107,7 @@ fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
             let Some(key) = pl.half.contribs.borrow().titlebar_items.get(idx).map(|t| t.key) else { continue };
             // One updater pill at a time: the progress pill stands in for Update while a ready
             // update's refresh stages a newer one.
-            if key == "updater.update" && !out.is_empty() && crate::updater::progress_pill(app).is_some() {
+            if key == "updater.update" && progress {
                 continue;
             }
             let hit = plugins
@@ -143,10 +147,15 @@ fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
             let popover_open = open_pill == Some(key) || (popover_backed && pressed);
             let pill = titlebar_pill::Pill { key, label: view.label, title: view.title, icon, busy: view.busy == Some(true), working: false, pressed, popover_backed, popover_open };
             let press = run.map(|run| move |s: &mut App, tx: &mut Tx| commands::spawn(s, i, &run, &[], tx));
-            out.push(titlebar_pill::view(app, p, vertical, pill, press));
+            let item = titlebar_pill::view(app, p, vertical, pill, press);
+            if inline && key == "updater.update" {
+                update = Some(item);
+            } else {
+                out.push(item);
+            }
         }
     }
-    out
+    (out, update)
 }
 
 /// Titlebar items at the trailing end of the horizontal titlebar row (`WindowTitlebar::trailing`),
@@ -157,7 +166,7 @@ pub fn titlebar_items(app: &App, p: &Pal) -> Option<El> {
     if chrome.row_h <= 0.0 || chrome.layout != crate::layout_state::TabLayout::Horizontal {
         return None;
     }
-    let items = titlebar_pills(app, p, false);
+    let (items, _) = titlebar_pills(app, p, false);
     if items.is_empty() {
         return None;
     }
@@ -166,9 +175,10 @@ pub fn titlebar_items(app: &App, p: &Pal) -> Option<El> {
 
 /// The sidebar's footer of titlebar items, in side tabs and the inbox (`vertical-tabs-footer`):
 /// 8 under the list, a column of pills.
-pub fn sidebar_items(app: &App, p: &Pal) -> Option<El> {
-    let items = titlebar_pills(app, p, true);
-    (!items.is_empty()).then(|| col().key("vertical-tabs-footer").mt(8.0).w_full().items_start().children(items))
+pub fn sidebar_items(app: &App, p: &Pal) -> (Option<El>, Option<El>) {
+    let (items, update) = titlebar_pills(app, p, true);
+    let footer = (!items.is_empty()).then(|| col().key("vertical-tabs-footer").mt(8.0).w_full().items_start().children(items));
+    (footer, update)
 }
 
 /// Returns `(version, view)` for composer pill `key` on `(session, directory)`, running `show()`

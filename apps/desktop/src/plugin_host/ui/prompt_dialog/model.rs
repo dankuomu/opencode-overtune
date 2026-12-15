@@ -91,7 +91,11 @@ impl PromptDialogRequest {
             PromptDialogRequestKind::Confirm(spec) => ActivePromptDialogKind::Confirm(spec),
             PromptDialogRequestKind::Alert(spec) => ActivePromptDialogKind::Alert(spec),
             PromptDialogRequestKind::Prompt { spec, initial } => {
-                ActivePromptDialogKind::Prompt { spec, input: focused(TextEdit::new(&initial)) }
+                let mut input = TextEdit::new(&initial);
+                if self.meta.plugin.as_ref() == "overtune-sessions-tree" {
+                    input.set_selection(0, initial.len());
+                }
+                ActivePromptDialogKind::Prompt { spec, input: focused(input) }
             }
             PromptDialogRequestKind::Select { spec, initial_value } => {
                 let selected = initial_value

@@ -4,7 +4,11 @@ const ui = require("@opencode/ui");
 const DISCLOSURE_SECONDS = { opening: 0.25, closing: 0.13 };
 const PAGE_SIZE = 5;
 const MAX_SAVED_KEYS = 4096;
+const ROW_H = 29;
+const ROW_HIGHLIGHT = 26;
 const LABEL_FADE = "fade spring:0.25";
+const TITLE_ENTER = "fade blur spring:0.35";
+const TITLE_EXIT = "fade blur spring:0.28";
 const COLORS = ["avatar-blue", "avatar-purple", "avatar-green", "avatar-cyan", "avatar-orange", "avatar-pink"];
 
 function project_color(id) {
@@ -17,8 +21,8 @@ function session_key(session) {
     return JSON.stringify([session.serverId || session.server, session.sessionId || session.id]);
 }
 
-function recent_first({ session: a }, { session: b }) {
-    return (b.updated ?? b.created ?? 0) - (a.updated ?? a.created ?? 0);
+function event_data(event) {
+    return event.data?.sessionID ? event.data : event.data?.data;
 }
 
 const STATUS = {
@@ -46,16 +50,30 @@ module.exports = plugin.defineWindow((ctx) => {
     const icons = require("./overtune-icons")(ctx, project_color);
     const tags = require("./tags")(ctx, session_key, icons);
     const grouping = Store.Value("groupingOptions", "both");
-    require("./settings")(ctx, grouping);
+    const fork_markers = Store.Value("forkMarkers", false);
+    const nesting = require("./nesting")(ctx, tags, session_key, effective_updated);
+    require("./settings")(ctx, grouping, fork_markers, nesting.archive_children);
     const revision = ctx.CreateSignal();
     const disclosure = ctx.CreateSignal();
+    const recent_bumps = new Map();
+
+    function effective_updated(session) {
+        const key = session_key(session);
+        return Math.max(session.updated ?? session.created ?? 0, recent_bumps.get(key) ?? 0);
+    }
+
+    function recent_first(a, b) {
+        return (b.rank ?? effective_updated(b.session)) - (a.rank ?? effective_updated(a.session));
+    }
     const transitions = new Map();
     const project_limits = new Map();
     const tag_limits = new Map();
     const folded = new Set();
     const unread_keys = new Set();
+    const manual_unread = new Set();
     const branches = saved_keys("foldedBranches", folded);
     const replies = saved_keys("unreadReplies", unread_keys);
+    const manual = saved_keys("manualUnread", manual_unread);
 
     function saved_keys(name, keys) {
         const store = Store.Value(name, []);
@@ -77,7 +95,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function load_keys() {
         branches.load();
-        if (replies.load()) catalog = null;
+        const changed = replies.load();
+        if (manual.load() || changed) catalog = null;
     }
 
     function toggle_branch(key, reduced) {
@@ -124,11 +143,73 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const fork_state = Store.Memory("fork", "idle");
     const viewport = ctx.CreateSignal();
+    const invalid_drop = Store.Memory("invalidDrop", "");
+    let visible_start = 0;
     let visible_end = 0;
 
     const stopped = new Set();
     let catalog;
     let key_generation = 0;
+
+    function bump_recent(key) {
+        if (!key) return;
+        let top = 0;
+        for (const session of Sessions.List({ server: "*" })) {
+            const value = effective_updated(session);
+            if (value > top) top = value;
+        }
+        const next = Math.max(top, recent_bumps.get(key) ?? 0) + 1;
+        recent_bumps.set(key, next);
+        catalog = null;
+        return true;
+    }
+
+    function drop_recent(key) {
+        if (recent_bumps.delete(key)) catalog = null;
+    }
+
+    function prompt_sent(event) {
+        const data = event_data(event);
+        if (!data || !data.sessionID) return;
+        const key = session_key({ serverId: event.serverId, id: data.sessionID });
+        if (bump_recent(key)) revision.Fire();
+    }
+
+    function clear_open_marks(key) {
+        load_keys();
+        const manual_changed = set_manual_unread(key, false);
+        const had_reply = unread_keys.has(key);
+        if (had_reply) set_unread(key, false);
+        const had_stopped = stopped.delete(key);
+        if (manual_changed || had_reply || had_stopped) {
+            const item = catalog?.sessions.get(key);
+            if (item) update_item(item, item.session);
+            return true;
+        }
+        return false;
+    }
+
+    function clear_archived_marks(key) {
+        load_keys();
+        branches.load();
+        let changed = false;
+        if (folded.delete(key)) {
+            branches.save();
+            changed = true;
+        }
+        if (set_manual_unread(key, false)) changed = true;
+        if (unread_keys.has(key)) {
+            set_unread(key, false);
+            changed = true;
+        }
+        if (stopped.delete(key)) changed = true;
+        drop_recent(key);
+        if (changed) {
+            const item = catalog?.sessions.get(key);
+            if (item) update_item(item, item.session);
+        }
+        return changed;
+    }
 
     function set_unread(key, value) {
         if (unread_keys.has(key) === value) return;
@@ -137,22 +218,51 @@ module.exports = plugin.defineWindow((ctx) => {
         replies.save();
     }
 
+    function set_manual_unread(key, value) {
+        manual.load();
+        if (manual_unread.has(key) === value) return false;
+        if (value) manual_unread.add(key);
+        else manual_unread.delete(key);
+        manual.save();
+        return true;
+    }
+
     function update_outcome(event) {
-        const data = event.data.sessionID ? event.data : event.data.data;
+        const data = event_data(event);
         if (!data || !data.sessionID) return;
         const key = session_key({ serverId: event.serverId, id: data.sessionID });
         load_keys();
-        if ((event.type === "session.archived" || event.type === "session.deleted") && folded.delete(key)) branches.save();
-        if (event.type === "session.viewed" && !unread_keys.has(key)) return;
+        let manual_changed = false;
+        if (event.type === "session.archived" || event.type === "session.deleted") {
+            if (event.type === "session.deleted") nesting.forget(key);
+            if (folded.delete(key)) branches.save();
+            manual_changed = set_manual_unread(key, false);
+            drop_recent(key);
+        }
+        if (event.type === "session.viewed") {
+            const had_reply = unread_keys.has(key);
+            const had_manual = set_manual_unread(key, false);
+            if (!had_reply && !had_manual) return;
+            set_unread(key, false);
+            stopped.delete(key);
+            const item = catalog?.sessions.get(key);
+            if (item) update_item(item, item.session);
+            revision.Fire();
+            return;
+        }
         const succeeded = event.type === "session.execution.succeeded";
         const interrupted = event.type === "session.execution.interrupted" && data.reason === "user";
-        if (!succeeded && !interrupted && !unread_keys.has(key) && !stopped.has(key)) return;
+        if (!succeeded && !interrupted && !unread_keys.has(key) && !stopped.has(key)) {
+            if (manual_changed) revision.Fire();
+            return;
+        }
         if (interrupted) stopped.add(key);
         else stopped.delete(key);
         const item = catalog?.sessions.get(key);
         const agent = item?.session.parentId && !entry(catalog.tree, key).fork_of;
         set_unread(key, succeeded && !agent);
         if (item) update_item(item, item.session);
+        if (succeeded) bump_recent(key);
         revision.Fire();
     }
 
@@ -160,6 +270,8 @@ module.exports = plugin.defineWindow((ctx) => {
     Server.OnEvent("session.viewed", { server: "*" }).Connect(update_outcome);
     Server.OnEvent("session.archived", { server: "*" }).Connect(update_outcome);
     Server.OnEvent("session.deleted", { server: "*" }).Connect(update_outcome);
+    Server.OnEvent("session.prompted", { server: "*" }).Connect(prompt_sent);
+    Server.OnEvent("session.user.message", { server: "*" }).Connect(prompt_sent);
     Server.OnEvent("session.forked", { server: "*" }).Connect(event => {
         const data = event.data.sessionID ? event.data : event.data.data;
         if (!data || !data.sessionID || !data.parentID) return;
@@ -182,6 +294,7 @@ module.exports = plugin.defineWindow((ctx) => {
         state.Set(tree);
         const item = catalog?.sessions.get(key);
         const parent = catalog?.sessions.get(origin.fork_of);
+        if (nesting.layout.Get()[key]?.parent != null) return;
         if (catalog?.tree_version !== previous || !item?.group_id || item.group_id !== parent?.group_id
             || item.parent_key || (parent.index >= item.index && parent.index < item.end)) return;
         const group = catalog.groups.get(item.group_id);
@@ -199,14 +312,19 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     function select(session) {
+        if (clear_open_marks(session_key({
+            serverId: session.serverId ?? session.server,
+            id: session.sessionId ?? session.id,
+        }))) revision.Fire();
         Tabs.Open({ sessionId: session.id, server: session.serverId });
     }
 
     const recent = [];
+    let last_selected;
 
     function archive_successor(session, key) {
         const tree = state.Get();
-        const parent = entry(tree, key).fork_of;
+        const parent = catalog?.sessions.get(key)?.parent_key ?? nesting.layout.Get()[key]?.parent ?? entry(tree, key).fork_of;
         const candidates = new Map();
         let latest;
         for (const other of Sessions.List({ server: session.serverId })) {
@@ -267,6 +385,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!depth) options.push({ id: "tag", title: I18n.T("tag.moveMenu") });
         if (!session.draft) {
             options.push(
+                { id: "unread", title: I18n.T("session.markUnread") },
                 { id: "fork", title: I18n.T("fork.menu") },
                 { id: "archive", title: I18n.T("session.archive"), danger: true },
             );
@@ -275,14 +394,34 @@ module.exports = plugin.defineWindow((ctx) => {
         const position = event && event.x != null ? { x: event.x, y: event.y } : { anchorKey: anchor };
         const choice = await Menu.OpenAsync({ ...position, items: options });
         if (choice === "tag") await tags.choose(key);
-        else if (choice === "rename" || choice === "archive") {
+        else if (choice === "unread") {
+            if (set_manual_unread(key, true)) {
+                const item = catalog?.sessions.get(key);
+                if (item) update_item(item, item.session);
+                revision.Fire();
+            }
+        } else if (choice === "rename" || choice === "archive") {
             const archive = choice === "archive";
             const title = archive ? "" : (await Dialog.PromptAsync({ title: I18n.T("session.renameTitle"), initial: session.title }) || "").trim();
             if (!archive && !title) return;
             try {
+                if (archive) {
+                    const nested = await nesting.archive_list(catalog?.sessions.get(key));
+                    if (!nested) return;
+                    for (const child of nested) {
+                        const saved = await request(child, "PATCH", "", { archived: true });
+                        if (!saved.ok) throw new Error(saved.error || I18n.T("session.saveFailed"));
+                        const child_key = session_key(child);
+                        clear_archived_marks(child_key);
+                        close_archived(child, child_key);
+                    }
+                }
                 const response = await request(session, "PATCH", "", archive ? { archived: true } : { title });
                 if (!response.ok) throw new Error(response.error || I18n.T("session.saveFailed"));
-                if (archive) close_archived(session, key);
+                if (archive) {
+                    clear_archived_marks(key);
+                    close_archived(session, key);
+                }
                 revision.Fire();
             } catch (error) {
                 Toast.Show({ variant: "error", title: archive ? I18n.T("session.archiveFailed") : I18n.T("session.renameFailed"), description: String(error) });
@@ -305,15 +444,22 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function update_item(item, session) {
         const activity = STATUS[session.status] ? session.status : session.busy ? "busy"
-            : unread_keys.has(item.key) ? "unread" : stopped.has(item.key) ? "stopped" : null;
+            : manual_unread.has(item.key) || unread_keys.has(item.key) ? "unread"
+            : stopped.has(item.key) ? "stopped" : null;
         const status = activity === "busy" && session.waitingForSubagents ? null : activity;
         const version = status ? session.version + ":" + status : session.version;
         if (item.group_id) {
-            const group = catalog.groups.get(item.group_id);
-            if (item.session.updated !== session.updated) group.rows = null;
-            if (group.rows) {
-                group.versions[item.index] = version;
-                if (status !== item.status) group.counts = null;
+            // Only mutate the group through the catalog that still owns this item.
+            const group = catalog?.sessions.get(item.key) === item ? catalog.groups.get(item.group_id) : null;
+            if (group) {
+                if (item.session.updated !== session.updated) {
+                    delete item.rank;
+                    group.rows = null;
+                }
+                if (group.rows) {
+                    group.versions[item.index] = version;
+                    if (status !== item.status) group.counts = null;
+                }
             }
         }
         item.session = session;
@@ -345,32 +491,26 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function collect(tree, by_tag, stamp) {
         const sessions = new Map();
+        const present = new Set();
         for (const session of Sessions.List({ server: "*" })) {
             const key = session_key(session);
+            present.add(key);
             if (!visible(session, tree, key)) continue;
             const item = { key, anchor: "session:" + key };
             update_item(item, session);
             sessions.set(key, item);
         }
         for (const key of stopped) if (!sessions.has(key)) stopped.delete(key);
+        for (const key of recent_bumps.keys()) if (!present.has(key)) recent_bumps.delete(key);
         const groups = new Map();
         const assigned = by_tag ? tags.assignments.Get() : {};
         if (by_tag) {
             for (const tag of [tags.untagged, ...tags.folders.Get()]) groups.set(tag.id, { tag, items: [] });
         }
+        nesting.link(sessions, tree, by_tag);
         for (const item of sessions.values()) {
             const { session, key } = item;
-            const fork = entry(tree, key).fork_of;
-            const agent = session.parentId && !fork;
-            const parent = agent ? session_key({ serverId: session.serverId, id: session.parentId }) : fork;
-            if (parent && sessions.has(parent)) {
-                const root = sessions.get(parent);
-                item.parent_key = parent;
-                if (!root.children) root.children = [];
-                root.children.push(item);
-                continue;
-            }
-            if (agent) continue;
+            if (item.parent_key || item.agent) continue;
             if (by_tag) {
                 (groups.get(assigned[key]) || groups.get(tags.untagged.id)).items.push(item);
             } else if (session.projectId) {
@@ -386,7 +526,7 @@ module.exports = plugin.defineWindow((ctx) => {
             else if (limit > last) limits.set(id, last);
         }
         key_generation++;
-        return { stamp, tree, tree_version: state.Version(), groups, sessions, limits };
+        return { stamp, tree, by_tag, tree_version: state.Version(), groups, sessions, limits };
     }
 
     function group_rows(id, group) {
@@ -395,21 +535,25 @@ module.exports = plugin.defineWindow((ctx) => {
         const rows = [];
         const versions = [];
         let reordered = false;
-        function append(item, depth) {
+        function append(item, depth, stems, last) {
             if (item.index !== undefined && item.index !== rows.length) reordered = true;
             item.group_id = id;
             item.depth = depth;
+            item.stems = stems;
+            item.last = last;
             item.index = rows.length;
             rows.push(item);
             versions.push(item.version);
             if (item.children) {
                 group.branches.push(item);
-                for (const child of item.children.sort(recent_first)) append(child, depth + 1);
+                const children = item.children.sort(recent_first);
+                const next = depth && depth <= 6 && !last ? stems | (1 << (depth - 1)) : stems;
+                for (let i = 0; i < children.length; i++) append(children[i], depth + 1, next, i === children.length - 1);
                 item.end = rows.length;
             }
         }
         for (const item of group.items.sort(recent_first)) {
-            append(item, 0);
+            append(item, 0, 0, true);
             item.end = rows.length;
         }
         group.rows = rows;
@@ -420,13 +564,14 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function branch_summary(members, item, tree) {
-        const summary = { agents: 0, forks: 0, names: [] };
+        const summary = { agents: 0, forks: 0, chats: 0, names: [] };
         for (let i = item.index + 1; i < item.end; i++) {
             const child = members[i];
             const status = child.status;
             if (status === "busy") {
                 if (entry(tree, child.key).fork_of) summary.forks++;
-                else summary.agents++;
+                else if (child.agent) summary.agents++;
+                else summary.chats++;
             } else if (status === "waiting-permission" || status === "waiting-question") summary.waiting = status;
             else if (status === "unread") summary.unread = true;
             else continue;
@@ -446,6 +591,15 @@ module.exports = plugin.defineWindow((ctx) => {
             recent.unshift(selected);
             if (recent.length > 128) recent.pop();
         }
+        if (last_selected === undefined) {
+            last_selected = selected;
+        } else if (selected !== last_selected) {
+            if (selected && set_manual_unread(selected, false)) {
+                const item = catalog?.sessions.get(selected);
+                if (item) update_item(item, item.session);
+            }
+            last_selected = selected;
+        }
         if (unread_keys.has(selected)) {
             set_unread(selected, false);
             const item = catalog?.sessions.get(selected);
@@ -457,8 +611,9 @@ module.exports = plugin.defineWindow((ctx) => {
         const visibility = by_tag ? tags.collapsed : collapsed;
         const hidden = visibility.Get();
         disclosure.Version();
+        const mark_forks = fork_markers.Get();
         const compact = !!props.width && props.width < 100;
-        const stamp = JSON.stringify([Sessions.CatalogVersion(), by_tag,
+        const stamp = JSON.stringify([Sessions.CatalogVersion(), by_tag, nesting.layout.Version(),
             tags.folders.Version(), tags.assignments.Version()]);
         if (catalog?.stamp !== stamp || catalog.tree_version !== state.Version()) catalog = collect(state.Get(), by_tag, stamp);
         const { groups, sessions, tree, limits } = catalog;
@@ -468,66 +623,123 @@ module.exports = plugin.defineWindow((ctx) => {
         const headers = [];
         const waiting = [];
         const unread = [];
-        const pending = { waiting: [], unread: [] };
         const drag_group = "overtune-session-tag";
-        function session_row({ session, key, anchor, status, depth, children, summary }) {
+        const invalid_key = invalid_drop.Get();
+        function drag_over(event, key) {
+            const invalid = nesting.invalid_project(catalog, event.data, catalog?.sessions.get(key)) ? key : "";
+            if (invalid !== invalid_drop.Get()) invalid_drop.Set(invalid);
+        }
+        function drop(event, target, group_id) {
+            if (!catalog || catalog.by_tag !== by_tag) return;
+            const parent = nesting.place(catalog, event, target, group_id);
+            if (parent === undefined) return;
+            if (parent && folded.has(parent)) toggle_branch(parent, view.reducedMotion);
+            catalog = null;
+            revision.Fire();
+        }
+        function session_row({ session, key, anchor, status, depth, children, summary, stems, last }) {
             const title = session.title || I18n.T("session.new");
             const origin = entry(tree, key);
-            const kind = origin.fork_of ? "branch" : session.parentId ? "agent" : "";
-            const compact_agent = compact && kind === "agent" && status === "busy";
+            const working_agent = session.parentId && !origin.fork_of && status === "busy";
             const details = summary ? [
                 ...(summary.agents ? [I18n.T("branch.agents", { count: summary.agents })] : []),
+                ...(summary.chats ? [I18n.T("branch.chats", { count: summary.chats })] : []),
                 ...(summary.forks ? [I18n.T("branch.forks", { count: summary.forks })] : []),
                 ...(summary.waiting ? [I18n.T(STATUS[summary.waiting])] : []),
                 ...(summary.unread ? [I18n.T(STATUS.unread)] : []),
             ] : [];
             const label = [title, ...(status ? [I18n.T(STATUS[status])] : []), ...details].join(" · ");
+            const original = origin.fork_of && sessions.get(origin.fork_of);
+            const parent_hint = original ? "\n" + I18n.T("nest.source", { name: original.session.title || original.session.id }) : "";
             const source = origin.preview ? "\n" + I18n.T(origin.message ? "fork.after" : "fork.preview", { text: origin.preview }) : "";
             const menu = view.Handler(event => session_menu(session, anchor, event, depth));
+            const title_enter = view.reducedMotion ? "none" : TITLE_ENTER;
+            const title_exit = view.reducedMotion ? "none" : TITLE_EXIT;
             const button = ui.frame({
-                key: anchor, layout: true, direction: "row", align: "center", h: 29, px: compact ? 2 : 7, gap: compact ? 2 : 6, grow: 1, minW: 0,
+                key: anchor, layout: true, direction: "row", align: "center", h: ROW_HIGHLIGHT, px: compact ? 2 : 7, gap: compact ? 2 : 6, grow: 1, minW: 0,
                 radius: 6, hover: "surface-hover", selected: key === selected,
+                ...(key === invalid_key ? { fill: "status-danger-bg", border: "status-danger", borderWidth: 1.5 } : {}),
                 label,
                 onPress: view.Handler(() => select(session)), onContextMenu: menu,
                 keys: ["shift+F10"], onKey: view.Handler(() => session_menu(session, anchor, null, depth)),
-                help: label + source + (summary?.names.length ? "\n" + summary.names.join("\n") : "")
+                help: label + parent_hint + source + (summary?.names.length ? "\n" + summary.names.join("\n") : "")
                     + (compact ? "" : "\n" + session.directory + " · " + session.serverId),
                 helpSide: "right",
                 ...(compact ? { justify: "center", helpDelay: 1 } : {}),
             }, [
-                ...(kind && (!compact || compact_agent || (!status && !details.length)) ? [ui.row({ key: "kind", exit: "none" }, [
-                    ui.icon("overtune-sessions-tree:" + kind, { size: 16, color: "icon-weak" }),
-                ])] : []),
+                ...(mark_forks && origin.fork_of && !depth ? [ui.box({
+                    key: "fork-mark", w: 7, h: 7, shrink: false, radius: 3.5, border: "icon-base", borderWidth: 1.25,
+                    ...(compact ? { pin: { left: 0, top: 0 }, fill: "bg-base" } : {}),
+                })] : []),
                 ...(!compact ? [ui.row({ key: "title", grow: 1, minW: 0, shrink: true, enter: LABEL_FADE, exit: LABEL_FADE }, [
-                    ui.text(title, { size: 12, grow: 1, shrink: true, minW: 0, fadeOut: true }),
+                    ui.row({ key: "title:" + title, grow: 1, minW: 0, shrink: true, enter: title_enter, exit: title_exit }, [
+                        ui.text(title, { size: 12, grow: 1, shrink: true, minW: 0, fadeOut: true }),
+                    ]),
                 ])] : []),
                 ...(details.length && !compact ? [ui.row({ key: "summary", gap: 3, align: "center", shrink: false }, [
                     ...["agents", "forks"].flatMap(type => summary[type] ? [
                         ui.icon("overtune-sessions-tree:" + (type === "agents" ? "agent" : "branch"), { size: 15, color: "icon-weak" }),
                         ui.text(String(summary[type]), { size: 11, tabular: true, color: "text-muted" }),
                     ] : []),
-                    ...(summary.agents || summary.forks ? [indicator("busy")] : []),
+                    ...(summary.agents || summary.forks || summary.chats ? [indicator("busy")] : []),
                     ...(summary.waiting ? [indicator(summary.waiting)] : []),
                     ...(summary.unread ? [indicator("unread")] : []),
                 ])] : []),
                 ...(compact && details.length && !status ? [indicator(summary.waiting || (summary.unread ? "unread" : "busy"))] : []),
-                ...(status && !compact_agent ? [ui.row({ key: "status", layout: true, align: "center" }, [indicator(status)])] : []),
-                ...(compact && !kind && !status && !details.length ? [ui.row({ key: "initial", enter: LABEL_FADE, exit: "none" }, [
-                    ui.text(Array.from(title)[0], { size: 12, color: "text-muted" }),
+                ...(status ? [ui.row({ key: "status", layout: true, align: "center" }, [
+                    working_agent ? ui.box({ key: "working-agent", w: 16, h: 16, loop: view.reducedMotion ? undefined : "blink:1.6:0.75" }, [
+                        ui.icon("overtune-sessions-tree:agent", { size: 16, color: "icon-base" }),
+                    ]) : indicator(status),
+                ])] : []),
+                ...(compact && !status && !details.length ? [ui.row({ key: "initial", enter: LABEL_FADE, exit: "none" }, [
+                    ui.row({ key: "initial:" + title, enter: title_enter, exit: title_exit }, [
+                        ui.text(Array.from(title)[0], { size: 12, color: "text-muted" }),
+                    ]),
                 ])] : []),
             ]);
+            const step = compact ? 6 : 14;
+            const level = Math.min(depth, compact ? 2 : 6);
+            const indent = level * step;
+            const links = [];
+            if (level) {
+                const x = compact ? 4 : 6;
+                for (let i = 0; i < level - 1; i++) {
+                    if (stems & (1 << i)) links.push(ui.box({
+                        pin: { left: x + i * step, top: 0 }, w: 1, h: ROW_H, fill: "icon-weak", opacity: 0.55,
+                    }));
+                }
+                const left = x + indent - step;
+                const mark = mark_forks && origin.fork_of;
+                const width = children ? step - x : step + (compact ? 5 : 6);
+                const size = compact ? 6 : 7;
+                const tip = mark ? Math.max(1, width - size / 2) : width;
+                links.push(ui.box({ pin: { left, top: 0 }, w: tip, h: ROW_H, clip: true, opacity: 0.55 }, [
+                    ui.icon("overtune-sessions-tree:" + (last ? "tree-elbow" : "tree-tee"),
+                        { size: ROW_H, color: "icon-weak", shrink: false }),
+                ]));
+                if (mark) links.push(ui.box({
+                    pin: { left: left + tip - 1, top: (ROW_H - size) / 2 }, w: size, h: size,
+                    radius: size / 2, border: "icon-base", borderWidth: 1.25, fill: "bg-base",
+                }));
+            }
             const toggle = I18n.T(summary ? "branch.open" : "branch.close");
-            const row = ui.row({ h: 29, w: "full", align: "center",
-                pl: compact ? 4 : (children ? 0 : 12) + Math.min(depth, 6) * 10, pr: compact ? 4 : 6 }, [
-                ...(children ? [ui.frame({ key: "toggle:" + key, w: compact ? 17 : 22, h: 29, shrink: false,
+            const row = ui.row({ h: ROW_H, w: "full", align: "center",
+                pl: (children ? 0 : 12) + indent, pr: compact ? (level ? 8 : 12) : 6 }, [
+                ...(children ? [ui.frame({ key: "toggle:" + key, w: 12, h: ROW_HIGHLIGHT, shrink: false,
                     align: "center", justify: "center", radius: 6, hover: "surface-hover", label: toggle, help: toggle,
                     onPress: view.Handler(() => toggle_branch(key, view.reducedMotion)) }, [
                     ui.icon(summary ? "chevron-right" : "chevron-down", { size: 12, color: "icon-weak" }),
                 ])] : []),
+                ...links,
                 button,
             ]);
-            if (!by_tag || depth) return row;
-            return ui.dragItem({ key: "drag:" + key, verticalDrag: true, w: "full", h: 29, group: drag_group, data: key, label: title }, [row]);
+            if (session.draft || (session.parentId && !origin.fork_of)) return row;
+            return ui.dropZone({ key: "nest:" + key, group: drag_group, w: "full", h: ROW_H,
+                onDragOver: view.Handler(event => drag_over(event, key)),
+                onDrop: view.Handler(event => drop(event, key)) }, [
+                ui.dragItem({ key: "drag:" + key, verticalDrag: true, w: "full", h: ROW_H, group: drag_group, data: key, label: title,
+                    onDragEnd: view.Handler(() => invalid_drop.Set("")) }, [row]),
+            ]);
         }
 
         const action = { variant: "ghost-muted", color: "icon-weak", size: "small" };
@@ -563,9 +775,9 @@ module.exports = plugin.defineWindow((ctx) => {
             headers.push(slot);
             versions.push(JSON.stringify([id, hidden[id], slot, name, first?.directory, first?.serverId, project?.generation, project?.status, tag && tags.folders.Version()]));
             rows.push({ key: heading, header: true, render: () => {
-                const row = ui.row({ h: 29, w: "full", align: "center", gap: 4 }, [
+                const row = ui.row({ h: ROW_H, w: "full", align: "center", gap: 4 }, [
                     ui.frame({
-                        key: heading, direction: "row", grow: 1, minW: 0, h: 29, px: 6, align: "center",
+                        key: heading, direction: "row", grow: 1, minW: 0, h: ROW_HIGHLIGHT, px: 6, align: "center",
                         gap: 6, radius: 6, ...(compact ? { justify: "center" } : {}), hover: "surface-hover",
                         label: tag ? name : name + " · " + first.serverId,
                         help: tag ? name : name + " · " + first.serverId + "\n" + first.directory, helpSide: "right",
@@ -588,10 +800,9 @@ module.exports = plugin.defineWindow((ctx) => {
                     ...(!compact ? [ui.iconButton({ ...action, key: "new:" + id, icon: "plus", label: I18n.T("session.newIn", { name }),
                         onPress: view.Handler(create) })] : []),
                 ]);
-                const target = tag ? ui.dropZone({ key: "drop:" + slot, w: "full", h: 29, group: drag_group,
-                    onDrop: view.Handler(event => {
-                        if (sessions.has(event.data)) tags.move(event.data, id);
-                    }) }, [row]) : row;
+                const target = ui.dropZone({ key: "drop:" + slot, w: "full", h: ROW_H, group: drag_group,
+                    onDragOver: view.Handler(() => invalid_drop.Set("")),
+                    onDrop: view.Handler(event => drop(event, null, id)) }, [row]);
                 if (id === tags.untagged.id) return target;
                 return ui.dropZone({ key: group_drag + ":" + slot, group: group_drag, w: "full", h: 29,
                     onDrop: view.Handler(event => reorder(event, id)) }, [
@@ -656,14 +867,20 @@ module.exports = plugin.defineWindow((ctx) => {
                 }
             }
             const position = index => branching ? positions[index] : start + index;
-            function collect_status(indices, visible, rest) {
+            function collect_status(indices, entries) {
                 for (const i of indices) {
-                    if (i < count && position(i) != null) visible.push(position(i));
-                    else if (!hidden[id] && (i >= end || i < count)) rest.push(members[i]);
+                    const item = members[i];
+                    if (i < count && position(i) != null) entries.push({ row: position(i), item });
+                    else if (!hidden[id] && (i >= end || i < count)) {
+                        let parent = item;
+                        while (parent.parent_key && position(parent.index) == null) parent = sessions.get(parent.parent_key);
+                        const row = i >= end ? rows.length : position(parent.index);
+                        entries.push({ row, item, hidden: true });
+                    }
                 }
             }
-            collect_status(group.counts.waiting, waiting, pending.waiting);
-            collect_status(group.counts.unread, unread, pending.unread);
+            collect_status(group.counts.waiting, waiting);
+            collect_status(group.counts.unread, unread);
             if (active?.group_id === id && active.index < count && position(active.index) != null) versions[position(active.index)] += ":selected";
             if (height > body) {
                 const footer = height - body;
@@ -671,7 +888,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 rows.push({ key: page_key, height: footer, render: () => {
                     function button(more) {
                         const label = I18n.T(more ? "page.more" : "page.less");
-                        return ui.frame({ key: more ? "more" : "less", direction: "row", h: 29, grow: 1, minW: 0,
+                        return ui.frame({ key: more ? "more" : "less", direction: "row", h: ROW_HIGHLIGHT, grow: 1, minW: 0,
                             align: "center", justify: "center", radius: 6, hover: "surface-hover", label, help: label,
                             onPress: view.Handler(() => {
                                 const next = limit + (more ? PAGE_SIZE : -PAGE_SIZE);
@@ -685,7 +902,7 @@ module.exports = plugin.defineWindow((ctx) => {
                                 : ui.text(label, { size: 12, color: "text-muted", shrink: true, fadeOut: true }),
                         ]);
                     }
-                    return ui.row({ w: "full", h: 29 }, [
+                    return ui.row({ w: "full", h: ROW_H, align: "center" }, [
                         ...(limit < items.length ? [button(true)] : []),
                         ...(limit > PAGE_SIZE ? [button(false)] : []),
                     ]);
@@ -695,18 +912,28 @@ module.exports = plugin.defineWindow((ctx) => {
 
         viewport.Version();
         const fade_rows = 2;
-        const below = (indices, end) => {
-            const first = indices.findIndex(index => index >= end - fade_rows);
-            return first < 0 ? 0 : indices.length - first;
-        };
-        const waiting_below = below(waiting, visible_end);
-        const unread_below = below(unread, visible_end);
-        const questions = waiting_below + pending.waiting.length;
-        const replies = unread_below + pending.unread.length;
-        const target = rows[waiting[waiting.length - waiting_below]] ?? pending.waiting[0]
-            ?? rows[unread[unread.length - unread_below]] ?? pending.unread[0];
-        async function jump() {
-            if (target === pending.waiting[0] || target === pending.unread[0]) {
+        function notifications(first, last) {
+            const above = { waiting: 0, unread: 0 };
+            const below = { waiting: 0, unread: 0 };
+            if (last <= first) return { above, below };
+            function collect(entries, kind) {
+                for (const entry of entries) {
+                    if (entry.row < first) {
+                        above[kind]++;
+                        if (!above.waiting || kind === "waiting") above.target = entry;
+                    } else if (entry.row >= last) {
+                        below[kind]++;
+                        if (!below.target) below.target = entry;
+                    }
+                }
+            }
+            collect(waiting, "waiting");
+            collect(unread, "unread");
+            return { above, below };
+        }
+        const { above, below } = notifications(visible_start, visible_end);
+        async function jump({ item: target, hidden }) {
+            if (hidden) {
                 const id = target.group_id;
                 const index = groups.get(id).items.findIndex(item => item.end > target.index);
                 if (index >= (limits.get(id) || PAGE_SIZE)) limits.set(id, (Math.floor(index / PAGE_SIZE) + 1) * PAGE_SIZE);
@@ -723,11 +950,22 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             Layout.ScrollToRow("sessions", target.anchor);
         }
-        const hint = I18n.T("status.below", { waiting: questions, unread: replies });
         const counter = (count, fill) => ui.row({ align: "center", gap: 5 }, [
             ui.box({ w: 7, h: 7, radius: 4, fill }),
             ui.text(String(count), { size: 12, color: "text-base", tabular: true }),
         ]);
+        function notification({ waiting: questions, unread: replies, target }, up) {
+            const hint = I18n.T(up ? "status.above" : "status.below", { waiting: questions, unread: replies });
+            const key = up ? "next-session-top" : "next-session";
+            return ui.frame({ key, direction: "row", h: 28, gap: 9, px: compact ? 6 : 11,
+                align: "center", radius: 14, border: "border-weak", fill: "surface-2", hover: "surface-hover",
+                label: hint, help: hint, helpSide: "right", onPress: view.Handler(() => jump(target)) }, [
+                ui.icon(up ? "arrow-up" : "arrow-down-to-line", { size: 16, color: "icon-base" }),
+                ...(!compact && questions ? [counter(questions, "status-warning")] : []),
+                ...(!compact && replies ? [counter(replies, "status-info")] : []),
+                ...(compact ? [ui.box({ w: 6, h: 6, radius: 3, fill: questions ? "status-warning" : "status-info" })] : []),
+            ]);
+        }
         const base = Theme.Resolve("bg-base").slice(0, 7);
         const modes = ["projects", "tags"];
         return ui.col({ key: "tree", w: "full", grow: 1, minH: 0, gap: 4 }, [
@@ -750,50 +988,40 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.frame({
                 key: "overtune-sessions-tree:sessions", w: "full", grow: 1, minH: 0, scrollY: true, stickyHeaders: headers,
             }, [ui.virtualList({
-                key: "rows", w: "full", scrollY: false, count: rows.length + 4, estimatedRowHeight: 29,
+                key: "rows", w: "full", scrollY: false, count: rows.length + 4, estimatedRowHeight: ROW_H,
                 onVisibleRows: !waiting.length && !unread.length ? undefined : view.Handler(event => {
+                    visible_start = event.first;
                     visible_end = event.last;
-                    if (below(waiting, visible_end) !== waiting_below || below(unread, visible_end) !== unread_below) viewport.Fire();
+                    const next = notifications(visible_start, visible_end);
+                    if (next.above.waiting !== above.waiting || next.above.unread !== above.unread ||
+                        next.below.waiting !== below.waiting || next.below.unread !== below.unread) viewport.Fire();
                 }),
-                version: JSON.stringify([key_generation, I18n.Locale().id, compact, project_order.Version(),
+                version: JSON.stringify([key_generation, I18n.Locale().id, compact, mark_forks, invalid_key, project_order.Version(),
                     transitions.size > 1 ? headers : null]),
                 rowVersions: versions,
                 rowKey: index => index === 0 ? "top" : index < rows.length ? (rows[index].anchor || rows[index].key) : "tail:" + (index - rows.length),
                 renderRow: index => {
                     const row = rows[index];
-                    if (!row) return ui.box({ h: 29 });
-                    return ui.col({ ...(row.header ? { fill: "bg-base" } : {}), h: row.height || 29, clip: !!row.height, w: "full", exit: "none" }, [
-                        ui.col({ key: row.anchor || row.key, h: 29, shrink: false, w: "full", enter: LABEL_FADE, exit: "none" }, [row.render ? row.render() : session_row(row)]),
+                    if (!row) return ui.box({ h: ROW_H });
+                    return ui.col({ ...(row.header ? { fill: "bg-base" } : {}), h: row.height || ROW_H, clip: !!row.height, w: "full", exit: "none" }, [
+                        ui.col({ key: row.anchor || row.key, h: ROW_H, shrink: false, w: "full", enter: LABEL_FADE, exit: "none" }, [row.render ? row.render() : session_row(row)]),
                     ]);
                 },
             })]),
-            ui.box({ pin: { left: 0, right: 0, bottom: 0 }, h: fade_rows * 29,
+            ui.box({ pin: { left: 0, right: 0, bottom: 0 }, h: fade_rows * ROW_H,
                 gradient: [base + "00", base + "aa", base], angle: 180 }),
-            ...(target == null ? [] : [ui.row({ pin: { left: 0, right: 0, bottom: 6 }, justify: "center" }, [
-                ui.frame({ key: "next-session", direction: "row", h: 28, gap: 9, px: compact ? 6 : 11,
-                    align: "center", radius: 14, border: "border-weak", fill: "surface-2", hover: "surface-hover",
-                    label: hint, help: hint, helpSide: "right", onPress: view.Handler(jump) }, [
-                    ui.icon("arrow-down-to-line", { size: 16, color: "icon-base" }),
-                    ...(!compact && questions ? [counter(questions, "status-warning")] : []),
-                    ...(!compact && replies ? [counter(replies, "status-info")] : []),
-                    ...(compact ? [ui.box({ w: 6, h: 6, radius: 3, fill: questions ? "status-warning" : "status-info" })] : []),
+            ...(above.target ? [
+                ui.box({ pin: { left: 0, right: 0, top: 40 }, h: fade_rows * ROW_H,
+                    gradient: [base, base + "aa", base + "00"], angle: 180 }),
+                ui.row({ pin: { left: 0, right: 0, top: 46 }, justify: "center" }, [
+                    notification(above, true),
                 ]),
+            ] : []),
+            ...(!below.target ? [] : [ui.row({ pin: { left: 0, right: 0, bottom: 6 }, justify: "center" }, [
+                notification(below, false),
             ])]),
         ]);
     }
 
     ctx.AddSlot({ id: "tree", at: "sidebar.replace", order: 90, render });
-    ctx.AddSlot({ id: "fork-origin", at: "session.header", render: (view) => {
-        const session = Sessions.Routed();
-        const origin = session && entry(state.Get(), session_key(session));
-        const parent = origin && origin.fork_of;
-        if (!parent) return null;
-        const [server, id] = JSON.parse(parent);
-        const original = Sessions.Get(id, server);
-        const message = origin.message || origin.before;
-        return ui.button({ text: I18n.T("fork.origin", { name: original ? original.title : I18n.T("fork.session") }), size: "small", variant: "ghost",
-            onPress: view.Handler(() => {
-                if (!message || !Timeline.ScrollToMessage(id, message, { highlight: true })) select({ id, serverId: server });
-            }) });
-    } });
 });

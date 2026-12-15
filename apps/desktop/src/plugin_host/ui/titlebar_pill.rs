@@ -172,8 +172,9 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     // packages/gui-plugins/src/updater/renderer.tsx: в узкой панели подпись не помещается.
     let compact = vertical && crate::view::sidebar::compact(app);
     let update = vertical && key.starts_with("updater.") && app.tab_layout() == crate::layout_state::TabLayout::Overtune;
-    let open = !compact && (update || hovered || active || focused);
-    let side = if vertical { 28.0 } else { 20.0 };
+    let icon_only = compact || (update && crate::view::sidebar::effective_w(app) < 200.0);
+    let open = !icon_only && (update || hovered || active || focused);
+    let side = if compact && update { 22.0 } else if vertical { 28.0 } else { 20.0 };
     let busy = pill.busy;
     let reduced = *app.appearance_state.reduced_motion;
     // Opening overshoots a touch past the label's optical room; closing never dips under the
@@ -227,7 +228,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     } else {
         inner.justify_end().child(label).child(glyph)
     };
-    let help = compact.then(|| pill.label.clone());
+    let help = icon_only.then(|| pill.label.clone());
     let mut button = inner
         .key(format!("plugin-titlebar-{key}"))
         .role("button")
