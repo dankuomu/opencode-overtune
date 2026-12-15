@@ -144,6 +144,38 @@ target_triple=${OPENCODE_RUNE_TARGET:-$host_triple}
 cross=0
 [ "$target_triple" = "$host_triple" ] || cross=1
 
+if [[ "$OPENCODE_RUNE_BUILD_CHANNEL" == overtune-* ]]; then
+  engine_work=$(mktemp -d)
+  engine_arch=$([ "$target_triple" = x86_64-apple-darwin ] && echo x64 || echo arm64)
+  engine_package="$ROOT/apps/browser-engine/scripts/package-release.sh"
+  engine_dir="$engine_work/browser-engine"
+  mkdir "$engine_dir"
+  if [ -n "${MAC_APP_SIGN:-}" ]; then
+    bash "$engine_package" --arch "$engine_arch" "$engine_work"
+    engine_zip=$(echo "$engine_work"/OpenCode-Browser-Engine-*-macos-"$engine_arch".zip)
+    engine_version=$(basename "$engine_zip" | cut -d- -f4)
+    mv "$engine_zip" "$engine_dir/engine.zip"
+  else
+    bash "$engine_package" --arch "$engine_arch" --assemble-only "$engine_work/unsigned.zip"
+    ditto -x -k "$engine_work/unsigned.zip" "$engine_work"
+    engine_app="$engine_work/OpenCode Browser Engine.app"
+    engine_version=$(plutil -extract CFBundleVersion raw "$engine_app/Contents/Info.plist")
+    codesign --force --deep --sign - "$engine_app/Contents/Frameworks/Chromium Embedded Framework.framework"
+    for helper in "$engine_app"/Contents/Frameworks/*.app; do
+      codesign --force --sign - --entitlements "$ROOT/apps/browser-engine/entitlements.plist" "$helper"
+    done
+    codesign --force --sign - --entitlements "$ROOT/apps/browser-engine/entitlements.plist" "$engine_app"
+    codesign --verify --deep --strict "$engine_app"
+    ditto -c -k --sequesterRsrc --keepParent "$engine_app" "$engine_dir/engine.zip"
+  fi
+  engine_sha=$(shasum -a 256 "$engine_dir/engine.zip" | awk '{print $1}')
+  engine_size=$(stat -f %z "$engine_dir/engine.zip")
+  cat > "$engine_dir/index.json" <<JSON
+{"schema":1,"artifact":"browser-engine","release":{"version":"$engine_version","targets":{"macos-$engine_arch":{"url":"engine.zip","size":$engine_size,"sha256":"$engine_sha"}}}}
+JSON
+  export OPENCODE_BROWSER_ENGINE_SOURCE=bundled OPENCODE_BROWSER_ENGINE_TRUST="sha256:$engine_sha"
+fi
+
 # Resolve PGO mode (`train` | `use` | `off`) keyed by `<triple>-<profile>.{profdata,txt}` so
 # `release-thin` never consumes a fat `release` profile (whose mangled symbol hashes differ).
 # When no thin counts exist, `release-thin` stays an unprofiled thin build.
@@ -544,6 +576,9 @@ if [ "$LAYERS" = 1 ]; then
   echo "code libraries: ${#libraries[@]} beside an exe of $(stat -f %z "$APP/Contents/MacOS/opencode-desktop") bytes" >&2
 fi
 cp "$ICON_PATH" "$APP/Contents/Resources/icon.icns"
+if [[ "$OPENCODE_RUNE_BUILD_CHANNEL" == overtune-* ]]; then
+  cp -R "$engine_dir" "$APP/Contents/Resources/"
+fi
 # The stable app's Liquid Glass icon (macOS 26): Icon Composer's icon.icon compiled to Assets.car, which
 # CFBundleIconName names. Without actool, or when it fails, the app keeps the icon.icns above.
 ICON_NAME_ENTRY=""

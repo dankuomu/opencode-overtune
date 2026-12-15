@@ -130,10 +130,27 @@ pub(crate) struct Release {
     pub payload: Payload,
 }
 
+fn engine_source() -> String {
+    if SOURCE != "bundled" {
+        return SOURCE.to_owned();
+    }
+    let Ok(mut path) = std::env::current_exe() else { return String::new() };
+    path.pop();
+    if cfg!(target_os = "macos") {
+        path.pop();
+        path.push("Resources");
+    }
+    path.push("browser-engine/index.json");
+    let Some(path) = path.to_str() else { return String::new() };
+    let path = if cfg!(windows) { path.trim_start_matches(r"\\?\").replace('\\', "/") } else { path.to_owned() };
+    let path = path.replace('%', "%25").replace('#', "%23").replace('?', "%3F");
+    format!("file:///{}", path.trim_start_matches('/'))
+}
+
 /// The engine source and trust rule in force: the build's, or in debug builds the env overrides.
 fn inputs() -> (String, String) {
     (
-        debug_env_string("OPENCODE_BROWSER_ENGINE_SOURCE").unwrap_or_else(|| SOURCE.to_owned()),
+        debug_env_string("OPENCODE_BROWSER_ENGINE_SOURCE").unwrap_or_else(engine_source),
         debug_env_string("OPENCODE_BROWSER_ENGINE_TRUST").unwrap_or_else(|| TRUST.to_owned()),
     )
 }

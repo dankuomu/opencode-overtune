@@ -198,6 +198,17 @@ fn write_bundle(cache: std::path::PathBuf, label: &str, files: &[(&str, &str)]) 
     dir.into_os_string().into_string().map_err(|_| std::io::Error::other("Путь к ресурсам не в UTF-8"))
 }
 
+fn configured_plugin(config: &serde_json::Value, id: &str) -> bool {
+    config["plugins"].as_array().is_some_and(|plugins| {
+        plugins.iter().any(|entry| {
+            entry.as_str().or_else(|| entry.get(0)?.as_str()).is_some_and(|spec| {
+                let name = spec.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+                name.split('@').next() == Some(id)
+            })
+        })
+    })
+}
+
 /// `packages/core/src/config.ts`: дополняем только окружение дочернего сервиса.
 /// Выбор агента принадлежит черновику, а не общему серверу OpenCode.
 pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Result<(), String> {
@@ -229,6 +240,17 @@ pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Res
     } else {
         bundled
     };
+    let mut daily_configured = configured_plugin(&layer, "opencode-daily");
+    let mut messaging_configured = configured_plugin(&layer, "opencode-messaging");
+    let files = var("OPENCODE_CONFIG").map(PathBuf::from).into_iter().chain(config_dir_with(var).into_iter().flat_map(|dir| {
+        ["opencode.json", "opencode.jsonc", "config.json"].map(|name| dir.join(name))
+    }));
+    for path in files {
+        let Ok(raw) = std::fs::read_to_string(path) else { continue };
+        let Ok(config) = serde_json::from_str(&strip_jsonc(raw.trim_start_matches('\u{feff}'))) else { continue };
+        daily_configured |= configured_plugin(&config, "opencode-daily");
+        messaging_configured |= configured_plugin(&config, "opencode-messaging");
+    }
     const CONTINUATION: &str = include_str!("../../../../assets/hypertune-continuation.mjs");
     const PACKAGE: &str = r#"{"name":"overtune-hypertune","version":"1.0.0","type":"module","exports":{"./server":"./hypertune-continuation.mjs"}}"#;
     if layer.get("plugins").is_none() {
@@ -240,6 +262,32 @@ pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Res
         match bundled_directory("overtune-hypertune", &files) {
             Ok(path) => paths.push(Value::String(path)),
             Err(err) => eprintln!("Overtune: встроенные режимы недоступны: {err}"),
+        }
+        let daily = [
+            ("server.mjs", include_str!("../../../../../../server-plugins/opencode-daily/server.mjs")),
+            ("package.json", include_str!("../../../../../../server-plugins/opencode-daily/package.json")),
+        ];
+        let messaging = [
+            ("LICENSE", include_str!("../../../../../../server-plugins/opencode-messaging/LICENSE")),
+            ("index.ts", include_str!("../../../../../../server-plugins/opencode-messaging/index.ts")),
+            ("lib/envelope.ts", include_str!("../../../../../../server-plugins/opencode-messaging/lib/envelope.ts")),
+            ("lib/format.ts", include_str!("../../../../../../server-plugins/opencode-messaging/lib/format.ts")),
+            ("lib/policy.ts", include_str!("../../../../../../server-plugins/opencode-messaging/lib/policy.ts")),
+            ("lib/rate.ts", include_str!("../../../../../../server-plugins/opencode-messaging/lib/rate.ts")),
+            ("lib/transcript.ts", include_str!("../../../../../../server-plugins/opencode-messaging/lib/transcript.ts")),
+            ("lib/types.ts", include_str!("../../../../../../server-plugins/opencode-messaging/lib/types.ts")),
+            ("package.json", include_str!("../../../../../../server-plugins/opencode-messaging/package.json")),
+        ];
+        for (name, configured, files) in [
+            ("opencode-daily", daily_configured, daily.as_slice()),
+            ("opencode-messaging", messaging_configured, messaging.as_slice()),
+        ] {
+            if !configured {
+                match bundled_directory(name, files) {
+                    Ok(path) => paths.push(Value::String(path)),
+                    Err(err) => eprintln!("Overtune: не удалось подключить {name}: {err}"),
+                }
+            }
         }
     }
     const ARTIFACTS: &str = include_str!("../../../../../../skills/overtune-artifacts/SKILL.md");
