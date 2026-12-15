@@ -1647,11 +1647,15 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         },
         onClose: (props) => {
-            const tab = props.instance ? Browser.Get(props.instance) : null;
+            const id = props.instance || "";
+            if (id === "") {
+                return;
+            }
+            const tab = Browser.Get(id);
             if (tab != null) {
-                if (artifacts) artifacts.close(tab.Id);
                 tab.Close();
             }
+            if (artifacts) artifacts.close(tab != null ? tab.Id : id);
         },
         closedTab: (props) => {
             const tab = props.instance ? Browser.Get(props.instance) : null;

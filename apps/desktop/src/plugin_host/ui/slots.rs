@@ -230,13 +230,15 @@ pub fn slot_with_orders(
 ) -> Vec<(i64, El)> {
     let Some(found) = some_slots(app, name) else { return Vec::new() };
     let directory = app.session(session).map_or("", |s| s.directory.as_str());
-    let ph = hash_of(&(session, directory, active, compact, true));
+    let overtune = app.tab_layout() == crate::layout_state::TabLayout::Overtune;
+    let ph = hash_of(&(session, directory, active, compact, overtune));
     let props = || {
         map([
             ("sessionId", Data::String(session.to_owned())),
             ("directory", Data::String(directory.to_owned())),
             ("active", Data::Bool(active)),
             ("compact", Data::Bool(compact)),
+            ("overtune", Data::Bool(overtune)),
             ("shown", Data::Bool(true)),
         ])
     };
@@ -330,12 +332,14 @@ pub(crate) fn subscription_quota(app: &App, p: &Pal, provider: &str) -> Option<E
 pub fn composer_toolbar_slot(app: &App, p: &Pal, provider: &str, model: &str, width: u8) -> Option<El> {
     let (i, _, id, render) = find_slots(app, SlotName::ComposerToolbar.as_str()).into_iter().min_by_key(|hit| hit.1)?;
     let (server, _) = active_context(app);
+    let header = app.tab_layout() == crate::layout_state::TabLayout::Overtune && app.active_session_id().is_some();
     let key = format!("slot:composer.toolbar:{id}");
-    render_opt_lazy(app, p, i, &key, &render?, hash_of(&(server, provider, model, width)), || {
+    render_opt_lazy(app, p, i, &key, &render?, hash_of(&(server, provider, model, width, header)), || {
         map([
             ("server", opt_str(Some(server))),
             ("provider", opt_str(Some(provider))),
             ("model", opt_str(Some(model))),
+            ("overtuneHeader", Data::Bool(header)),
             ("width", Data::Number(f64::from(width))),
         ])
     })

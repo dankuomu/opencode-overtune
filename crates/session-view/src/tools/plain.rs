@@ -192,9 +192,24 @@ fn trim_url_end(s: &str, scheme: usize) -> &str {
     url
 }
 
-/// The byte ranges of the http(s) URLs in `text`, without the sentence punctuation or closing
-/// brackets after them (Desktop's `packages/session-ui/src/components/link-segments.ts`, extended
-/// to stop at CJK and fullwidth sentence punctuation).
+const ARTIFACT_ROUTE: &str = "/api/experimental/artifacts/";
+
+fn artifact_route_url(at: usize, tail: &str) -> Option<Range<usize>> {
+    let end = tail.find(url_stop).unwrap_or(tail.len());
+    let raw = trim_url_end(&tail[..end], 0);
+    let rest = raw.strip_prefix(ARTIFACT_ROUTE)?;
+    let (id, view) = rest.split_once('/')?;
+    if !id.starts_with("art_") || !(view == "view" || view.starts_with("view/")) {
+        return None;
+    }
+    Some(at..at + raw.len())
+}
+
+/// The byte ranges of the http(s) URLs and relative artifact view routes in `text`, without
+/// sentence punctuation or closing brackets after them (Desktop's
+/// `packages/session-ui/src/components/link-segments.ts`, extended to stop at CJK/fullwidth
+/// punctuation and to make the relative `/api/experimental/artifacts/...` output of the artifact
+/// tools clickable).
 pub fn urls(text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -213,6 +228,16 @@ pub fn urls(text: &str) -> Vec<Range<usize>> {
         }
         from = at + end.max(scheme);
     }
+    let mut from = 0;
+    while let Some(at) = text[from..].find(ARTIFACT_ROUTE).map(|i| from + i) {
+        if let Some(range) = artifact_route_url(at, &text[at..])
+            && !out.iter().any(|r| r.start <= at && at < r.end)
+        {
+            out.push(range);
+        }
+        from = at + ARTIFACT_ROUTE.len();
+    }
+    out.sort_by_key(|r| r.start);
     out
 }
 

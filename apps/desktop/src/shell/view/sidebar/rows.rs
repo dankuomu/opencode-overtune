@@ -52,6 +52,7 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     };
     let start = 32.0 + 14.0 * r.depth as f32;
     let title = crate::tabs::tab_title(&r.session.title);
+    let reduced_motion = *s.appearance_state.reduced_motion;
     let open = id.clone();
     let sel_press = sel_key.clone();
     let sel_ctx = sel_key;
@@ -76,7 +77,7 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
         });
     // Rename from its menu opens the Rename dialog (`project-session-row.tsx:185-197`).
     let target = Target::on(r.server, &id, Spot::Row);
-    row = row.child(text(title).key("title").font(UI_MED).color(if highlighted { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
+    row = row.child(text(title.clone()).key(format!("title:{title}")).font(UI_MED).color(if highlighted { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto).transition(crate::title_change::title_transition(reduced_motion)));
     if let Some(label) = r.label {
         row = row.child(text(label).key("server").font(LABEL).color(p.faint).shrink().truncate());
     }
@@ -373,6 +374,9 @@ pub(super) fn recent_tab_row(
     let multi_selected = super::selection::is_selected(s, &row_data.selection_key);
     let highlighted = row_data.active || multi_selected;
     let title = crate::tabs::tab_title(&row_data.info.title);
+    let reduced_motion = *s.appearance_state.reduced_motion;
+    let title_label = format!("label:{title}");
+    let reveal = crate::title_change::title_transition(reduced_motion);
     let editing = row_data.editor.is_some();
     let two_line = row_data.subtitle.is_some();
     let h = if two_line { RECENT_TWO_LINE_H } else { RECENT_ROW_H };
@@ -394,13 +398,13 @@ pub(super) fn recent_tab_row(
             .mr(24.0)
             .dir(rune::Direction::Auto)
             .clip_fade_x_linear(0.0, 16.0)
-            .child(text(title.clone()).key("label").font(font).color(ink).grow(1.0).shrink().truncate_fade_width(0.0).a11y_hidden()),
+            .child(text(title.clone()).key(title_label.clone()).font(font).color(ink).grow(1.0).shrink().truncate_fade_width(0.0).a11y_hidden().transition(reveal.clone())),
         None => row()
             .key("title")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .child(text(title.clone()).key("label").font(font).color(ink).grow(1.0).shrink().dir(rune::Direction::Auto).truncate_fade_width(16.0 / font.size).a11y_hidden()),
+            .child(text(title.clone()).key(title_label).font(font).color(ink).grow(1.0).shrink().dir(rune::Direction::Auto).truncate_fade_width(16.0 / font.size).a11y_hidden().transition(reveal)),
     };
     let mut r = row()
         .key(format!("t-{id}"))

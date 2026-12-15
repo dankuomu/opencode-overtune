@@ -161,6 +161,7 @@ pub(super) struct StripCtx<'a> {
     pub can_tear: bool,
     pub touch_controls: bool,
     pub hover_none: bool,
+    pub title_reveal: u64,
 }
 
 /// The strip keyed `key`, running `orientation`. A horizontal one shares `viewport` points
@@ -308,7 +309,7 @@ fn strip_memo_ver(
             has_trailing.then(crate::keymap::overrides::version),
             tabs.len(),
         ),
-        (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
+        (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id, ctx.title_reveal),
         (
             ctx.active_index,
             ctx.switching,
@@ -415,6 +416,7 @@ fn strip(
         indices.hash(&mut h_ord);
         (h_ids.finish(), h_ord.finish())
     };
+    let title_reveal = crate::title_change::strip_version(s, &nav_ids);
     let ctx = StripCtx {
         pal_key: (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
         icons_ver: (
@@ -446,6 +448,7 @@ fn strip(
         can_tear: s.can_tear(),
         touch_controls: session_view::style::touch_controls(),
         hover_none: session_view::style::hover_none(),
+        title_reveal,
     };
     let can_memo_strip = !dragging_any
         && sections.breaks.is_empty()
@@ -622,6 +625,12 @@ pub(crate) fn draft_avatar(p: &Pal, active: bool, shortcut: usize, show_hints: b
 /// the window works against (`tab-nav.tsx:103-104`).
 pub(crate) fn target(_: &App, t: &crate::tabs::Tab) -> Target {
     Target::on(&t.server, &t.id, Spot::Tab)
+}
+
+/// The displayed tab title for raw session title `raw`, shared by the strip and narrow title
+/// change notifications. Returns `Cow::Borrowed` when no collapsing is needed.
+pub(crate) fn title_text(raw: &str) -> Cow<'_, str> {
+    tab_title_cow(raw)
 }
 
 /// Zero-allocation counterpart to [`crate::tabs::tab_title`] returning `Cow::Borrowed` when no

@@ -213,6 +213,8 @@ pub(super) fn item<'a>(
     let StripCtx { show_hints, sel_on, sel_mod, switching, spring, .. } = ctx;
     let draft = t.is_draft();
     let face = &meta.face;
+    let display_title = crate::title_change::display_title(s, &uid, face.title.as_ref());
+    let a11y_title = face.title.to_string();
     let target = meta.target.clone();
     let sel_key = if sel_on { format!("tab:{uid}") } else { String::new() };
     let marked = meta.marked;
@@ -258,7 +260,7 @@ pub(super) fn item<'a>(
         let mut h = DefaultHasher::new();
         (
             (uid.as_str(), is_active, is_adjacent_to_active, prev_is_active, mark, display_mark, muted, unread),
-            (face.title.as_ref(), drag_active, marked, active, flight.as_deref()),
+            (face.title.as_ref(), display_title.as_str(), drag_active, marked, active, flight.as_deref()),
             (strip_key, ctx.vertical, index, tab_index, ctx.count, ctx.viewport_bits, ctx.width_lock_bits, ctx.nav_ids_ver, ctx.order_ver, prev_id),
             (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
             (draft, hide_avatar, shortcut, show_hints, project_key, fallback_name),
@@ -270,7 +272,18 @@ pub(super) fn item<'a>(
         h.finish()
     });
     let av_key_opt = (!draft || (show_hints && shortcut.is_some())).then(|| format!("tab-av-{strip_key}-{uid}"));
-    let mut item = TabItem::new(uid, face.title.clone()).status(display_mark).marked(marked);
+    let revealing = display_title != a11y_title;
+    // Width stays anchored to the full title: every caller uses the kit's fixed-width
+    // layouts (vertical full-width rows or horizontal ShrinkThenScroll, which sizes tabs from
+    // the viewport, not from `TabItem::title`; only `TabOverflow::Scroll` measures the title and
+    // is not used here). The kit builds its internal label without `El::reveal_graphemes`, so
+    // this narrow grapheme prefix fallback is the only option without touching `rune-kit`.
+    let mut item = TabItem::new(uid, display_title).status(display_mark).marked(marked);
+    if revealing {
+        // While the visible text grows in, hover shows the final title at once instead of the
+        // current prefix (the kit's automatic tooltip reads TabItem::title).
+        item = item.help(a11y_title.clone());
+    }
     item = if let Some(av_key) = av_key_opt {
         let av_ver = (
             ctx.pal_key,
@@ -303,7 +316,7 @@ pub(super) fn item<'a>(
     }
     let count = ctx.count;
     item.decorate(move |slot, density| {
-        if let Some(ver) = slot_ver {
+        let slot = if let Some(ver) = slot_ver {
             let slot_key = format!("t-{}", nav_ids[index]);
             // Pre-apply `aria_tab` attributes inside the memo so `built.root` matches the
             // trailing `rune_headless::tab_strip::aria_tab` pass in `tab::build` and preserves
@@ -353,6 +366,10 @@ pub(super) fn item<'a>(
                 sel_key,
                 target,
             )
-        }
+        };
+        // The kit labels the slot with `item.title` before calling `decorate` (`tab.rs`), so
+        // restoring it here keeps the final title as the accessible name while the visible label
+        // reveals; assistive technology never sees the animated prefix only.
+        slot.label(a11y_title)
     })
 }

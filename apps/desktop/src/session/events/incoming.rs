@@ -310,9 +310,13 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             let parent = info.parent.clone();
             let revert_sid = info.revert().map(|b| (info.id.clone(), b.to_owned()));
+            let mut title_changed = None;
             let (visible_meta, cost_changed, root_and_tab) = match s.session_index(&info.id) {
                 Some(idx) => {
                     let old = &rune::Tracked::untracked(&s.sessions)[idx];
+                    if old.title != info.title {
+                        title_changed = Some((old.title.to_string(), info.title.to_string()));
+                    }
                     info.viewed = info.viewed.max(old.viewed);
                     let meta = old.title != info.title
                         || old.directory != info.directory
@@ -400,6 +404,10 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 if matches!(&*s.route, Route::Session { id, server } if id.as_str() == sid.as_str() && server == crate::servers::runtime::active(s)) {
                     s.refresh_catalog_if_model_unavailable(&sid);
                 }
+            }
+            if let Some((old_title, new_title)) = title_changed {
+                let server = crate::servers::runtime::active(s).clone();
+                crate::title_change::session_title_changed(s, &server, sid.as_str(), &old_title, &new_title, tx);
             }
             let Some((root, tab_before)) = root_and_tab else {
                 return link_changed || promoted || recent_changed;

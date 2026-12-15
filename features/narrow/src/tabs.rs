@@ -70,7 +70,7 @@ fn open_tab_menu(host: &mut dyn NarrowHost, uid: &str, press: PointerPress, tx: 
 
 /// `mobile-tabs-trigger`: 28 tall, `px-2 gap-2`, 6 pt corners; the layer-02 wash under the
 /// hover overlay while its drawer is open.
-pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
+pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal, show_avatar: bool) -> El {
     let current = s.current_tab_uid();
     let (tab, avatar) = match current.as_deref().and_then(|uid| s.narrow_tab_with_avatar(p, uid)) {
         Some((tab, avatar)) => (Some(tab), avatar),
@@ -105,7 +105,7 @@ pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
         .no_window_drag()
         .on_press(|s: &mut H, tx: &mut Tx| toggle_tabs_drawer(s, tx))
         .children(open.then(|| wash(p.hover, 6.0)))
-        .child(row().key("avatar").size(16.0, 16.0).center().child(lead))
+        .children(show_avatar.then(|| row().key("avatar").size(16.0, 16.0).center().child(lead)))
         .child(text(title).key("title").font(ROW).color(p.text).truncate().grow(1.0).shrink().min_w(0.0))
         .children(busy.then(|| activity_ring(p)))
         .child(text(s.tab_count().to_string()).key("count").font(ROW).color(p.muted));

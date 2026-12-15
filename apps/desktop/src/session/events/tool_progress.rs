@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use opencode_kit::client::{EventLocation, Incoming, PreparedToolEvent};
-use opencode_kit::model::PreparedToolProgress;
+use opencode_kit::model::{Message, Part, PreparedToolProgress};
 use serde_json::{Map, Value};
 
 use super::{Done, Heard, StreamEvent};
@@ -332,6 +332,7 @@ impl App {
             data: Arc::new(Value::Object(map)),
             raw_progress,
             prepared_tool: None,
+            artifact_updates: Box::new([]),
             done,
             notice: Cell::default(),
             sound: Cell::default(),
@@ -371,6 +372,26 @@ impl App {
                 },
             )
             .unwrap_or((false, false));
+        let mut artifact_updates: Vec<Box<str>> = Vec::new();
+        if ty == "session.tool.success" {
+            for id in ev.payload.artifact_updates() {
+                if !artifact_updates.iter().any(|existing| existing.as_ref() == id.as_ref()) {
+                    artifact_updates.push(id.clone());
+                }
+            }
+            if matches!(
+                ev.payload.tool_name(),
+                Some("opencode_artifact_update" | "artifact_update" | "opencode.artifact_update")
+            ) && let Some(id) = transcript_tool_artifact_id(
+                self,
+                &ev.session_id,
+                &ev.assistant_message_id,
+                &ev.id,
+            ) && !artifact_updates.iter().any(|existing| existing.as_ref() == id.as_ref())
+            {
+                artifact_updates.push(id);
+            }
+        }
         let done = Done {
             transcript,
             child_summary,
@@ -394,11 +415,43 @@ impl App {
             data,
             raw_progress: None,
             prepared_tool,
+            artifact_updates: artifact_updates.into_boxed_slice(),
             done,
             notice: Cell::default(),
             sound: Cell::default(),
         })
     }
+}
+
+/// Reads the saved artifact ID from the just-updated `Part::Tool` for a direct
+/// `opencode_artifact_update` success (the success wire event itself carries no input).
+fn transcript_tool_artifact_id(
+    app: &App,
+    session_id: &str,
+    assistant_message_id: &str,
+    tool_id: &str,
+) -> Option<Box<str>> {
+    let transcripts = rune::Tracked::untracked(&app.transcripts);
+    let transcript = transcripts.get(session_id)?;
+    for message in transcript.messages.iter().rev() {
+        let Message::Assistant(assistant) = message else { continue };
+        if assistant.id.as_str() != assistant_message_id {
+            continue;
+        }
+        for part in assistant.parts.iter() {
+            let Part::Tool(tool) = part else { continue };
+            if &*tool.id != tool_id {
+                continue;
+            }
+            let input = tool.payload.input();
+            return input["id"]
+                .as_str()
+                .or_else(|| input["artifactId"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| id.to_owned().into_boxed_str());
+        }
+    }
+    None
 }
 
 /// Strips the large `metadata` subtree out of a fallback `Incoming::Event`

@@ -119,9 +119,11 @@ impl App {
         if is_artifact_scheme(trimmed) {
             return self.resolve_artifact_target(trimmed);
         }
-        if let Some((_, srv)) = self.preview_server_for(sid)
-            && let Some(addr) = artifact_link(trimmed, &srv.base)
-        {
+        // A relative artifact view route does not need a server base: parse it with an empty base.
+        // Absolute links still require their origin to match the session's live server, because
+        // `artifact_link` compares origins whenever the href is not a relative route.
+        let server_base = self.preview_server_for(sid).map(|(_, srv)| srv.base);
+        if let Some(addr) = artifact_link(trimmed, server_base.as_deref().unwrap_or("")) {
             return self.resolve_artifact_target(&addr);
         }
         if is_workspace_scheme(trimmed) {

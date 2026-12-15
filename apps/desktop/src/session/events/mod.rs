@@ -67,6 +67,9 @@ pub struct StreamEvent {
     /// Deferred lossless `session.tool.{called,success,failed}` wire payload materialized lazily
     /// only on windows where a running/dormant plugin or fixture recorder listens.
     pub prepared_tool: Option<Box<RawPreparedTool>>,
+    /// Artifact IDs whose successful save completed in this event. Each window refreshes any open
+    /// artifact preview tab for these IDs without opening or focusing another tab.
+    pub artifact_updates: Box<[Box<str>]>,
     pub done: Done,
     /// The notification and the sound the event calls for, which one window posts or plays.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -214,11 +217,19 @@ impl App {
                 if ty == "session.tool.progress" {
                     tool_progress::strip_tool_progress_metadata(&mut data, keep_tool_progress_meta);
                 }
+                // Raw fixture/direct tool success events bypass the SSE worker's prepared payload;
+                // extract the same completed artifact updates from `metadata.toolCalls` here.
+                let artifact_updates: Box<[Box<str>]> = if ty == "session.tool.success" {
+                    opencode_kit::model::PreparedToolFinish::artifact_updates_from_metadata(&data["metadata"])
+                } else {
+                    Box::new([])
+                };
                 Heard::Event(StreamEvent {
                     ty,
                     data: Arc::new(data),
                     raw_progress: None,
                     prepared_tool: None,
+                    artifact_updates,
                     done,
                     notice: Cell::default(),
                     sound: Cell::default(),
