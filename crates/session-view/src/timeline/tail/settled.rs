@@ -43,7 +43,7 @@ pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Opti
         let copy = button.ml(if sources.is_some() { 4.0 } else { COPY_AT.0 });
         let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y().frame_motion(INSTANT)
             .child(copy)
-            .children(reply.filter(|_| keep_copy).and_then(|i| s.reply_action(p, t, i)))
+            .children(reply.and_then(|i| s.reply_action(p, t, i)))
             .children((!items.is_empty()).then(|| meta_row(p, items)));
         let trailing = if keep_copy { items_row } else { crate::style::hover_reveal(items_row) };
         wrapper.children(sources.as_ref().map(|c| crate::sources_chip::chip(s, p, c))).child(trailing)

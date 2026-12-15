@@ -360,7 +360,7 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
 /// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
 /// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
 fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
-    let inputs = (region_inputs(s, p), peek_shown, compact(s));
+    let inputs = (region_inputs(s, p), peek_shown, compact(s), effective_w(s) < 200.0);
     rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
 }
 
@@ -371,10 +371,15 @@ fn settings_action(p: &Pal, icons_only: bool, settings_open: bool) -> El {
 }
 
 fn overtune_footer(s: &App, p: &Pal, compact: bool) -> El {
-    let items = crate::plugin_host::sidebar_items(s, p)
-        .map(|items| if compact { items.px(10.0) } else { items.pl(5.0).pr(8.0).items_end() });
-    let settings = row().w_full().pl(if compact { 4.0 } else { 5.0 }).pr(if compact { 4.0 } else { 0.0 })
-        .child(settings_action(p, compact, s.settings_open()));
+    let (items, update) = crate::plugin_host::sidebar_items(s, p);
+    let items = items.map(|items| if compact { items.px(10.0) } else { items.pl(5.0).pr(8.0).items_end() });
+    let paired = compact && update.is_some();
+    let settings = settings_action(p, compact, s.settings_open());
+    let settings = if paired { settings.px(0.0).w(24.0) } else { settings.min_w(0.0).shrink() };
+    let settings = row().w_full().center_y().gap(if compact { 2.0 } else { 4.0 })
+        .pl(if paired { 0.0 } else if compact { 4.0 } else { 5.0 })
+        .pr(if paired { 0.0 } else if compact { 4.0 } else if update.is_some() { 8.0 } else { 0.0 })
+        .child(settings).children(update);
     col().key("overtune-footer").w_full().gap(4.0).children(items).child(settings)
 }
 
@@ -387,19 +392,20 @@ fn sidebar_actions(s: &App, p: &Pal, icons_only: bool) -> El {
     let nav_proto = s.settings.navigation_prototype();
     let proj_nav = s.project_navigation();
     let overtune = s.tab_layout() == crate::layout_state::TabLayout::Overtune;
+    let caption_inset = overtune && chrome().caption_row;
     let actions_inputs = (
         (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),
         session_view::scroller::device_scale().to_bits(),
         crate::keymap::overrides::version(),
-        (home, automations_open, settings_open, nav_proto, proj_nav, icons_only, overtune),
+        (home, automations_open, settings_open, nav_proto, proj_nav, icons_only, overtune, caption_inset),
     );
     rune::region_with("sidebar-actions", actions_inputs, || {
         col()
             .key("sidebar-actions")
             .w_full()
             .pl(if icons_only { 4.0 } else if overtune { 5.0 } else { 0.0 })
-            .pr(if icons_only { 4.0 } else { 0.0 })
+            .pr(if icons_only { 4.0 } else if caption_inset { 5.0 } else { 0.0 })
             .gap(3.0)
             .children(actions(p, icons_only, home, automations_open, settings_open, (nav_proto, proj_nav, overtune)))
     })
@@ -423,7 +429,8 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .pt(top)
+        // packages/app/src/shell/titlebar/titlebar.tsx: под системным заголовком нет отдельной шапки сайдбара.
+        .pt(if chrome.caption_row && chrome.layout == crate::layout_state::TabLayout::Overtune { top.max(8.0) } else { top })
         .pl(if rail { 8.0 } else { INSET_START })
         .pr(if rail { 0.0 } else if peek_shown { INSET_END + GAP_ROOM } else { INSET_END })
         .pb(if !peek_shown && replacement.is_some() { 14.0 } else { 10.0 })
@@ -468,7 +475,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         .children(if s.tab_layout() == crate::layout_state::TabLayout::Overtune {
             Some(overtune_footer(s, p, false))
         } else {
-            crate::plugin_host::sidebar_items(s, p)
+            crate::plugin_host::sidebar_items(s, p).0
         })
 }
 

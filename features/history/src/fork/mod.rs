@@ -245,9 +245,30 @@ pub fn fork_target(host: &mut dyn ForkHost, session: &str, target: Target, tx: &
                 let h: &dyn ForkHost = host;
                 draft_from_message_with(&message_id, &body, |sid| h.mention_title(sid), |val| h.resolve_skill_id(val).map(str::to_owned))
             };
-            Boundary::Before { message: message_id, draft }
+            Boundary::Before { message: message_id, draft: Some(draft) }
         }
     };
+    request_fork(host, session, boundary, tx)
+}
+
+/// Копирует историю до ответа включительно, без черновика следующего сообщения.
+pub fn fork_after_reply(host: &mut dyn ForkHost, session: &str, reply: &str, tx: &mut Tx) -> bool {
+    if !is_root_session(host, session) {
+        return false;
+    }
+    let Some(t) = host.transcript(session) else { return false };
+    let Some(index) = t.hot_index_of(reply) else { return false };
+    if !matches!(&t.messages[index], Message::Assistant(a) if a.completed.is_some()) {
+        return false;
+    }
+    let boundary = match t.messages.get(index + 1) {
+        Some(next) => Boundary::Before { message: next.id().to_owned(), draft: None },
+        None => Boundary::Full,
+    };
+    request_fork(host, session, boundary, tx)
+}
+
+fn request_fork(host: &mut dyn ForkHost, session: &str, boundary: Boundary, tx: &mut Tx) -> bool {
     let surface = match host.fork().modal {
         ForkModal::Open { .. } => Surface::Dialog,
         ForkModal::Closed => Surface::Inline,

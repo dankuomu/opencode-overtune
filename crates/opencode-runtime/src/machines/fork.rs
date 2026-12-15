@@ -24,12 +24,12 @@ pub enum Target {
     Before(String),
 }
 
-/// A fork's target with what its composer gets back: nothing for the whole history, the prompt
+/// A fork's target with what its composer gets back: nothing after an answer, the prompt
 /// for a prompt's fork (`SessionForkBoundary`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Boundary<D = SavedDraft> {
     Full,
-    Before { message: String, draft: D },
+    Before { message: String, draft: Option<D> },
 }
 
 impl<D> Boundary<D> {
@@ -115,7 +115,7 @@ impl<D: Clone> Fork<D> {
                 let surface = *surface;
                 let draft = match boundary {
                     Boundary::Full => None,
-                    Boundary::Before { draft, .. } => Some(draft.clone()),
+                    Boundary::Before { draft, .. } => draft.clone(),
                 };
                 self.state = State::Idle;
                 let open = Effect::Open { forked, draft };

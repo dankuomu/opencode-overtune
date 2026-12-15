@@ -1,14 +1,20 @@
 const ui = require("@opencode/ui");
 
-module.exports = function (ctx, grouping) {
+module.exports = function (ctx, grouping, fork_markers, archive_children) {
     const { I18n, Store } = ctx.services;
     const t = key => I18n.T("settings." + key);
     const strip = Store.Value("slideStrip", "hidden");
     const rings = Store.Value("showQuotaRings", true);
+    const reset_icon = Store.Value("quotaResetIcon", "none");
+    const source = Store.Value("agentSource", "overtune");
     const options = [
-        { key: "grouping", keywords: "Projects Tags" },
+        { key: "agents", store: source, choices: ["overtune", "user"], keywords: "OverTune HyperTune PlanTune ChatTune" },
+        { key: "grouping", store: grouping, choices: ["projects", "tags", "both"], keywords: "Projects Tags" },
+        { key: "forkMarkers", store: fork_markers, on: true, off: false, keywords: "Forks Tree" },
+        { key: "archiveChildren", store: archive_children, on: true, off: false, keywords: "Archive Tree" },
         { key: "slides", store: strip, on: "visible", off: "hidden", keywords: "Artifacts Slides" },
         { key: "quotas", store: rings, on: true, off: false, keywords: "Daily Usage" },
+        { key: "resetIcon", store: reset_icon, choices: ["none", "reset", "clock"], keywords: "Daily Usage Timer" },
     ];
 
     function entry({ key }) {
@@ -24,13 +30,13 @@ module.exports = function (ctx, grouping) {
         render() {
             return ui.settingsList({ key: "overtune-plugins", title: t("plugins") }, options.map(option => {
                 const row = entry(option);
-                if (option.key === "grouping") {
+                if (option.choices) {
                     return ui.settingsRow(row, ui.select({
-                        key: "overtune-grouping-select",
+                        key: row.id + "-select",
                         label: row.title,
-                        value: grouping.Get(),
-                        options: ["projects", "tags", "both"].map(value => ({ value, label: t(value) })),
-                        onChange: event => grouping.Set(event.value),
+                        value: option.store.Get(),
+                        options: option.choices.map(value => ({ value, label: t(value) })),
+                        onChange: event => option.store.Set(event.value),
                     }));
                 }
                 return ui.settingsRow(row, ui.switch({
