@@ -22,6 +22,8 @@ pub enum Target {
     Installed(String),
     /// Download and stage it, then restart into it.
     Restart(String),
+    /// По нажатию «Загрузить» подготовить обновление в приложении.
+    Download(String),
     /// Offer its download, at `url`.
     External { version: String, url: String },
 }
@@ -133,6 +135,7 @@ pub enum State {
     UpToDate(Meta),
     Installed { meta: Box<Meta>, version: String },
     Ready { info: Box<ReadyInfo>, refresh: Option<Refresh> },
+    Available(Box<ReadyInfo>),
     DownloadRequired(Box<DownloadRequiredState>),
     Installing { info: Box<InstallingInfo>, plan: Plan },
     Error { meta: Box<Meta>, message: String },
@@ -214,6 +217,7 @@ pub fn view(state: &State) -> View {
         State::UpToDate(_) => View::UpToDate,
         State::Installed { version, .. } => View::Installed(version.clone()),
         State::Ready { info, .. } => View::Ready(info.version.clone()),
+        State::Available(info) => View::DownloadRequired(info.version.clone()),
         State::DownloadRequired(d) => View::DownloadRequired(d.version.clone()),
         State::Installing { info, .. } => View::Installing(info.version.clone()),
         State::Error { message, .. } => View::Error(message.clone()),
@@ -315,6 +319,7 @@ fn meta(state: &State) -> Meta {
         State::Installed { meta, .. } | State::Checking { meta, .. } | State::Error { meta, .. } => (**meta).clone(),
         State::Downloading { info, .. } => info.meta.clone(),
         State::Ready { info, .. } => info.meta.clone(),
+        State::Available(info) => info.meta.clone(),
         State::DownloadRequired(d) => d.meta.clone(),
         State::Installing { info, .. } => info.meta.clone(),
         State::Starting { .. } | State::Disabled | State::Disposed(_) => Meta { current: String::new(), issued: 0, external: false },
@@ -330,7 +335,7 @@ fn issue(state: &State) -> (Meta, Attempt) {
 
 fn check_requested(state: &State, w: Waiter) -> Transition {
     match state {
-        State::Idle(_) | State::UpToDate(_) | State::Installed { .. } | State::Error { .. } => {
+        State::Idle(_) | State::UpToDate(_) | State::Available(_) | State::Installed { .. } | State::Error { .. } => {
             let (meta, attempt) = issue(state);
             (State::Checking { meta: Box::new(meta), attempt, waiters: vec![w] }, vec![Effect::Check(attempt)])
         }
@@ -388,6 +393,14 @@ fn install_requested(state: &State, w: Waiter) -> Transition {
         State::Ready { info, refresh: None } => {
             let (meta, attempt) = issue(state);
             (installing_state(meta, info.version.clone(), Plan::Restarting { attempt }, vec![w]), vec![Effect::Restart(attempt)])
+        }
+        State::Available(info) => {
+            let (meta, attempt) = issue(state);
+            let download = DownloadingInfo { meta, waiters: Vec::new() };
+            (
+                State::Downloading { info: Box::new(download), attempt, version: info.version.clone() },
+                vec![Effect::Stage(attempt), Effect::ResolveInstalls(vec![w])],
+            )
         }
         State::DownloadRequired(d) if !d.meta.external => (state.clone(), vec![Effect::RejectInstalls(vec![w], EXTERNAL_UNAVAILABLE.into())]),
         // A silent check already running becomes the install's last check.
@@ -571,6 +584,9 @@ fn external_settled(meta: &Meta, version: &str, plan: &Plan, installs: &[Waiter]
 fn discovered(state: &State, target: Option<Target>, waiters: Vec<Waiter>) -> Transition {
     let m = meta(state);
     match target {
+        Some(Target::Download(version)) => with_checks(
+            State::Available(Box::new(ReadyInfo { meta: m, version })), waiters, vec![Effect::PersistClear],
+        ),
         Some(Target::Installed(version)) => with_checks(State::Installed { meta: Box::new(m), version }, waiters, vec![Effect::PersistClear]),
         // The engine already decided this is another build (by its SHA-256 when known), so a
         // release with the running version's text still installs (`release:docs/protocol.md`,
@@ -607,7 +623,7 @@ fn restart(state: &State, version: &str, waiters: Vec<Waiter>, mut effects: Vec<
 fn keeps_staged(staged: &str, target: Option<&Target>) -> bool {
     match target {
         None => true,
-        Some(Target::Restart(t)) => t == staged,
+        Some(Target::Restart(t) | Target::Download(t)) => t == staged,
         Some(Target::External { .. } | Target::Installed(_)) => false,
     }
 }

@@ -120,7 +120,7 @@ The [build workflow](.github/workflows/overtune-sign.yml) targets macOS on Apple
 | **Stable** | A maintainer selects a version and explicitly enables publication for that build. |
 | **Nightly** | Pushes to `main` trigger builds. Publication requires `OVERTUNE_PUBLISH_NIGHTLY=true` in the repository variables. |
 
-Packaged builds check their own channel for updates. Overtune verifies the manifest with the channel's Ed25519 public key. When you choose to download, it checks the installer's size and SHA-256 digest before revealing the file in Finder or Explorer. **You run the installer yourself.** The manifest signature does not replace macOS notarization or Windows Authenticode.
+From 0.7.0, choose **Download** and then **Restart** to update in the app. Overtune checks the channel's Ed25519 signature, file size and SHA-256 before preparing the update. If the Mac app cannot be replaced in place or the Windows copy is portable, open the downloaded installer manually. Users on 0.6.6 and earlier also need to run the installer once. The manifest signature does not replace macOS notarization or Windows Authenticode.
 
 Updates from Rune follow a separate path. A [weekly workflow](.github/workflows/overtune-upstream.yml) checks upstream `dev` for changes and proposes a pull request against `main`. A maintainer reviews the changes before merging.
 

@@ -6,8 +6,13 @@ use super::{Platform, Report, Target};
 use crate::engine::{Engine, Facts};
 use crate::feed;
 
+#[cfg(windows)]
+pub(super) mod setup;
+
 /// Установщик проверяется до передачи пользователю. Подпись манифеста не заменяет подпись ОС.
-pub(super) struct Overtune(Engine);
+pub(super) struct Overtune {
+    pub(super) engine: Engine,
+}
 
 impl Overtune {
     pub(super) fn new(exe: &Path, version: &str, channel: &str, updates: PathBuf) -> Option<Self> {
@@ -26,23 +31,23 @@ impl Overtune {
         if crate::windows::updates_disabled_by_policy() || exe.file_name()? != crate::windows::EXE {
             return None;
         }
-        Some(Self(Engine::new(Facts {
+        Some(Self { engine: Engine::new(Facts {
             version: version.to_owned(),
             channel: channel.to_owned(),
             service: feed::DEFAULT_SERVICE_URL.to_owned(),
             updates: updates.join("overtune").join(channel),
-        })))
+        }) })
     }
 }
 
 impl Platform for Overtune {
     fn version(&self) -> &str {
-        &self.0.facts.version
+        &self.engine.facts.version
     }
 
     fn check(&self) -> Result<Option<Target>, String> {
         Ok(self
-            .0
+            .engine
             .check_target(feed::target_name())?
             .map(|found| Target::External {
                 version: found.version,
@@ -56,29 +61,29 @@ impl Platform for Overtune {
 
     fn external_install(&self, url: &str) -> Result<(), String> {
         let found = self
-            .0
+            .engine
             .found()
             .filter(|item| item.target.url == url)
             .ok_or("Сначала проверьте обновления Overtune")?;
         if Engine::preflight_external_url(url)?.is_none() {
             return Ok(());
         }
-        let root = &self.0.facts.updates;
+        let root = &self.engine.facts.updates;
         fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let mut nonce = [0; 8];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
             .map_err(|_| "Нет источника случайных чисел")?;
         let dir = root.join(crate::engine::hex(&nonce));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
         }
-        builder.create(&dir).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
         let partial = dir.join("download.part");
         let result = self
-            .0
+            .engine
             .download_target(&found.target, &partial, &|_, _| {})
             .and_then(|()| {
                 mark_download(&partial).map_err(|e| e.to_string())?;
