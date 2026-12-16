@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod bundle;
 mod clone;
+pub(crate) mod overtune;
 pub mod handoff;
 mod receipt;
 
@@ -75,6 +76,7 @@ struct Staged {
     app: PathBuf,
     sha256: String,
     meta: Option<StagedMeta>,
+    code_hash: Option<String>,
 }
 
 pub struct Mac {
@@ -177,6 +179,14 @@ impl Mac {
     }
 
     fn verify_staged(&self, staged: &Staged, check_gatekeeper: bool) -> Result<(), String> {
+        if let Some(expected) = &staged.code_hash {
+            self.verify_quick(staged)?;
+            verify_bundle(&staged.app, &self.bundle.id, self.check_team.as_deref(), check_gatekeeper)?;
+            if overtune::code_hash(&staged.app)? != *expected {
+                return Err("Подпись подготовленного обновления изменилась".into());
+            }
+            return Ok(());
+        }
         match self.verify_quick(staged) {
             Ok(()) => Ok(()),
             Err(why) => {
@@ -293,6 +303,9 @@ impl Platform for Mac {
         {
             return Ok(Some(super::machine::Target::Installed(r.version)));
         }
+        if feed::OVERTUNE.is_some() {
+            return Ok(self.engine.check_target(feed::target_name())?.map(|found| super::machine::Target::Download(found.version)));
+        }
         let Some(version) = self.engine.check()? else { return Ok(None) };
         // A bundle this user can't replace (translocated, read-only, another user's) is never
         // overwritten: the update links to the DMG instead.
@@ -305,6 +318,9 @@ impl Platform for Mac {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        if feed::OVERTUNE.is_some() {
+            return self.stage_overtune(report);
+        }
         let found = self.engine.found().ok_or_else(|| "No update to download".to_owned())?;
         let in_mem = self.staged.lock().ok().and_then(|slot| {
             let st = slot.as_ref()?;
@@ -336,7 +352,7 @@ impl Platform for Mac {
                             .or_else(|| r.meta());
                         let warm_app = app.clone();
                         let warm_exe_rel = self.exe_rel.clone();
-                        let adopted = Staged { version: found.version.clone(), dir: ready_dir.clone(), app, sha256: r.sha256, meta };
+                        let adopted = Staged { version: found.version.clone(), dir: ready_dir.clone(), app, sha256: r.sha256, meta, code_hash: None };
                         let prev = self.staged.lock().ok().and_then(|mut slot| slot.replace(adopted));
                         if let Some(prev) = prev && prev.dir != ready_dir {
                             std::fs::remove_dir_all(prev.dir).ok();
@@ -499,6 +515,7 @@ impl Mac {
             let unpacked = dir.join("unpacked");
             std::fs::create_dir_all(&unpacked).map_err(|e| format!("could not create unpack dir: {e}"))?;
             let app = build(&dir, &unpacked)?;
+            let code_hash = feed::OVERTUNE.map(|_| overtune::code_hash(&app)).transpose()?;
             warm_staged_bundle(&app, &self.exe_rel);
             let app_rel = app
                 .strip_prefix(&dir)
@@ -514,7 +531,7 @@ impl Mac {
             let meta = staged_meta(&ready_app, &ready_app.join(&self.exe_rel))
                 .ok_or_else(|| format!("could not inspect staged bundle {}", ready_app.display()))?;
             write_staged_receipt(updates, &root, &ready_name, meta, version, &target.sha256)?;
-            Ok(Staged { version: version.to_owned(), dir: ready_dir.clone(), app: ready_app, sha256: target.sha256.clone(), meta: Some(meta) })
+            Ok(Staged { version: version.to_owned(), dir: ready_dir.clone(), app: ready_app, sha256: target.sha256.clone(), meta: Some(meta), code_hash })
         })();
         if result.is_err() {
             if promoted {

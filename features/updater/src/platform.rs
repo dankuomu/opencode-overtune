@@ -119,7 +119,16 @@ pub trait Platform: Send + Sync + 'static {
 pub fn make(exe: &Path, version: &str, build_channel: &str, updates: PathBuf) -> Option<Arc<dyn Platform>> {
     #[cfg(any(target_os = "macos", windows))]
     if let Some(channel) = super::feed::OVERTUNE {
-        return overtune::Overtune::new(exe, version, channel, updates).map(|p| Arc::new(p) as Arc<dyn Platform>);
+        let updater = overtune::Overtune::new(exe, version, channel, updates)?;
+        #[cfg(target_os = "macos")]
+        if let Some(mac) = super::mac::overtune::platform(exe, updater.engine.facts.clone()) {
+            return Some(Arc::new(mac));
+        }
+        #[cfg(windows)]
+        if let Some(setup) = overtune::setup::Setup::new(exe, updater.engine.facts.clone()) {
+            return Some(Arc::new(setup));
+        }
+        return Some(Arc::new(updater));
     }
     #[cfg(target_os = "macos")]
     {

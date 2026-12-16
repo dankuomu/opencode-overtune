@@ -168,7 +168,15 @@ pub(crate) fn request(s: &mut App) {
 
 /// The updater moved on: the progress toast says where it is now.
 pub(crate) fn changed(s: &mut App, tx: &mut Tx) {
-    if matches!(s.kernel.slots.untracked(&WATCH), Watch::Showing { .. }) && busy(s) {
+    // packages/desktop/apps/desktop/src/surfaces/updater_progress.rs: Overtune загружает по нажатию, после проверки.
+    if matches!(super::build_channel(), "overtune-stable" | "overtune-nightly")
+        && matches!(s.kernel.slots.untracked(&WATCH), Watch::Idle)
+        && s.kernel.slots.untracked(&UPDATER).service().is_some_and(|service| {
+            matches!(service.borrow().snapshot().state, View::Downloading(_))
+        })
+    {
+        request(s);
+    } else if matches!(s.kernel.slots.untracked(&WATCH), Watch::Showing { .. }) && busy(s) {
         dispatch(s, Event::Changed, Some(tx));
     }
 }
