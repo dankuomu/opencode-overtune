@@ -398,6 +398,7 @@ impl App {
     /// from the sidebar, reuses an already-active empty draft on the active server and prunes stale
     /// empty drafts so repeated "New session" clicks never accumulate hidden empty tabs.
     pub(crate) fn open_draft_tab(&mut self) -> String {
+        self.clear_header_launch();
         let dir = (*self.default_dir).clone();
         let here = crate::servers::runtime::active(self).clone();
         let reused = self.uses_drafts_section().then(|| {
@@ -454,7 +455,7 @@ impl App {
         crate::tabs::strip_motion::cancel_user_close(self, &tab.uid());
         let changing = self.current_tab().as_deref() != Some(tab.uid().as_str());
         if changing && tab.server != *crate::servers::runtime::active(self) {
-            crate::shell::memory_reclaim::on_tab_switched(self, None, tx);
+            crate::shell::memory_reclaim::on_tab_switched(self, None);
         }
         // The window works against the tab's server from here on (`servers::runtime`).
         crate::servers::runtime::switch(self, &tab.server);
@@ -469,17 +470,18 @@ impl App {
         crate::session::meta::open::cancel_pending_side_effects(self, tx);
         let _ = self.show_draft();
         if changing {
-            crate::shell::memory_reclaim::on_tab_switched(self, None, tx);
+            crate::shell::memory_reclaim::on_tab_switched(self, None);
         }
         if !crate::auto_focus_composer(tx) {
             if rune::Tracked::untracked(&self.composer).focused { self.composer.focused = false; }
         } else if self.fixture_run.stage.is_none() {
             if rune::Tracked::untracked(&self.search).focused { self.search.focused = false; }
             if self.kernel.slots.untracked(&crate::find::FIND).input.focused { self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false; }
-            if self.kernel.slots.untracked(&crate::panels::SIDE).focus.is_focused() { self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur(); }
+            let side = self.kernel.slots.untracked(&crate::panels::SIDE);
+            if side.focus.is_focused() || side.active_pane_focus != crate::panels::SessionPane::Side { let side = self.kernel.slots.get_mut(&crate::panels::SIDE); side.focus.blur(); side.active_pane_focus = crate::panels::SessionPane::Side; }
             crate::plugin_host::blur_fields(self);
             if !rune::Tracked::untracked(&self.composer).focused { self.composer.focused = true; }
-            tx.focus("prompt", tx.focus_visible());
+            if tx.focused() != Some("prompt") { tx.focus("prompt", tx.focus_visible()); }
         }
         tx.settle();
     }
@@ -559,9 +561,7 @@ impl App {
                 }
             }
         }
-        let mut any_closed_session = false;
         for (server, id) in closed_sessions {
-            any_closed_session = true;
             crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, shown, tx);
             let still_open = self.tabs.iter().any(|t| !t.is_draft() && t.id == id)
                 || matches!(&*self.route, Route::Session { id: rid, .. } if rid == &id);
@@ -570,9 +570,7 @@ impl App {
                 self.hibernate_browser_tabs_for_session(&id);
             }
         }
-        if !any_closed_session {
-            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
-        }
+        tx.request_cold_trim();
         self.save_tabs();
     }
 

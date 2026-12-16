@@ -403,15 +403,12 @@ pub trait TimelineHost: Sized + 'static {
     fn reveal_file(&mut self, path: &std::path::Path) -> bool {
         images::menu::reveal_with_system(path)
     }
-    /// The output the host read from shell shell while its console shows (`tools::shell_follow`),
-    /// which the console shows in place of its call's.
-    fn shell_output(&self, _shell: &str) -> Option<&str> {
-        None
-    }
+    /// The output the host read from shell shell while its console shows (`tools::shell_follow`).
+    fn shell_output(&self, _shell: &str) -> Option<&str> { None }
     /// Changes whenever any [`TimelineHost::shell_output`] does, so the rows showing them build again.
-    fn shell_output_version(&self) -> u64 {
-        0
-    }
+    fn shell_output_version(&self) -> u64 { 0 }
+    /// Live background [`opencode_kit::model::JobInfo`] for `job_id`, when still running.
+    fn running_job(&self, _job_id: &str) -> Option<opencode_kit::model::JobInfo> { None }
     fn reply_link_help(_url: &str) -> Option<String> {
         None
     }
@@ -501,6 +498,8 @@ pub trait TimelineHost: Sized + 'static {
     fn shell_running(&self, _shell: &str) -> bool {
         false
     }
+    /// A live job owns this shell independently of its launching call.
+    fn shell_job_running(&self, _shell: &str) -> bool { false }
     fn prefetch_subagent(&self, _child: &str) {}
     fn open_subagent(&mut self, _parent: &str, _child: &str, _title: &str, _agent: &str, _tx: &mut Tx) {}
     /// Whether a session mention's badge in a prompt opens that session ([`open_session`]).
@@ -719,8 +718,6 @@ pub trait TimelineHost: Sized + 'static {
     fn secret_dismiss(&mut self, _form_id: &str, _tx: &mut Tx) {}
     /// Records one per-window timeline cache (`projection`, `stamp_cache`, `group_hash`) lookup.
     fn record_cache_lookup(&self, _hit: bool) {}
-    /// Marks `session`'s current poll frame as a non-live prefix prepend (`SettleTail`).
-    fn note_tail_settled(&mut self, _session: &str) {}
 }
 
 /// Full timeline region: virtualized message stack, stationary top/bottom edge overlays, live

@@ -107,6 +107,8 @@ mod story {
     use crate::stories::{Trigger, emit, replay};
     use crate::App;
 
+    const MULTILINE_CUSTOM: &str = "Use a fake clock for the main backoff loop so unit tests stay fast and deterministic on every CI runner.\n\nKeep one slow integration test on real timers so regressions in OS sleep/wake scheduling still surface before release.";
+
     rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
         ("question", |s| {
             crate::open_scene(s);
@@ -114,11 +116,50 @@ mod story {
             let q = s.fixture_run.fixture["question"].clone();
             s.apply_event("form.created", &q);
         }),
+        ("question-custom-multiline", |s| {
+            crate::open_scene(s);
+            s.finish_stream();
+            s.settings.question_composer = Some(false);
+            let q = s.fixture_run.fixture["question"].clone();
+            s.apply_event("form.created", &q);
+            s.question_type(MULTILINE_CUSTOM);
+        }),
         ("question-composer", |s| {
             crate::open_scene(s);
             s.finish_stream();
             s.settings.question_composer = Some(true);
             let q = s.fixture_run.fixture["question"].clone();
+            s.apply_event("form.created", &q);
+        }),
+        ("question-composer-multiline", |s| {
+            crate::open_scene(s);
+            s.finish_stream();
+            s.settings.question_composer = Some(true);
+            let q = s.fixture_run.fixture["question"].clone();
+            s.apply_event("form.created", &q);
+            s.question_type(MULTILINE_CUSTOM);
+        }),
+        ("question-composer-many", |s| {
+            crate::open_scene(s);
+            s.finish_stream();
+            s.settings.question_composer = Some(true);
+            let mut q = s.fixture_run.fixture["question"].clone();
+            let fields: Vec<serde_json::Value> = (0..38)
+                .map(|i| {
+                    serde_json::json!({
+                        "key": format!("q{i}"),
+                        "type": "string",
+                        "title": format!("Item {}", i + 1),
+                        "description": format!("Approve updating item {} of 38 in the migration batch?", i + 1),
+                        "custom": true,
+                        "options": [
+                            { "value": "Approve", "label": "Approve", "description": "Apply this change as proposed." },
+                            { "value": "Reject", "label": "Reject", "description": "Skip this item and leave it unchanged." }
+                        ],
+                    })
+                })
+                .collect();
+            q["fields"] = serde_json::Value::Array(fields);
             s.apply_event("form.created", &q);
         }),
         // Answered elsewhere at 1.5 s, asked again at 2.5 s: the morph both ways.

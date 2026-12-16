@@ -184,16 +184,6 @@ pub(super) fn run_all_servers(
         if Tracked::untracked(&s.turn_diffs).has_any(&|id| drop_global.contains(id)) {
             s.turn_diffs.retain(&|id| !drop_global.contains(id));
         }
-        if s.kernel
-            .slots
-            .try_untracked(&crate::events::STREAM_GAPS)
-            .is_some_and(|g| drop_global.iter().any(|id| g.0.contains_key(id)))
-        {
-            let gaps = &mut s.kernel.slots.get_mut(&crate::events::STREAM_GAPS).0;
-            for id in &drop_global {
-                gaps.remove(id);
-            }
-        }
         if Tracked::untracked(&s.launch)
             .cold_transcripts
             .keys()
@@ -236,6 +226,9 @@ pub(super) fn run_all_servers(
                 });
             }
         }
+        for sid in &drop_global {
+            Tracked::untracked(&s.timeline_fx.ends).recall.clear_contacts(sid);
+        }
         if !other_unreported {
             let other_all_shown =
                 windows::other_windows_all_shown(&Tracked::untracked(&s.window).id);
@@ -246,7 +239,7 @@ pub(super) fn run_all_servers(
                 .collect();
             if !forget_tls.is_empty() {
                 for sid in &forget_tls {
-                    if Tracked::untracked(&s.timeline_fx.working).has_session_state(sid) {
+                    if Tracked::untracked(&s.timeline_fx.working).has_session_data(sid) {
                         s.timeline_fx.working.forget_session(sid);
                     }
                     if Tracked::untracked(&s.timeline_fx.expanded).has_session_scope(sid) {

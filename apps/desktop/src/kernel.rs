@@ -185,7 +185,7 @@ impl AppEnv for App {
     fn is_live(&self) -> bool { self.live() }
     fn persists(&self) -> bool { App::persists(self) }
     fn is_headless(&self) -> bool { crate::headless() }
-    fn waker(&self) -> Option<rune::Waker> { (*self.waker).clone() }
+    fn waker(&self) -> Option<rune::Waker> { crate::restore::wrap_persist_waker(self, (*self.waker).clone()) }
     fn active_session_id(&self) -> Option<&str> {
         match &*self.route {
             Route::Session { id, .. } => Some(id.as_str()),
@@ -261,6 +261,8 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::session_menu::SessionMenuFeature);
     b.with_feature(&crate::settings::SettingsFeature);
     b.with_feature(&crate::background_notice::BackgroundNoticeFeature);
+    #[cfg(not(target_arch = "wasm32"))]
+    b.with_feature(&crate::sunset::SunsetFeature);
     b.with_feature(&crate::subagents::SubagentsFeature);
     b.with_feature(&crate::switcher::SwitcherFeature);
     b.with_feature(&crate::surfaces::terminal::TerminalSurfaceFeature);
@@ -360,7 +362,7 @@ pub fn build() -> Kernel<App> {
         crate::session_catalog::CATALOG,
         crate::session::meta::flags::FLAGS, crate::session::composer::secrets::COMPOSER_SECRETS,
         crate::shell::view::sidebar::SIDEBAR_LIVE, crate::shell::view::sidebar::recent::HOVERED_HEADER,
-        crate::events::TAIL_CHANGE, crate::events::STREAM_GAPS,
+        crate::events::TAIL_CHANGE,
         crate::speech::SPEECH, crate::crash_notice::CRASH_NOTICE, crate::deep_links::LOOKUPS,
         crate::diag_capture::DIAG_CAPTURE, crate::export_logs::EXPORT_LOGS, crate::install_cli::INSTALL_CLI,
         crate::key_sequence::SEQUENCE, crate::servers::dialog::DIALOG, crate::servers::remove::REMOVE,
@@ -370,7 +372,7 @@ pub fn build() -> Kernel<App> {
         crate::popup::FALLBACK_SEQ, crate::tick::NOW_MINUTE, crate::tick::NOW_SECOND,
         crate::session::pages::HOVER_PREFETCH, crate::view::home::list::HOME_HOVER,
         crate::plugin_host::WINDOW_SLOT_REGIONS, crate::knobs::SAVED_KNOBS,
-        crate::view::splash::SPLASH, crate::view::HEADER_FIT,
+        crate::view::splash::SPLASH, crate::view::HEADER_FIT, crate::shell::chrome::forms::DOCK_FACE_CACHE,
     );
     #[cfg(not(target_arch = "wasm32"))]
     b.register_slot(&crate::servers::sidecar::VERSION_NOTICE);
@@ -398,7 +400,6 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::tabs::navigation_switch::NAV_SWITCH);
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
     b.register_slot(&crate::view::sidebar::rows::SIDEBAR_TOP_ANCHORS);
-    b.register_slot(&crate::view::home::first_run::GO_FIRST_RUN);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
     b.register_slot(&crate::shell::perf::PERF);
     b.register_slot(&WORKING_STAMP);
@@ -522,9 +523,9 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         crate::stop::poll(s, now, tx);
         false
     });
-    // Active server drains first in `tick.stream`; parked servers share remaining frame slice in round-robin order.
+    // Active server finishes `INGEST_STREAM` in one contiguous `POLL_STREAM` span before parked servers share the remaining frame slice (`POLL_BG_SERVERS`).
     b.schedule(stage::INGEST_STREAM, "servers.background", |s, _, tx| crate::servers::runtime::poll_background(s, tx))
-        .after("tick.stream");
+        .after("session_viewed.poll");
     // Known: `tick.submit` commits staged reverts and mutates `composer`/`inboxes`/`transcripts`/`route`.
     b.schedule(stage::INGEST_STREAM, "tick.submit", |s, _, tx| crate::tick::poll_submit(s, tx))
         .after("history.jump")

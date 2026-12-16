@@ -12,7 +12,9 @@ use crate::{App, Route, attachments, fork, permission, reconnect, status_toast, 
 
 mod batch;
 
-pub(crate) use batch::{backlog_bytes, begin_frame_slice, has_backlog, poll, poll_background, stream_slice_exhausted};
+#[cfg(feature = "perf-monitor")]
+pub(crate) use batch::backlog_bytes;
+pub(crate) use batch::{begin_frame_slice, has_backlog, poll, poll_background, stream_slice_exhausted};
 
 fn has_session_tab(s: &App, server: &opencode_kit::servers::ServerKey, id: &str) -> bool {
     Tracked::untracked(&s.tabs).iter().any(|t| !t.is_draft() && t.server == *server && t.id == id)
@@ -70,7 +72,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
     let is_status = matches!(
         h,
         crate::events::Heard::Message(m)
-            if matches!(**m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ProjectOpenFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_))
+            if matches!(**m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::Inbox { result: Err(_), .. } | Incoming::ProjectOpenFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_))
     );
     if is_status {
         *need_heard_check = true;
@@ -279,7 +281,7 @@ fn settled(s: &mut App, ticket: Ticket, result: Result<Option<SessionInfo>, open
 
 /// One reply to this window's own reads and writes.
 pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
-    let link_changed = !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ProjectOpenFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. })
+    let link_changed = !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::Inbox { result: Err(_), .. } | Incoming::ProjectOpenFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. })
         && reconnect::heard(s);
     match m {
         Incoming::Sessions(list) => {
@@ -301,6 +303,15 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             let sid = info.id.clone();
             let promoted = Tracked::untracked(&s.queue.starts).has(&sid) && s.promote_start(&sid, Some(info.clone()), tx);
             if !promoted && info.busy.is_some() && Tracked::untracked(&s.queue.starts).has_promoted_rollback(&sid) { s.confirm_start_turn(&sid); }
+            // The interrupted run's Info read may land after its successor starts.
+            if Tracked::untracked(&s.running).contains(sid.as_str())
+                && let Some(old) = s.session_untracked(&sid)
+                && old.busy.is_some() && old.busy >= info.busy && old.busy >= info.idle
+            {
+                info.busy = old.busy;
+                info.idle = old.idle;
+                info.set_outcome(old.outcome_str());
+            }
             if rune::Tracked::untracked(&s.recent_page).would_record_info(&info) {
                 s.recent_page.record_info(&info);
             }
@@ -442,9 +453,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             let has_inbox = Tracked::untracked(&s.inboxes).contains_key(&session);
             let echoes = &mut s.composer_ext.attach.echoes;
-            let has_gap = s.kernel.slots.untracked(&crate::events::STREAM_GAPS).0.contains_key(&session);
-            let gaps_slot = &mut s.kernel.slots;
-            let (first, delivered) = s.transcript_edits.edit_or_insert(&mut s.transcripts, &session, |t, first| {
+            let (first, delivered) = s.transcript_edits.edit_or_insert_with_gap(&mut s.transcripts, &session, |t, first, gapped| {
                 let before_reconcile = t.messages.len();
                 attachments::reconcile(echoes, t, &messages);
                 let echo_dropped = t.messages.len() != before_reconcile;
@@ -453,17 +462,14 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 } else {
                     Vec::new()
                 };
-                let dirty = if has_gap
-                    && let Some(gapped) = gaps_slot.get_mut(&crate::events::STREAM_GAPS).0.get_mut(&session)
-                {
-                    t.merge_caught(messages, gapped);
-                    0
-                } else {
-                    t.merge_from(messages)
+                let dirty = match gapped {
+                    Some(gapped) => { t.merge_caught(messages, gapped); 0 }
+                    None => t.merge_from(messages),
                 };
                 let dirty = if echo_dropped { 0 } else { dirty };
                 ((dirty != usize::MAX).then_some(dirty), (first, delivered))
             });
+            s.transcript_edits.clear_gap_anchor(&session);
             if Tracked::untracked(&s.queue.starts).has_promoted_rollback(&session) && s.has_server_turn(&session) { s.confirm_start_turn(&session); }
             crate::subagents::marks::note_transcript(s, &session);
             reconnect::page_in(s, &session);
@@ -501,17 +507,14 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             return false;
         }
-        Incoming::Inbox { session, items } => {
-            if s.queue.starts.has(&session) {
-                s.promote_start(&session, None, tx);
-            }
-            s.inbox_listed(&session, &items);
-        }
+        Incoming::Inbox { session, since, result } => match result {
+            Ok(items) => return s.settle_inbox_read(&session, since, Some(&items), tx) || link_changed,
+            Err(e) => { s.settle_inbox_read(&session, since, None, tx); failed(s, e, tx); }
+        },
         Incoming::Worktrees { project, directories, managed } => s.worktrees_listed(project, directories, managed),
         Incoming::Branches { directory, search, result } => return s.branches_listed(&directory, &search, result.ok()),
-        Incoming::InterruptAcknowledged { session, interrupted } => {
-            if !interrupted { stop::confirmed(s, &session); }
-            crate::rewind::take_back::acknowledged(s, &session, interrupted);
+        Incoming::InterruptAcknowledged { session, attempt, interrupted } => {
+            stop::acknowledged(s, &session, attempt, interrupted);
         }
         Incoming::WorktreeCreated { project } => s.worktree_updated(&project),
         Incoming::RequestReplied(id) => s.reply_answered(&id, Ok(())),

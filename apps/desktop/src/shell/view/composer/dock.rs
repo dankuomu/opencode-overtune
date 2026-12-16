@@ -5,9 +5,20 @@
 //! per-session composer dependencies into `composer_dock_hash` and `composer_body_hash`, so
 //! clean-to-clean tab switches reuse `"composer-dock"` and `"composer-body"` cleanly.
 
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use rune::{El, Transition, col};
+use opencode_kernel::Slot;
+use rune::{El, RetainedRegion, Transition, col};
+
+/// Per-window isolated [`RetainedRegion`] handle for the session composer body.
+#[derive(Default)]
+pub(crate) struct ComposerEditorRegion {
+    pub(crate) region: RetainedRegion,
+    pub(crate) last_chrome_stamp: Cell<Option<u64>>,
+}
+
+pub(crate) static COMPOSER_EDITOR_REGION: Slot<ComposerEditorRegion> = Slot::new();
 use session_view::composer::ComposerHost as _;
 
 use crate::palette::Pal;
@@ -171,17 +182,22 @@ pub(in crate::shell::view) fn composer_launch_token(s: &App) -> Option<&str> {
     }
 }
 
-/// O(1) stamp for `s.composer`: when empty, non-composing, and pill-free, depends only on
-/// `focused` so `restore::show_draft()`'s empty-to-empty `DerefMut` swap never busts the cache on
-/// clean-to-clean tab switches; when non-empty, tracks `Tracked::version(&s.composer)` in O(1).
-fn composer_edit_stamp(s: &App) -> (u64, bool, u64) {
+/// Structural chrome stamp for `s.composer`: tracks only flags that affect outer dock/toolbar
+/// chrome (`empty`, `blank`, `composing`, `focused`, `has_pills`, `has_newline`) rather than
+/// every raw character edit, so `"composer-dock-{id}"` hits cache across plain typing while
+/// `"composer-body"`'s [`rune::RetainedRegion`] refreshes the editor.
+pub(super) fn composer_chrome_stamp_hash(s: &App) -> u64 {
     let id = rune::Tracked::id(&s.composer);
     let e = rune::Tracked::untracked(&s.composer);
-    if e.text.is_empty() && !e.is_composing() && e.pills().next().is_none() {
-        (id, false, u64::from(e.focused))
-    } else {
-        (id, true, rune::Tracked::version(&s.composer))
-    }
+    let empty = e.text.is_empty();
+    let blank = e.text.trim().is_empty();
+    let composing = e.is_composing();
+    let focused = e.focused;
+    let has_pills = e.pills().next().is_some();
+    let has_newline = e.text.contains('\n');
+    let mut h = DefaultHasher::new();
+    (id, empty, blank, composing, focused, has_pills, has_newline).hash(&mut h);
+    h.finish()
 }
 
 /// O(1)-when-empty stamp for composer attachments, uploads, quotes, context selections, and
@@ -207,6 +223,11 @@ fn composer_attachments_stamp(s: &App, session_id: Option<&str>) -> u64 {
         rune::Tracked::version(&s.composer_ext.attach.store),
     )
         .hash(&mut h);
+    // A file-only send in another tab advances the window's next card match.
+    // A warm composer must rebuild its source even when the draft itself is unchanged.
+    if !attach.files.is_empty() || !attach.paths.is_empty() {
+        s.kernel.slots.untracked(&crate::queue::QUEUE_OPS).card.generation().hash(&mut h);
+    }
     attach.files.len().hash(&mut h);
     for f in &attach.files {
         (
@@ -246,7 +267,7 @@ fn composer_attachments_stamp(s: &App, session_id: Option<&str>) -> u64 {
     h.finish()
 }
 
-fn dictation_stamp(s: &App) -> u64 {
+pub(super) fn dictation_stamp(s: &App) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.kernel.slots.version(&crate::dictation::DICTATION)
@@ -268,11 +289,12 @@ pub(in crate::shell::view) struct ComposerDockStamp {
     missing: bool,
     free_limited: bool,
     body_hash: Option<u64>,
+    chrome_stamp: Option<u64>,
 }
 
 /// Complete visual input hash for `"composer-body"` (`composer(s, p)`), covering every visible
 /// per-session and global dependency without reading `&*s.route` directly inside the region.
-fn composer_body_hash(s: &App, p: &Pal, pending_stamp: u64, composer_surfaces_ver: u64) -> u64 {
+fn composer_body_hash(s: &App, p: &Pal, pending_stamp: u64, chrome_stamp: u64, composer_surfaces_ver: u64) -> u64 {
     let route = rune::Tracked::untracked(&s.route);
     let (is_session_route, session_id) = match route {
         Route::Session { id, .. } => (true, Some(id.as_str())),
@@ -326,7 +348,7 @@ fn composer_body_hash(s: &App, p: &Pal, pending_stamp: u64, composer_surfaces_ve
             active_option,
         ),
         (
-            composer_edit_stamp(s),
+            chrome_stamp,
             composer_launch_token(s),
             composer_attachments_stamp(s, session_id),
             composer_surfaces_ver,
@@ -399,8 +421,9 @@ pub(in crate::shell::view) fn composer_dock_hash(
         })
         .flatten();
     let pending_stamp = pending_requests_stamp(s);
-    let body_hash = (!is_child && !missing && !free_limited)
-        .then(|| composer_body_hash(s, p, pending_stamp, composer_surfaces_ver));
+    let chrome_stamp = (!is_child && !missing && !free_limited)
+        .then(|| composer_chrome_stamp_hash(s));
+    let body_hash = chrome_stamp.map(|cs| composer_body_hash(s, p, pending_stamp, cs, composer_surfaces_ver));
     // `composer_body_hash` already reads and hashes `selected.model`, `presets`, and
     // `model_badge_stamp_for`, so skip the duplicate `selected_model_badge` lookup when present.
     let selected_badge = (!is_child && body_hash.is_none()).then(|| selected_model_badge(s));
@@ -415,7 +438,7 @@ pub(in crate::shell::view) fn composer_dock_hash(
     );
     let mut h = DefaultHasher::new();
     inputs.hash(&mut h);
-    ComposerDockStamp { dock_hash: h.finish(), is_child, missing, free_limited, body_hash }
+    ComposerDockStamp { dock_hash: h.finish(), is_child, missing, free_limited, body_hash, chrome_stamp }
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
@@ -435,17 +458,26 @@ pub(in crate::shell::view) fn composer_dock_with(
     p: &Pal,
     stamp: ComposerDockStamp,
 ) -> El {
-    let ComposerDockStamp { dock_hash, is_child, missing, free_limited, body_hash } = stamp;
-    rune::region_with("composer-dock", (dock_hash, is_child, missing, free_limited, body_hash), || {
+    let ComposerDockStamp { dock_hash, is_child, missing, free_limited, body_hash, chrome_stamp } = stamp;
+    if let Some(slot) = s.kernel.slots.try_untracked(&COMPOSER_EDITOR_REGION) {
+        slot.last_chrome_stamp.set(chrome_stamp);
+    }
+    let target = match rune::Tracked::untracked(&s.route) {
+        Route::Session { id, .. } | Route::Draft(id) => id.as_str(),
+        _ => "none",
+    };
+    let (mut dock_buf, mut dock_owned) = ([0u8; 160], String::new());
+    let dock_key = super::super::session::stack_region_key(&mut dock_buf, &mut dock_owned, "composer-dock-", target);
+    rune::region_with(dock_key, (dock_hash, is_child, missing, free_limited, body_hash), || {
         // Child/subagent sessions hide the prompt composer, queue, and free-limit panel, showing
         // only any active question/permission dock (mb-2) above the quiet `SubagentBar`
         // (`packages/app/src/session/composer/session-composer-region.tsx:41,68-111`).
-        if is_child
+        let inner = if is_child
             && let Route::Session { id, .. } = rune::Tracked::untracked(&s.route)
         {
             let dock = session_view::composer::request_dock(s, p).map(|el| el.mb(8.0));
             let status = crate::subagents::reply::status_line(s, p, id);
-            return col()
+            col()
                 .key("composer-dock")
                 .transition(Transition::none())
                 .w_full()
@@ -453,44 +485,70 @@ pub(in crate::shell::view) fn composer_dock_with(
                 .px(super::super::DOCK_SIDE)
                 .pb(super::super::DOCK_SIDE)
                 .children(dock)
-                .children(status);
-        }
-        // A session whose folder is gone shows its card in the composer's place, and nothing
-        // over it (`region.tsx`: `above` hides while `missing()`).
-        let (queue, go_tray) = match rune::Tracked::untracked(&s.route) {
-            Route::Session { id, .. } if !missing => (
-                Some(
+                .children(status)
+        } else {
+            // A session whose folder is gone shows its card in the composer's place, and nothing
+            // over it (`region.tsx`: `above` hides while `missing()`).
+            let (queue, go_tray) = match rune::Tracked::untracked(&s.route) {
+                Route::Session { id, .. } if !missing => (
+                    Some(
+                        col()
+                            .key("queue-room")
+                            .transition(Transition::none())
+                            .w_full()
+                            .items_center()
+                            .child(crate::queue::panel(s, p, id, s.busy(id))),
+                    ),
+                    crate::go_limit::tray(s, p, id),
+                ),
+                _ => (None, None),
+            };
+            let body = if missing {
+                crate::location_missing::panel(s, p)
+            } else if free_limited {
+                crate::free_limit::panel(s, p)
+            } else if let Some(slot) = s.kernel.slots.try_untracked(&COMPOSER_EDITOR_REGION) {
+                col()
+                    .key("composer-body")
+                    .transition(Transition::none())
+                    .w_full()
+                    .center()
+                    .retained(&slot.region, |s: &App, cx: &mut rune::Cx<App>| {
+                        let p = &crate::view::WindowPalette::sync_retained(s, cx);
+                        session_view::style::set_content_w(session_view::TimelineHost::content_width(s));
+                        composer(s, p)
+                    })
+            } else {
+                let body_ver = (body_hash.unwrap_or(0), rune::Tracked::version(&s.composer));
+                let (mut body_buf, mut body_owned) = ([0u8; 160], String::new());
+                let body_key =
+                    super::super::session::stack_region_key(&mut body_buf, &mut body_owned, "composer-body-", target);
+                rune::memo(body_key, body_ver, || {
                     col()
-                        .key("queue-room")
                         .transition(Transition::none())
                         .w_full()
-                        .items_center()
-                        .child(crate::queue::panel(s, p, id, s.busy(id))),
-                ),
-                crate::go_limit::tray(s, p, id),
-            ),
-            _ => (None, None),
+                        .child(
+                            col()
+                                .key("composer-body")
+                                .transition(Transition::none())
+                                .w_full()
+                                .center()
+                                .child(composer(s, p)),
+                        )
+                })
+            };
+            col()
+                .key("composer-dock")
+                .transition(Transition::none())
+                .w_full()
+                .center()
+                .px(super::super::DOCK_SIDE)
+                .pb(super::super::DOCK_SIDE)
+                .children(queue)
+                .children(go_tray)
+                .child(body)
         };
-        let body = if missing {
-            crate::location_missing::panel(s, p)
-        } else if free_limited {
-            crate::free_limit::panel(s, p)
-        } else {
-            let body_ver = body_hash.unwrap_or(0);
-            rune::memo("composer-body", body_ver, || {
-                col().w_full().center().child(composer(s, p))
-            })
-        };
-        col()
-            .key("composer-dock")
-            .transition(Transition::none())
-            .w_full()
-            .center()
-            .px(super::super::DOCK_SIDE)
-            .pb(super::super::DOCK_SIDE)
-            .children(queue)
-            .children(go_tray)
-            .child(body)
+        col().transition(Transition::none()).w_full().child(inner)
     })
 }
 

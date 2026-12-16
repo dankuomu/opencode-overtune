@@ -430,6 +430,12 @@ impl App {
             // Read scrolled up, it comes back where it was read; otherwise on its end.
             self.timeline_fx.ends.reopen(id);
             *self.route = target_route;
+            let side = self.kernel.slots.untracked(&crate::panels::SIDE);
+            if side.focus.is_focused() || side.active_pane_focus != crate::panels::SessionPane::Side {
+                let side = self.kernel.slots.get_mut(&crate::panels::SIDE);
+                side.focus.blur();
+                side.active_pane_focus = crate::panels::SessionPane::Side;
+            }
         }
         self.pages.set_active(Some(id));
         crate::narrow::follow_route(self, tx);
@@ -439,7 +445,7 @@ impl App {
         // Run after `show_draft()` so the incoming tab's composer queue is pinned; skip on
         // `KeepMotion` (first-message send from a draft whose echo is still being inserted).
         if route_changed && commit == OpenCommit::Settle {
-            crate::shell::memory_reclaim::on_tab_switched(self, Some(id), tx);
+            crate::shell::memory_reclaim::on_tab_switched(self, Some(id));
         }
         // Use `page_tab::root_of` so a restored subagent route keeps its held root tab before its
         // `SessionInfo` lands from `Request::Lookup`, rather than spawning a tab for the child id.
@@ -457,12 +463,15 @@ impl App {
             if self.kernel.slots.untracked(&crate::find::FIND).input.focused {
                 self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
             }
-            if self.kernel.slots.untracked(&crate::panels::SIDE).focus.is_focused() {
-                self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
+            let side = self.kernel.slots.untracked(&crate::panels::SIDE);
+            if side.focus.is_focused() || side.active_pane_focus != crate::panels::SessionPane::Side {
+                let side = self.kernel.slots.get_mut(&crate::panels::SIDE);
+                side.focus.blur();
+                side.active_pane_focus = crate::panels::SessionPane::Side;
             }
             crate::plugin_host::blur_fields(self);
             if !rune::Tracked::untracked(&self.composer).focused { self.composer.focused = true; }
-            tx.focus("prompt", tx.focus_visible());
+            if tx.focused() != Some("prompt") { tx.focus("prompt", tx.focus_visible()); }
         }
         // Reading it, and reporting it read, waits for a focused window (`session_viewed::poll`).
         if mode == OpenMode::Immediate {
@@ -554,11 +563,13 @@ impl App {
         if diff == DiffPrefetch::Deferred {
             crate::plugin_host::native::diff::prepare_route(self, id);
         }
+        if !self.queue.starts.has(id) {
+            self.send_inbox_request(id);
+        }
         match &*self.source {
             // A session still starting has nothing to read yet (`new_session.rs`).
             Source::Live { .. } if self.queue.starts.has(id) => {}
-            Source::Live { requests: Some(r), .. } => {
-                r.send(Request::Inbox(id.to_owned())).ok();
+            Source::Live { requests: Some(_), .. } => {
                 if crate::plugin_host::dormant::goal_needs_wake(self, id) {
                     crate::plugin_host::dormant::wake(self, "goal", crate::plugin_host::dormant::Why::Use);
                 }
@@ -591,7 +602,8 @@ impl App {
     }
 
     /// The event stream came back, in each window: reset per-window request and worktree marks,
-    /// then re-read the open session's inbox, requests, shells, worktrees, latest page, and subagents' pages.
+    /// then re-read the open session's inbox, requests, shells, worktrees, latest page, running or
+    /// gapped resident tabs, and subagents' pages (runs after `stream_back()` bumps the pool epoch).
     pub(crate) fn resync_view(&mut self) {
         self.forget_request_reads();
         self.forget_refreshed_worktrees();
@@ -608,13 +620,23 @@ impl App {
         }
         if let Some(id) = &open_id {
             crate::subagents::jobs::list(self, id);
-            if let Source::Live { requests: Some(r), .. } = &*self.source {
-                r.send(Request::Inbox(id.clone())).ok();
-            }
+            self.send_inbox_request(id);
             self.list_children(id);
             self.read_open_requests(id);
             self.ensure_session_worktrees(id, false);
             self.reload_session(id);
+        }
+        let to_reload: Vec<String> = rune::Tracked::untracked(&self.transcripts)
+            .keys()
+            .filter(|sid| {
+                open_id.as_deref() != Some(sid.as_str())
+                    && (rune::Tracked::untracked(&self.running).contains(sid.as_str())
+                        || self.transcript_edits.has_step_gap(sid))
+            })
+            .cloned()
+            .collect();
+        for sid in to_reload {
+            self.reload_session(&sid);
         }
         crate::reconnect::catch_up(self);
     }
