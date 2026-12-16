@@ -104,6 +104,9 @@ impl session_view::TimelineHost for App {
     fn shell_output_version(&self) -> u64 {
         self.kernel.slots.untracked(&crate::subagents::SHELLS).follow.version()
     }
+    fn running_job(&self, job_id: &str) -> Option<opencode_kit::model::JobInfo> {
+        self.running_jobs_untracked().find(|j| j.id == job_id).cloned()
+    }
     fn turn_diffs(&self) -> bool {
         self.settings.turn_diffs
     }
@@ -427,6 +430,11 @@ impl session_view::TimelineHost for App {
     fn subagent_waiting(&self, child: &str) -> bool {
         state::subagent_waiting(self, child)
     }
+    fn shell_job_running(&self, shell: &str) -> bool {
+        self.running_jobs_untracked().any(|j| {
+            matches!(&j.kind, opencode_kit::model::JobKind::Shell { shell_id, .. } if shell_id == shell)
+        })
+    }
     fn shell_running(&self, shell: &str) -> bool {
         state::shell_running(self, shell)
     }
@@ -602,8 +610,5 @@ impl session_view::TimelineHost for App {
     fn secret_dismiss(&mut self, form_id: &str, _tx: &mut Tx) {
         self.kernel.slots.get_mut(&crate::question::QUESTION).secret.forget(form_id);
         self.dismiss_form(form_id);
-    }
-    fn note_tail_settled(&mut self, session: &str) {
-        self.tail_page(session);
     }
 }

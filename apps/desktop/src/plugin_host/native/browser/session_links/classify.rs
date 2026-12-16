@@ -177,9 +177,7 @@ fn page_key(url: &str) -> Option<String> {
 
 pub(super) fn session_link_key(url: &str, server_url: Option<&str>) -> String {
     // `packages/gui-plugins/src/browser/artifact-link.ts:3, 22-43`, `session-links.ts:141, 155`.
-    if let Some(srv) = server_url
-        && let Some(art) = browser_policy::preview::artifact_link(url, srv)
-    {
+    if let Some(art) = browser_policy::preview::artifact_link(url, server_url.unwrap_or("")) {
         return art;
     }
     let norm = normalize_local_host(url);
@@ -287,9 +285,8 @@ pub(super) fn classify_session_link(raw: &str, opts: &Options<'_>) -> Option<Cla
         return None;
     }
     // `packages/gui-plugins/src/browser/artifact-link.ts:3, 22-43`, `session-links.ts:141, 155`.
-    let address = opts
-        .server_url
-        .and_then(|srv| browser_policy::preview::artifact_link(&cleaned, srv))
+    // Relative artifact routes don't need an origin; absolute routes still require a match.
+    let address = browser_policy::preview::artifact_link(&cleaned, opts.server_url.unwrap_or(""))
         .unwrap_or(cleaned);
     if address.starts_with("artifact://") {
         let item = browser_policy::preview::artifact_address(&address)?;

@@ -4,8 +4,9 @@ use crate::TimelineHost;
 use crate::detail::Detail;
 use crate::run_state::LiveActivity;
 
-/// Hard upper bound (seconds) waiting for `El::on_growth_settled` before releasing `Copy`.
-pub(super) const SETTLE_CAP: f64 = 0.28;
+/// A missing growth callback can release Copy only after this long without
+/// a change in the owning row's presented size.
+pub(super) const STALL: f64 = 0.28;
 
 /// The reply row that owns a `Working -> Copy` handoff: the one that must land before Copy
 /// shows. A streaming row's completion releases nothing unless it is this row.
@@ -19,22 +20,21 @@ pub struct LandingOwner {
 }
 
 /// Explicit turn-end handoff state machine synchronizing `Working -> Copy` with the streaming
-/// reply row's `GrowTrack` visual landing (`El::on_growth_settled`), capped at 280 ms.
+/// reply row's `GrowTrack` visual landing (`El::on_growth_settled`), with a stall watchdog.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Handoff {
     #[default]
     Idle,
     /// Turn is actively running or Adaptive Drip is still draining buffered bytes.
     Active { session: String, run_key: String },
-    /// Server & Drip finished; waiting for `owner`'s `El::on_growth_settled` (max 280 ms safety
-    /// cap) so `Working -> Copy` runs on a completely still frame.
-    Settling { owner: LandingOwner, deadline: f64 },
+    /// The reply is complete but its growth row is still moving.
+    Settling { owner: LandingOwner, deadline: f64, height: Option<f32> },
     /// Visual ink landed (or unpinned / Esc / Reduced Motion / tool-only bypassed settling).
     Settled { session: String, run_key: String },
 }
 
-pub(super) type TurnInfo = (String, Option<LandingOwner>);
-type BusyInputs = (bool, bool, bool);
+pub(super) type TurnInfo = (String, Option<LandingOwner>, String);
+type BusyInputs = (bool, bool, bool, bool);
 
 pub(super) struct TurnInfoCache {
     source_id: u64,
@@ -65,7 +65,7 @@ fn busy_inputs<S: TimelineHost>(s: &S, session: &str, revert: Option<&str>) -> B
         && s.working_label_for(session).is_none()
         && s.subagents_awaited(session) == 0;
     let blocked = matches!(run.activity(), Some(LiveActivity::WaitingUser(_) | LiveActivity::Retrying));
-    (base, blocked, s.is_session_executing(session))
+    (base, blocked, s.is_session_executing(session), run.stopped())
 }
 
 fn resolve_turn_reply<'a>(
@@ -110,7 +110,7 @@ fn resolve_turn_reply<'a>(
     }
     let start = turn_start?;
     let entries = crate::timeline::entries_in(vis, &vis[start..], detail);
-    let (base_busy, blocked, executing) = busy;
+    let (base_busy, blocked, executing, stopped) = busy;
     let step_live = entries.iter().rev().find_map(|e| match e {
         crate::turns::Entry::Step(a) => Some(
             (!a.has_error() || a.retry().is_some())
@@ -121,7 +121,7 @@ fn resolve_turn_reply<'a>(
         crate::turns::Entry::Notice(_) | crate::turns::Entry::Skip => None,
     }).unwrap_or(false);
     let trailing_live = base_busy && step_live && !(blocked && crate::turns::ends_in_thought(vis, detail, executing));
-    let (entry_off, part, row_key) = crate::turns::last_separate_text((session, start), &entries, !trailing_live, detail)?;
+    let (entry_off, part, row_key) = crate::turns::last_separate_text((session, start), &entries, !trailing_live && !stopped, detail)?;
     let Message::Assistant(a) = vis.get(start + entry_off)? else { return None };
     Some((a.id.as_str(), part, row_key))
 }
@@ -167,7 +167,7 @@ fn active_turn_info<S: TimelineHost>(
             vis_len: vis.len(),
             last_anchor: Some(last_anchor),
             has_changed_prefix,
-            info: Some((run_key.to_owned(), reply)),
+            info: Some((run_key.to_owned(), reply, vis[last_anchor].id().to_owned())),
         }
     })
     .unwrap_or_default()
@@ -203,7 +203,7 @@ fn try_update_turn_cache_incremental<S: TimelineHost>(
         let next = resolve_turn_reply(session, vis, last_anchor, c.has_changed_prefix, &c.detail, c.turn_diffs, c.busy);
         c.vis_len = vis.len();
         c.version = version;
-        if let Some((ref run_key, ref mut slot)) = c.info {
+        if let Some((ref run_key, ref mut slot, _)) = c.info {
             match next {
                 Some((reply_id, part, row_key)) => {
                     let same = slot.as_ref().is_some_and(|o| {
@@ -232,7 +232,7 @@ fn try_update_turn_cache_incremental<S: TimelineHost>(
 pub(super) fn read_turn_info<S: TimelineHost, R>(
     s: &S,
     session: &str,
-    f: impl FnOnce(Option<(&str, Option<&LandingOwner>)>) -> R,
+    f: impl FnOnce(Option<(&str, Option<&LandingOwner>, &str)>) -> R,
 ) -> R {
     let (source_id, revert) = (s.transcript_source_id(), s.session_revert(session));
     let (detail, turn_diffs, busy) = (s.timeline_detail(), s.turn_diffs(), busy_inputs(s, session, revert));
@@ -270,17 +270,17 @@ pub(super) fn read_turn_info<S: TimelineHost, R>(
         }
         drop(guard);
         let guard = cache.borrow();
-        return f(guard.as_ref().and_then(|c| c.info.as_ref()).map(|(rk, r)| (rk.as_str(), r.as_ref())));
+        return f(guard.as_ref().and_then(|c| c.info.as_ref()).map(|(rk, r, turn)| (rk.as_str(), r.as_ref(), turn.as_str())));
     }
     let scan = active_turn_info(s, session, revert, &detail, turn_diffs, busy);
-    f(scan.info.as_ref().map(|(rk, r)| (rk.as_str(), r.as_ref())))
+    f(scan.info.as_ref().map(|(rk, r, turn)| (rk.as_str(), r.as_ref(), turn.as_str())))
 }
 
 /// The owner of reply text row `row_key` (`message_id`'s `part`) when it is the turn's last
 /// top-level `TurnText` row. `None` for every other row.
 pub fn row_owner<S: TimelineHost>(s: &S, session: &str, row_key: &str, message_id: &str, part: usize) -> Option<LandingOwner> {
     read_turn_info(s, session, |info| {
-        let (_, owner) = info?;
+        let (_, owner, _) = info?;
         let owner = owner?;
         (owner.reply_id == message_id && owner.part == part && owner.row_key == row_key).then(|| owner.clone())
     })

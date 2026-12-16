@@ -175,6 +175,7 @@ fn header_info_hash(s: &App, i: &SessionInfo) -> u64 {
     h.finish()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>, toggle_in_strip: bool) -> El {
     header_with_context(s, p, info, t, toggle_in_strip, None)
 }
@@ -193,12 +194,13 @@ pub(super) fn header_with_context(
     // reuse on composer keystrokes). Hoisted out of `timeline-fade` into `session-header-overlay`
     // so active-family `session.usage.updated` ticks rebuild only this header's `session-header-context`.
     let ctx_snap = precomputed_ctx.or_else(|| info.map(|i| plugins::context_snapshot(s, &i.id, t)));
+    let launch = info.is_some_and(|i| launching(s, i));
     let inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         rune::text::font_epoch(),
         (c.sidebar_header(), c.lights_end.to_bits(), s.narrow(), s.tab_layout() == crate::layout_state::TabLayout::Overtune),
-        session_view::style::touch_controls(),
+        (session_view::style::touch_controls(), session_view::style::settled_software(), launch),
         opencode_kit::model::project_sandboxes_version(),
         s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         crate::servers::version(),
@@ -211,7 +213,13 @@ pub(super) fn header_with_context(
             crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
         ),
     );
-    rune::region_with("session-header", inputs, || header_in_with_toggle(s, p, info, t, "", toggle_in_strip, ctx_snap))
+    let target = info.map_or("none", |i| i.id.as_str());
+    let (mut key_buf, mut key_owned) = ([0u8; 160], String::new());
+    let region_key = super::session::stack_region_key(&mut key_buf, &mut key_owned, "session-header-", target);
+    rune::region_with(region_key, inputs, || {
+        let context = HeaderContext { toggle_in_strip, launch, plugins: ctx_snap };
+        col().w_full().child(header_in_with_toggle(s, p, info, t, "", context))
+    })
 }
 
 /// The session header (`SessionIdentityHeader`, `SessionHeaderLayout`), keyed `{scope}-header`
@@ -222,7 +230,14 @@ pub(super) fn header_with_context(
 /// the title truncate.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>, scope: &str) -> El {
-    header_in_with_toggle(s, p, info, t, scope, crate::panels::view::toggle_in_strip(s), None)
+    let context = HeaderContext { toggle_in_strip: crate::panels::view::toggle_in_strip(s), launch: false, plugins: None };
+    header_in_with_toggle(s, p, info, t, scope, context)
+}
+
+struct HeaderContext {
+    toggle_in_strip: bool,
+    launch: bool,
+    plugins: Option<plugins::ContextSnapshot>,
 }
 
 fn header_in_with_toggle(
@@ -231,9 +246,9 @@ fn header_in_with_toggle(
     info: Option<&SessionInfo>,
     t: Option<&Transcript>,
     scope: &str,
-    toggle_in_strip: bool,
-    precomputed_ctx: Option<plugins::ContextSnapshot>,
+    context: HeaderContext,
 ) -> El {
+    let HeaderContext { toggle_in_strip, launch, plugins: precomputed_ctx } = context;
     let reserve_side = !toggle_in_strip && s.fixture_run.stage.is_none();
     let inset_end = if s.tab_layout().has_sidebar() { 10.0 } else { 12.0 };
     let status_el = crate::session_state::status(s, p);
@@ -259,11 +274,12 @@ fn header_in_with_toggle(
     let mut location = row().key(session_scoped(scope, info, "header-location")).gap(0.0).center_y();
     let mut title_box = row().key(session_scoped(scope, info, "header-title")).gap(TITLE_GAP).center_y().grow(1.0).min_w(0.0);
     if let Some(info) = info {
+        let slash_beat = 2 + usize::from(worktree.is_some());
         // В Overtune проект уже виден в дереве (packages/app/src/session/session-identity-header.tsx).
         if !overtune {
-            let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse());
+            let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse(), launch);
             location = location.child(trigger);
-            location = location.child(separator(p, !trail.is_empty()));
+            location = location.child(crumb(separator(p, !trail.is_empty()).key("session-slash"), launch, slash_beat));
         }
         if !trail.is_empty() {
             // Beside a subagent's ancestors the location takes at most 60% and gives way first.
@@ -305,7 +321,7 @@ fn header_in_with_toggle(
         if info.parent.is_some() && s.subtree_running(&info.id) {
             title_box = title_box.child(row().key("working").size(16.0, 16.0).ml(4.0).mr(2.0).center().child(activity_ring_sized(p, 16.0)));
         }
-        title_box = title_box.children(header_title(s, p, info));
+        title_box = title_box.children(header_title(s, p, info, launch, slash_beat + 1));
     }
     let crumbs = row().key("crumbs").gap(0.0).center_y().grow(1.0).min_w(0.0).child(location).child(title_box);
     // The actions: the Find bar and the `session.header` triggers (native context ring &
@@ -369,6 +385,24 @@ pub(crate) fn narrow_actions(s: &App, p: &Pal, info: &SessionInfo) -> El {
     let compact = rune::memo::layout_with("narrow-location", |r| r[2] < 480.0).unwrap_or(true);
     row().w_full().center_y().justify_end().gap(8.0)
         .children(plugins::header_actions(s, p, info, None, compact, "", None))
+}
+
+/// Every fit pass reads the same launch phase, even after the draft has left the layout.
+fn launching(s: &App, info: &SessionInfo) -> bool {
+    s.queue.starts.header_launching(&info.id) && session_view::TimelineHost::smooth_timeline(s)
+}
+
+/// Move only the ink. Rune reserves the final width at mount and owns the entire
+/// entrance, including the delay. The optional worktree takes one extra beat.
+pub(super) fn crumb(ink: El, launch: bool, beat: usize) -> El {
+    use rune::{Anim, Curve, Easing, Transition};
+    if !launch {
+        return ink.transition(Transition::none());
+    }
+    let dx = if super::ui_direction() == rune::Direction::Rtl { 6.0 } else { -6.0 };
+    ink.transition(Transition::offset(dx, 0.0).combined(Transition::opacity()))
+        .transition_motion(Curve::tween(0.160, Easing::ENTER), Anim::INSTANT)
+        .enter_delay(beat as f32 * 0.025)
 }
 
 /// `SessionHeaderSeparator`: a 13 pt `/` in `icon-faint`, `before` and `after` points of margin.
@@ -529,9 +563,9 @@ pub(super) fn scoped(scope: &str, key: &str) -> String {
     if scope.is_empty() { key.to_owned() } else { format!("{scope}-{key}") }
 }
 
-/// The header root's key: `"session-header"` for the routed region (matching its `region_with`
-/// id so reuse verifies the subtree rather than failing on the root key), or `{scope}-header`
-/// for a copy on a stage.
+/// The header root's key: `"session-header"` for the routed header (kept intact inside its
+/// per-session `session-header-{target}` wrapper so layout measurements stay unchanged), or
+/// `{scope}-header` for a copy on a stage.
 fn header_key(scope: &str) -> String {
     if scope.is_empty() { "session-header".to_owned() } else { scoped(scope, "header") }
 }
@@ -539,7 +573,7 @@ fn header_key(scope: &str) -> String {
 /// The header's session title (`h1`: 13/530, 4 by 6 padding), truncating last. A root
 /// session's has Desktop's menu (a right-click, or the ⋯ button beside it) and renames when
 /// clicked; a subagent's is plain and takes at most 45% of the header.
-fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
+fn header_title(s: &App, p: &Pal, info: &SessionInfo, launch: bool, beat: usize) -> Vec<El> {
     let reduced = *s.appearance_state.reduced_motion;
     if info.parent.is_some() {
         // The page's one level-1 heading, as official's `<h1>`.
@@ -563,13 +597,16 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
                 tx.instant();
                 s.begin_rename(&action);
             });
-            let b = b
-                // While the server generates a new title the present one shimmers (`message-timeline.tsx:702-704`).
-                .child(if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
-                    session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
-                } else {
-                    crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text, reduced)
-                });
+            // Keep the entrance on a stable layer when a server rename replaces
+            // the words mid-flight. The button and its hit area stay in place.
+            let words = if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
+                session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
+            } else {
+                crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text, reduced)
+            };
+            // Only later renames get the blur crossfade. The initial title enters with its layer.
+            let words = if launch { words.transition(rune::Transition::none()) } else { words };
+            let b = b.child(crumb(row().key("title-ink").min_w(0.0).shrink().child(words), launch, beat));
             let t = row().key("title").dir(rune::Direction::Auto).role("heading").level(1).label(title_of(info)).min_w(0.0).shrink().child(b);
             crate::session_menu::on(t, target.clone())
         }
@@ -581,7 +618,7 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
     // `icon-button.css`), dropping hover; the title takes none.
     let dots = el().key("header-more").role("button").label_static(t!("common.moreOptions")).expanded(marked).size(28.0, 28.0).radius(6.0).center().focus_default(p).hover_motion(INSTANT, INSTANT)
         .menu_button("header-more", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, target.clone(), "header-more", tx))
-        .child(icon(&ic::OUTLINE_DOTS, 16.0).color(if marked { p.icon } else { p.icon_muted }));
+        .child(crumb(icon(&ic::OUTLINE_DOTS, 16.0).color(if marked { p.icon } else { p.icon_muted }), launch, beat));
     let dots = if marked { dots.fill(p.pressed) } else { dots.hover(p.hover).press(p.pressed) };
     vec![title, dots]
 }

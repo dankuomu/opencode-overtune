@@ -15,7 +15,7 @@ use rune::time::Instant;
 use super::bridge;
 use super::cold_pack::{NearTopState, ParkedFingerprint};
 use super::machines::{History, HistoryEvent, OpenEvent, Stall};
-use super::{Pages, is_timed_history};
+use super::{DeliveredOutcome, Pages, is_timed_history};
 use crate::tick::ParkedReadiness;
 
 /// Small safety margin (2 ms) before an armed `cold_pack` deadline so frame-clock vs monotonic
@@ -85,8 +85,20 @@ impl ColdPackStamp {
     }
 }
 
+impl super::State {
+    /// Lightweight `(cell_id, version)` stamp of active `near_top` flips (zero `RefCell` borrow).
+    #[inline]
+    pub(crate) fn near_top_version(&self) -> (u64, u64) {
+        (
+            Tracked::id(self.near_top_track.as_ref()),
+            Tracked::version(self.near_top_track.as_ref()),
+        )
+    }
+}
+
 /// Explicit probe state machine mirroring `cold_pack::Driver` readiness across idle `poll_pages`
-/// frames so cooled-down (`Armed`) and `Settled` frames avoid repeated `Instant::now()` calls.
+/// frames so cooled-down (`Armed`) and `Settled` frames avoid repeated `Instant::now()` calls,
+/// 14-field `ColdPackStamp::capture`, and `cold_pack.borrow()` when the tracked epoch holds.
 #[derive(Clone, Copy, Default)]
 pub(super) enum ColdPackProbe {
     #[default]
@@ -94,10 +106,12 @@ pub(super) enum ColdPackProbe {
     Settled {
         stamp: ColdPackStamp,
         anchor: Instant,
+        certified_tracked_epoch: Option<((u64, u64), u64)>,
     },
     Armed {
         stamp: ColdPackStamp,
         due_clock: f64,
+        certified_tracked_epoch: Option<((u64, u64), u64)>,
     },
 }
 
@@ -107,6 +121,7 @@ enum ColdPackProbeEvent {
         now_inst: Instant,
         now_clock: f64,
         readiness: ParkedReadiness,
+        certified_tracked_epoch: Option<((u64, u64), u64)>,
     },
 }
 
@@ -116,43 +131,39 @@ fn step_cold_pack_probe(state: &mut ColdPackProbe, event: ColdPackProbeEvent) {
         now_inst,
         now_clock,
         readiness,
+        certified_tracked_epoch,
     } = event;
     *state = match readiness {
         ParkedReadiness::Idle => ColdPackProbe::Settled {
             stamp,
             anchor: now_inst,
+            certified_tracked_epoch,
         },
         ParkedReadiness::DueAt(due) => ColdPackProbe::Armed {
             stamp,
             due_clock: now_clock + due.saturating_duration_since(now_inst).as_secs_f64(),
+            certified_tracked_epoch,
         },
         ParkedReadiness::ReadyNow => ColdPackProbe::Unknown,
     };
 }
 
 impl crate::App {
-    /// True when `near_top` is `Far` and cannot transition on this frame (non-session route,
-    /// bottom-pinned / returning, or scrolled past `NEAR_TOP_PT`), skipping `borrow_mut()` and
-    /// `load_older` on idle frames.
+    /// True when neither a top scroll nor a short pinned page can request history.
     #[inline]
     fn near_top_idle_far(&self) -> bool {
-        if !matches!(
-            *Tracked::untracked(&self.pages).near_top.borrow(),
-            NearTopState::Far
-        ) {
-            return false;
-        }
         let crate::Route::Session { id, .. } = Tracked::untracked(&self.route) else {
             return true;
         };
+        let pages = Tracked::untracked(&self.pages);
+        let near = pages.near_top.borrow();
+        if near.wants_poll(id) { return false; }
         let ends = Tracked::untracked(&self.timeline_fx.ends);
         if ends.at_end(id) || ends.due(id) {
-            return true;
+            return !self.needs_history_fill(id, false);
         }
-        !ends
-            .recall
-            .scroll_offset(id)
-            .is_some_and(|y| y < session_view::timeline::NEAR_TOP_PT)
+        !matches!(&*near, NearTopState::AtBottomNear(s) if s == id)
+            && !ends.recall.scroll_offset(id).is_some_and(|y| y < session_view::timeline::NEAR_TOP_PT)
     }
 
     /// True when `cold_pack` is known to have no due poll for the current untracked stamp with
@@ -163,23 +174,48 @@ impl crate::App {
             return false;
         }
         let pages = Tracked::untracked(&self.pages);
+        let cur_epoch = (rune::tracked::current_mutation_epoch(), self.checkout.version());
         match pages.cold_pack_probe.get() {
             ColdPackProbe::Unknown => false,
-            ColdPackProbe::Armed { stamp, due_clock } => {
-                matches!(Tracked::untracked(&self.source), crate::Source::Live { .. })
-                    && *self.clock + COLD_PACK_CLOCK_SLACK_SECS < due_clock
-                    && stamp == ColdPackStamp::capture(self, pages_ver)
+            ColdPackProbe::Armed { stamp, due_clock, certified_tracked_epoch } => {
+                if *self.clock + COLD_PACK_CLOCK_SLACK_SECS >= due_clock {
+                    return false;
+                }
+                if certified_tracked_epoch == Some(cur_epoch) {
+                    return true;
+                }
+                let ok = matches!(Tracked::untracked(&self.source), crate::Source::Live { .. })
+                    && stamp == ColdPackStamp::capture(self, pages_ver);
+                if ok {
+                    pages.cold_pack_probe.set(ColdPackProbe::Armed {
+                        stamp,
+                        due_clock,
+                        certified_tracked_epoch: Some(cur_epoch),
+                    });
+                }
+                ok
             }
-            ColdPackProbe::Settled { stamp, anchor } => {
+            ColdPackProbe::Settled { stamp, anchor, certified_tracked_epoch } => {
+                if certified_tracked_epoch == Some(cur_epoch) {
+                    return true;
+                }
                 let cur = ColdPackStamp::capture(self, pages_ver);
-                stamp == cur
-                    && matches!(
-                        pages
-                            .cold_pack
-                            .borrow()
-                            .parked_readiness(cur.parked(), anchor),
-                        ParkedReadiness::Idle
-                    )
+                if stamp != cur {
+                    return false;
+                }
+                let cold_pack = pages.cold_pack.borrow();
+                let parked = cur.parked();
+                if !matches!(cold_pack.parked_readiness(parked, anchor), ParkedReadiness::Idle) {
+                    return false;
+                }
+                if !cold_pack.is_compressing() {
+                    pages.cold_pack_probe.set(ColdPackProbe::Settled {
+                        stamp,
+                        anchor,
+                        certified_tracked_epoch: Some(cur_epoch),
+                    });
+                }
+                true
             }
         }
     }
@@ -210,7 +246,7 @@ impl crate::App {
             pages.stall != Stall::Quiet || pages.pool.as_ref().is_some_and(Pages::is_stalled);
 
         // O(1) idle fast exit: no delivered pages, no opening/stalled/timed state, shown session
-        // already settled, `near_top` is `Far`, and `cold_pack` has no due poll.
+        // already settled, no history request is due, and `cold_pack` has no due poll.
         if !pool_pending && !opening_active && !has_timed && !stalled {
             let launch = Tracked::untracked(&self.launch);
             let shown_idle = matches!(
@@ -244,7 +280,7 @@ impl crate::App {
                     tx.wake_after(Duration::ZERO);
                     break;
                 }
-                let Some(((epoch, result), _flight)) =
+                let Some(((epoch, outcome), _flight)) =
                     self.pages.pool.as_ref().and_then(Pages::try_recv_delivered)
                 else {
                     break;
@@ -255,54 +291,88 @@ impl crate::App {
                     started = Some(Instant::now());
                 }
                 seen += 1;
-                let taken = result.as_ref().ok().is_some_and(|p| {
-                    self.pages
-                        .pool
-                        .as_ref()
-                        .is_some_and(|pool| pool.consume_taken(p))
-                });
                 if epoch != current_epoch {
-                    changed |= self.discard_obsolete_page(result, tx);
+                    changed |= self.discard_obsolete_delivered(outcome, tx);
                     continue;
                 }
-                // A late speculative response cannot rewind a transcript reconciled by an
-                // explicit read while the speculative lane was still in flight.
-                if let Ok(page) = &result
-                    && !page.explicit_open
-                    && self.pages.sync.live(&page.key.id)
-                {
-                    continue;
-                }
-                if let Ok(page) = &result {
-                    // A prefetched page warms the cache. Resident transcripts also receive it
-                    // below, so a later tab visit can reuse it without reading again.
-                    changed |= self.judge_sends_by_page(&page.key.id, &page.messages);
-                    self.check_sends();
-                    if taken {
-                        continue;
+                match outcome {
+                    DeliveredOutcome::Ready { slot_id, key, explicit_open, .. } => {
+                        // A late speculative response cannot rewind a transcript reconciled by an
+                        // explicit read while the speculative lane was still in flight.
+                        if !explicit_open && self.pages.sync.live(&key.id) {
+                            if let Some(pool) = &self.pages.pool {
+                                pool.settle_unadopted_delivery(slot_id);
+                            }
+                            continue;
+                        }
+                        let Some(delivery) = self
+                            .pages
+                            .pool
+                            .as_ref()
+                            .and_then(|pool| pool.take_delivery(slot_id))
+                        else {
+                            continue;
+                        };
+                        let (owned, loaded_at) = (delivery.entry, delivery.loaded_at);
+                        // A prefetched page warms the cache. Resident transcripts also receive it
+                        // below, so a later tab visit can reuse it without reading again.
+                        changed |= self.judge_sends_by_page(&owned.page.key.id, owned.messages());
+                        self.check_sends();
+                        let want_adopt = self.route == crate::Route::here(owned.page.key.id.clone())
+                            || self.opening.as_ref().is_some_and(|o| o.id == owned.page.key.id)
+                            || self.transcripts.contains_key(&owned.page.key.id)
+                            || crate::reconnect::is_refreshing(self, &owned.page.key.id);
+                        if want_adopt {
+                            self.land_polled_page(owned, tx);
+                            shown += 1;
+                            changed = true;
+                        } else {
+                            if !owned.page.history
+                                && self.page_key(&owned.page.key.id).updated <= owned.page.key.updated
+                            {
+                                changed |= crate::subagents::marks::note_messages(
+                                    self,
+                                    &owned.page.key.id,
+                                    owned.messages(),
+                                );
+                            }
+                            if let Some(pool) = &self.pages.pool {
+                                pool.cache_delivered(owned, loaded_at);
+                            }
+                        }
                     }
-                }
-                match result {
-                    Ok(page)
-                        if self.route == crate::Route::here(page.key.id.clone())
-                            || self.opening.as_ref().is_some_and(|o| o.id == page.key.id)
-                            || self.transcripts.contains_key(&page.key.id) =>
-                    {
-                        self.land_polled_page(page, tx);
-                        shown += 1;
-                        changed = true;
+                    DeliveredOutcome::Direct(owned) => {
+                        if !owned.page.explicit_open && self.pages.sync.live(&owned.page.key.id) {
+                            opencode_ui::drop_off_ui(owned);
+                            continue;
+                        }
+                        changed |= self.judge_sends_by_page(&owned.page.key.id, owned.messages());
+                        self.check_sends();
+                        let want_adopt = self.route == crate::Route::here(owned.page.key.id.clone())
+                            || self.opening.as_ref().is_some_and(|o| o.id == owned.page.key.id)
+                            || self.transcripts.contains_key(&owned.page.key.id)
+                            || crate::reconnect::is_refreshing(self, &owned.page.key.id);
+                        if want_adopt {
+                            self.land_polled_page(owned, tx);
+                            shown += 1;
+                            changed = true;
+                        } else {
+                            if !owned.page.history
+                                && self.page_key(&owned.page.key.id).updated <= owned.page.key.updated
+                            {
+                                changed |= crate::subagents::marks::note_messages(
+                                    self,
+                                    &owned.page.key.id,
+                                    owned.messages(),
+                                );
+                            }
+                            opencode_ui::drop_off_ui(owned);
+                        }
                     }
-                    Ok(page)
-                        if !page.history
-                            && self.page_key(&page.key.id).updated <= page.key.updated =>
-                    {
-                        changed |= crate::subagents::marks::note_messages(
-                            self,
-                            &page.key.id,
-                            &page.messages,
-                        );
-                    }
-                    Err((key, bridge::ReadOf::Newest, _, error)) => {
+                    DeliveredOutcome::Err((key, bridge::ReadOf::Newest, _, error)) => {
+                        if let Some(pool) = &self.pages.pool {
+                            pool.evict_ready(&key.id);
+                        }
                         let is_opening = self.opening.as_ref().is_some_and(|o| o.id == key.id);
                         let is_routed = self.route == crate::Route::here(key.id.clone());
                         let is_404 = error.status() == Some(404);
@@ -361,10 +431,10 @@ impl crate::App {
                             }
                         }
                     }
-                    Err((key, bridge::ReadOf::Before(cursor), _, error)) => {
+                    DeliveredOutcome::Err((key, bridge::ReadOf::Before(cursor), _, error)) => {
                         changed |= self.before_page_failed(key, cursor, error, tx)
                     }
-                    _ => {}
+                    DeliveredOutcome::Err(_) => {}
                 }
             }
         }
@@ -414,10 +484,19 @@ impl crate::App {
             let pages_ver_after = Tracked::version(&self.pages);
             let stamp = ColdPackStamp::capture(self, pages_ver_after);
             let now_inst = Instant::now();
-            let readiness = Tracked::untracked(&self.pages)
-                .cold_pack
-                .borrow()
-                .parked_readiness(stamp.parked(), now_inst);
+            let parked = stamp.parked();
+            let cold_pack = Tracked::untracked(&self.pages).cold_pack.borrow();
+            let readiness = cold_pack.parked_readiness(parked, now_inst);
+            let cur_epoch = (rune::tracked::current_mutation_epoch(), self.checkout.version());
+            let certified_tracked_epoch = match readiness {
+                ParkedReadiness::Idle => (!cold_pack.is_compressing()).then_some(cur_epoch),
+                ParkedReadiness::DueAt(_) => {
+                    matches!(Tracked::untracked(&self.source), crate::Source::Live { .. })
+                        .then_some(cur_epoch)
+                }
+                ParkedReadiness::ReadyNow => None,
+            };
+            drop(cold_pack);
             let mut probe = ColdPackProbe::Unknown;
             step_cold_pack_probe(
                 &mut probe,
@@ -426,6 +505,7 @@ impl crate::App {
                     now_inst,
                     now_clock: *self.clock,
                     readiness,
+                    certified_tracked_epoch,
                 },
             );
             probe

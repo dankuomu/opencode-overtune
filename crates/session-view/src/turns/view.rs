@@ -160,8 +160,9 @@ fn draw_group<S: TimelineHost>(
             // shutting from there they slide away under it.
             trigger.stuck_shadow(rune::Shadow { y: 10.0, blur: 20.0, color: p.bg_base, ..Default::default() })
         };
+        let spring = crate::disclosure::springing(s).then(|| crate::disclosure::fold(s.knobs()));
         let (anc, tracked) = with_key(format_args!("{key}/trigger"), |hk| {
-            s.ends().recall.marks(session).sticky_header(hk, sticky, trigger)
+            s.ends().recall.marks(session).group_header(hk, sticky, trigger, p.bg_base, spring)
         });
         trigger_anchor = Some(anc);
         trigger = tracked;
@@ -172,7 +173,7 @@ fn draw_group<S: TimelineHost>(
     };
     // The arrow shows while the pointer is over the label, and always while open.
     let a = el().key("arrow").w(16.0).h(24.0).ml(2.0).center().child(arrow(p, open));
-    trigger = trigger.child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) });
+    trigger = trigger.child(a.group_opacity(if open || crate::style::hover_none() { 1.0 } else { 0.0 }, 1.0));
     let mut c = col().w_full().min_w(0.0).children(trigger_anchor).child(trigger);
     if let Some(plan) = plan.filter(|_| open || shutting) {
         // A file header in the steps sticks under the label and the gap under it.
@@ -183,13 +184,21 @@ fn draw_group<S: TimelineHost>(
         // found again from the transcript by its place (`Loc`), never the whole turn's fold.
         let fold = crate::disclosure::fold(s.knobs());
         let edge = rune::StreamEdge { word_fade: 0.0, ..rune::edge::FEATHER };
-        let tail_skip = s.expanded().opening_tail_skip(key);
-        let skip = tail_skip.map_or(0, |n| n.min(plan.runs.len().saturating_sub(1)));
-        let rising_tail = skip > 0;
-        let keys = &plan.keys[skip..];
+        let len = plan.keys.len();
+        let (skip, stop, rising_tail) = match s.expanded().opening_tail_range(key) {
+            Some((skip, end)) if skip > 0 => {
+                let start = skip.min(len);
+                (start, end.min(len).max(start), true)
+            }
+            _ => (0, len, false),
+        };
+        let settling_end = (open && !rising_tail).then(|| s.expanded().settling_tail_end(key)).flatten();
+        let settling_tail = settling_end.is_some();
+        let end = settling_end.map_or(stop, |e| e.min(len));
+        let keys = &plan.keys[skip..end];
         let script_diffs = s.full_codemode(session);
         let flat = script_diffs && !s.flatten_code_mode();
-        let edges = &plan.edges[skip..];
+        let edges = &plan.edges[skip..end];
         let first_head = edges.first().map_or(TRIGGER_INSET, |&(h, _)| h);
         let last_foot = edges.last().map_or(TRIGGER_INSET, |&(_, f)| f);
         let top_gap = (GROUP_GAP - TRIGGER_INSET - first_head).max(0.0);
@@ -203,7 +212,6 @@ fn draw_group<S: TimelineHost>(
             s.ends().recall.marks(session).set_tail_group(session, key, skip, rise, keys);
         }
         let sight = (rising_tail && open).then(|| (session.to_owned(), key.to_owned(), plan.clone()));
-        let settling_tail = open && !rising_tail && s.expanded().is_settling_tail(key);
         let flatten = s.flatten_code_mode();
         let media_ver = plan.deps.media_stamp(s, session);
         let diagram_ver = plan.deps.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation(), crate::genui::diagram_width(s).to_bits()));
@@ -224,7 +232,7 @@ fn draw_group<S: TimelineHost>(
                 let at = &items.at;
                 let (i, n) = items.runs[index];
                 let gap = if j == 0 { 0.0 } else { (GROUP_GAP - items.edges[index - 1].1 - items.edges[index].0).max(0.0) };
-                let (built, closing) = s.with_transcript(&session, |t| {
+                let (built, closing, placeholder) = s.with_transcript(&session, |t| {
                     let messages = t.messages.get(span.clone())?;
                     let steps: Vec<Step> = at.get(i..i + n)?.iter().map(|l| l.step(messages, script_diffs)).collect::<Option<_>>()?;
                     let cx = crate::tools::Ctx { session: &session, live, sticky: top + 28.0 + HEADER_PAD };
@@ -239,20 +247,28 @@ fn draw_group<S: TimelineHost>(
                     } else {
                         fade
                     };
-                    Some((step_item(s, &p, cx, &group_key, &items.keys[index], &steps, live, step_fade, &items.after, &items.output), closing_step(s, &group_key, &steps, &items.output)))
-                }).flatten().unwrap_or_else(|| (col(), false));
+                    let placeholder = steps.first().and_then(Step::tool_ref).is_some_and(|tool| tool.summary().input.empty_input);
+                    Some((step_item(s, &p, cx, &group_key, &items.keys[index], &steps, live, step_fade, &items.after, &items.output),
+                        closing_step(s, &group_key, &steps, &items.output), placeholder))
+                }).flatten().unwrap_or_else(|| (col(), false, false));
                 // The gap is the row's own, so the list holds rows alone. Each step is the
                 // innermost owner of the row it opens, so it feathers its own moving edge, and
                 // one folding shut clips at once so its own height drop springs it.
                 let feather = s.knobs().get(&crate::disclosure::FOLD_FEATHER);
-                let row = col().w_full().pt(gap).child(built).fold_glide(crate::disclosure::fold(s.knobs())).fold_feather(feather);
+                let row = col().w_full().pt(gap)
+                    .child(col().key("content").w_full().child(built))
+                    .fold_glide(crate::disclosure::fold(s.knobs())).fold_feather(feather);
+                let row = if placeholder && !s.reduced_motion() {
+                    row.transition(rune::Transition::asymmetric(rune::Transition::identity(), rune::Transition::opacity()))
+                        .transition_opacity_motion(crate::style::INSTANT, rune::Curve::tween(crate::working::STATUS_EXIT, rune::Easing::EXIT))
+                } else { row };
                 if closing { row.clip_soft(0.0) } else { row }
             })
             .virtual_rows_version(version)
             .virtual_overscan(0.5, 0.25);
         let list = if let Some((sight_session, sight_group, sight_keys)) = sight {
             list.on_visible_rows_detail(move |s: &mut S, visible: rune::VisibleRows| {
-                s.ends().recall.marks(&sight_session).set_tail_visible(&sight_session, &sight_group, &sight_keys.keys[skip..], &visible);
+                s.ends().recall.marks(&sight_session).set_tail_visible(&sight_session, &sight_group, &sight_keys.keys[skip..end], &visible);
                 false
             })
         } else {
@@ -268,7 +284,7 @@ fn draw_group<S: TimelineHost>(
         // the step list to the row's moving bottom so items stay stationary while the header and
         // top feather uncover or re-cover them.
         const TAIL_SHUT_MASK_H: f32 = 4096.0;
-        let list = if rising_tail {
+        let list = if rising_tail || settling_tail {
             let list = list.ride_bottom(f32::NEG_INFINITY);
             if open { list } else { list.pin(Some(0.0), None, Some(0.0), Some(TAIL_SHUT_MASK_H)) }
         } else {

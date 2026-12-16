@@ -68,11 +68,8 @@ impl App {
                             tx.animated();
                             tx.motion(opencode_ui::roll::SLIDE);
                             tx.follow_edge();
-                            if let crate::queue::ConfirmedEdit::Queued { row_key, also_full } = other {
-                                tx.launch(from.as_str(), format!("{row_key}/edit"));
-                                if also_full {
-                                    tx.launch(from.as_str(), format!("{row_key}/full/words"));
-                                }
+                            if let crate::queue::ConfirmedEdit::Queued { target } = other {
+                                tx.launch(from.as_str(), target);
                             }
                         } else {
                             tx.instant();
@@ -132,6 +129,9 @@ impl App {
         if self.hold_submit(mode) { return; }
         if crate::dictation::submit_mode(self, mode, tx) { return; }
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
+            if clear_draft {
+                self.flush_pending_draft();
+            }
             return self.submit_shell(alternate, tx);
         }
         if matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() {
@@ -201,6 +201,12 @@ impl App {
                 );
                 return;
             }
+        }
+        // Flush any debounced draft before taking path/context attachments out of the composer
+        // so submit hand-off (`hand_off_doc`) journals the complete draft (text + attachments +
+        // paths + context + quotes) if the process crashes before the outbox row commits.
+        if clear_draft {
+            self.flush_pending_draft();
         }
         // Commands take no path attachments or quotes; they wait in the composer for the next prompt.
         let mut refs = if command.is_none() { std::mem::take(&mut self.composer_ext.attach.paths) } else { Vec::new() };
@@ -281,6 +287,13 @@ impl App {
             opencode_kit::mention::set_user_path_attachments(&local, prompt.attachments.clone());
             opencode_kit::model::set_user_secrets(&local, attached_secrets);
             crate::session::composer::secrets::clear_attached(self);
+            let queue_card = if queue && wire.display.trim().is_empty() && prompt.comments.is_empty() {
+                self.composer_ext.attach.files.iter().find(|f| !f.is_image())
+                    .map(opencode_kit::prompt::inline_attachment_key)
+                    .or_else(|| prompt.attachments.first().map(|f| opencode_kit::prompt::path_attachment_key(&f.path)))
+            } else {
+                None
+            };
             let admitted = self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
             if admitted && clear_draft {
                 self.cancel_pending_draft_blobs(&id);
@@ -295,7 +308,14 @@ impl App {
                         tx.follow_edge();
                     }
                     tx.motion(opencode_ui::roll::SLIDE);
-                    tx.launch(from.as_str(), format!("queued-{local}"));
+                    if admitted && let Some(file) = queue_card {
+                        // The empty editor has no outgoing text. Carry the file surface
+                        // out of its scroll clip into the localized queue summary instead.
+                        crate::queue::transfer::enqueue_card(self, local, &file, tx);
+                        tx.unclipped_flights();
+                    } else {
+                        tx.launch(from.as_str(), format!("queued-{local}"));
+                    }
                 } else {
                     tx.instant();
                 }

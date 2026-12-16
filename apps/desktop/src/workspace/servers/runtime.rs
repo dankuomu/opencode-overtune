@@ -29,7 +29,14 @@ use opencode_servers::{ServerConn, controllers};
 use rune::machine::Attempt;
 use rune::{Tracked, Tx};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod lookup;
 mod refit;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use lookup::server_for_session;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use lookup::{default_agent, live_server_for_key, other_server_uses_base, session_server_key, with_parked_browser_rpc_data, with_parked_session_data};
 
 pub use self::refit::{bind, leave_all, moved};
 use super::half::{Listing, Meta};
@@ -195,30 +202,27 @@ pub(crate) fn has_unconsumed_sidecar_publication() -> bool {
         false
     }
 }
-pub(crate) fn peer(key: &ServerKey) -> Option<Rc<ServerPeer>> {
-    RUNTIME.with_borrow(|r| {
-        if let Some(p) = r.peers.get(key) { return Some(p.clone()); }
+impl Runtime {
+    fn peer_ref(&self, key: &ServerKey) -> Option<&Rc<ServerPeer>> {
+        if let Some(p) = self.peers.get(key) { return Some(p); }
         #[cfg(target_arch = "wasm32")]
         {
-            let canon = r.canonical_peer_key(key);
-            if canon != key && let Some(p) = r.peers.get(canon) { return Some(p.clone()); }
-            if let Some(t) = r.listed.iter().find(|l| l.key == *key) {
-                return r.listed.iter().find(|o| o.key != *key && super::registry::same_server_endpoint(&o.server, &t.server)).and_then(|o| r.peers.get(&o.key).cloned());
+            let canon = self.canonical_peer_key(key);
+            if canon != key && let Some(p) = self.peers.get(canon) { return Some(p); }
+            if let Some(t) = self.listed.iter().find(|l| l.key == *key) {
+                return self.listed.iter().find(|o| o.key != *key && super::registry::same_server_endpoint(&o.server, &t.server)).and_then(|o| self.peers.get(&o.key));
             }
         }
         None
-    })
+    }
 }
+pub(crate) fn peer(key: &ServerKey) -> Option<Rc<ServerPeer>> { RUNTIME.with_borrow(|r| r.peer_ref(key).cloned()) }
 
 /// Weak handles to every `Pages` prefetch cache in this window (active and parked servers).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn all_cache_refs(s: &App) -> Vec<crate::session_pages::CacheRef> {
     let _ = &*s.checkout.state;
-    s.pages
-        .cache_ref()
-        .into_iter()
-        .chain(s.checkout.slot.parked.iter().filter_map(|(_, _, half)| Tracked::untracked(&half.pages).cache_ref()))
-        .collect()
+    s.pages.cache_ref().into_iter().chain(s.checkout.slot.parked.iter().filter_map(|(_, _, h)| Tracked::untracked(&h.pages).cache_ref())).collect()
 }
 
 /// True when `refs` already matches the exact set of `Pages` pools in this window (avoids
@@ -226,43 +230,57 @@ pub(crate) fn all_cache_refs(s: &App) -> Vec<crate::session_pages::CacheRef> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn same_cache_refs(s: &App, refs: &[crate::session_pages::CacheRef]) -> bool {
     let _ = &*s.checkout.state;
-    let mut pools = std::iter::once(&*s.pages)
-        .chain(s.checkout.slot.parked.iter().map(|(_, _, h)| Tracked::untracked(&h.pages)))
-        .filter(|p| p.has_pool());
+    let mut pools = std::iter::once(&*s.pages).chain(s.checkout.slot.parked.iter().map(|(_, _, h)| Tracked::untracked(&h.pages))).filter(|p| p.has_pool());
     refs.iter().all(|r| pools.next().is_some_and(|p| p.same_pool(r))) && pools.next().is_none()
 }
 
-/// User message ids held by every parked server half's `Pages` cache and local transcripts.
-pub(crate) fn parked_user_message_ids(s: &App) -> Vec<String> {
+/// Visits user message ids held by every parked server half's `Pages` cache and local transcripts.
+pub(crate) fn visit_parked_user_message_ids(s: &App, visit: &mut impl FnMut(&str)) {
     let _ = &*s.checkout.state;
-    s.checkout
-        .slot
-        .parked
-        .iter()
-        .flat_map(|(_, _, h)| Tracked::untracked(&h.pages).user_message_ids().into_iter().chain(Tracked::untracked(&h.store).local_user_message_ids()))
-        .collect()
+    for (_, _, h) in &s.checkout.slot.parked {
+        Tracked::untracked(&h.pages).visit_user_message_ids(visit);
+        Tracked::untracked(&h.store).visit_local_user_message_ids(visit);
+    }
 }
 
-/// User message ids held by every other server's shared peer (outside `active`), so `App::rest`
-/// never prunes process-global user-message metadata belonging to another server's transcripts.
-pub(crate) fn other_peer_user_message_ids(active: &ServerKey) -> Vec<String> {
+/// Whether `a` and `b` resolve to the same shared `ServerPeer` (alias-aware on `wasm32`).
+pub(crate) fn same_peer_key(a: &ServerKey, b: &ServerKey) -> bool {
+    if a == b { return true; }
+    #[cfg(not(target_arch = "wasm32"))]
+    { false }
+    #[cfg(target_arch = "wasm32")]
+    RUNTIME.with_borrow(|r| {
+        r.canonical_peer_key(a) == r.canonical_peer_key(b)
+            || matches!((r.peer_ref(a), r.peer_ref(b)), (Some(pa), Some(pb)) if Rc::ptr_eq(pa, pb))
+            || matches!((r.listed.iter().find(|l| l.key == *a), r.listed.iter().find(|l| l.key == *b)),
+                (Some(la), Some(lb)) if super::registry::same_server_endpoint(&la.server, &lb.server))
+    })
+}
+
+/// Visits user message ids held by every other server's shared peer (outside `active`).
+pub(crate) fn visit_other_peer_user_message_ids(active: &ServerKey, visit: &mut impl FnMut(&str)) {
     RUNTIME.with_borrow(|r| {
         #[cfg(target_arch = "wasm32")]
-        let active = r.canonical_peer_key(active);
-        r.peers.iter().filter(|(k, _)| *k != active).flat_map(|(_, peer)| peer.user_message_ids()).collect()
-    })
+        let active_peer = r.peer_ref(active);
+        for (k, peer) in &r.peers {
+            #[cfg(target_arch = "wasm32")]
+            if k == r.canonical_peer_key(active) || active_peer.is_some_and(|ap| Rc::ptr_eq(ap, peer)) { continue; }
+            #[cfg(not(target_arch = "wasm32"))]
+            if k == active { continue; }
+            peer.visit_user_message_ids(visit);
+        }
+    });
 }
 
 /// A window started `key`'s copy and stream: the runtime holds them while `key` is listed.
 pub(crate) fn keep_peer(key: &ServerKey, peer: &Rc<ServerPeer>) {
     RUNTIME.with_borrow_mut(|r| {
-        if r.listed.iter().any(|l| l.key == *key) {
-            #[cfg(target_arch = "wasm32")]
-            let store_key = r.canonical_peer_key(key).clone();
-            #[cfg(not(target_arch = "wasm32"))]
-            let store_key = key.clone();
-            r.peers.insert(store_key, peer.clone());
-        }
+        if !r.listed.iter().any(|l| l.key == *key) { return; }
+        #[cfg(target_arch = "wasm32")]
+        let store_key = r.canonical_peer_key(key).clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let store_key = key.clone();
+        r.peers.insert(store_key, peer.clone());
     });
 }
 
@@ -399,100 +417,6 @@ fn server_for(conn: &ServerConn, own: Option<&Server>) -> Server {
 pub fn active(s: &App) -> &ServerKey {
     let _ = &*s.checkout.state;
     &s.checkout.slot.active
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn parked_half<'a>(s: &'a App, key: &ServerKey) -> Option<&'a Half> {
-    s.checkout.slot.parked.iter().find(|(k, ..)| k == key).map(|(_, _, h)| h)
-}
-
-/// Resolves the canonical `ServerKey` that owns session `sid` across the checked-out server and
-/// parked servers' snapshots (returns `None` when `sid` is unknown to the window).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn server_for_session(s: &App, sid: &str) -> Option<ServerKey> {
-    if let Some(tab) = s.tabs.iter().find(|t| t.id == sid && t.kind == crate::tabs::TabKind::Session) {
-        return Some(tab.server.clone());
-    }
-    if s.session(sid).is_some() {
-        return Some(active(s).clone());
-    }
-    s.checkout.state.snaps.iter().find_map(|((key, id), snap)| (id == sid && snap.known).then(|| key.clone()))
-}
-
-/// Resolves the [`ServerKey`] that owns session `sid` (checking open tabs, active route, active
-/// store, and parked server stores — never silently substituting `active` for a parked session).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn session_server_key(s: &App, sid: &str) -> Option<ServerKey> {
-    if let Some(key) = server_for_session(s, sid) {
-        return Some(key);
-    }
-    if let Route::Session { id, server } = &*s.route && id == sid {
-        return Some(server.clone());
-    }
-    let _ = &*s.checkout.state;
-    if s.sessions.iter().any(|x| x.id == sid) {
-        return Some(s.checkout.slot.active.clone());
-    }
-    s.checkout.slot.parked.iter().find(|(_, _, h)| Tracked::untracked(&h.store).has_session(sid)).map(|(k, ..)| k.clone())
-}
-
-/// Returns the live [`Server`] handle for `key` if checked out or parked and not signed out.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn live_server_for_key(s: &App, key: &ServerKey) -> Option<Server> {
-    if signed_out(key) {
-        return None;
-    }
-    let _ = &*s.checkout.state;
-    let source = if *key == s.checkout.slot.active { &*s.source } else { &*parked_half(s, key)?.source };
-    match source {
-        Source::Live { server, .. } => Some(server.clone()),
-        _ => None,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn default_agent<'a>(s: &'a App, key: &ServerKey) -> Option<&'a str> {
-    let catalog = if *key == s.checkout.slot.active {
-        Tracked::untracked(&s.composer_ext.pickers.catalog)
-    } else {
-        Tracked::untracked(&parked_half(s, key)?.pickers)
-    };
-    catalog.agents.first().map(String::as_str)
-}
-
-/// Reads a parked server's `sessions` and `running` without swapping checkouts or subscribing.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_parked_session_data<R>(
-    s: &App,
-    key: &ServerKey,
-    f: impl FnOnce(&[opencode_kit::model::SessionInfo], &std::collections::HashSet<String>) -> R,
-) -> Option<R> {
-    parked_half(s, key).and_then(|half| Tracked::untracked(&half.store).with_server_data(f))
-}
-
-/// Reads a parked server's browser-RPC activity cells (`synced`, `running`, `inboxes`, `pending`,
-/// `requests`) without swapping checkouts or subscribing.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_parked_browser_rpc_data<R>(
-    s: &App,
-    key: &ServerKey,
-    f: impl FnOnce(
-        bool,
-        &std::collections::HashSet<String>,
-        &std::collections::HashMap<String, opencode_kit::model::Inbox>,
-        &[opencode_kit::model::Pending],
-        &std::collections::HashSet<(String, String)>,
-    ) -> R,
-) -> Option<R> {
-    parked_half(s, key).and_then(|half| Tracked::untracked(&half.store).with_browser_rpc_data(f))
-}
-
-/// True when any server half other than `except` still targets `base`.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn other_server_uses_base(s: &App, except: &ServerKey, base: &str) -> bool {
-    let slot = &s.checkout.slot;
-    (slot.active != *except && slot.meta.base == base)
-        || slot.parked.iter().any(|(k, meta, _)| k != except && meta.base == base)
 }
 
 impl App {
@@ -650,6 +574,7 @@ fn new_half(s: &mut App, key: &ServerKey, adopt: bool) -> (Meta, Half) {
     };
     let phase = if listed.is_some() { crate::launch::Phase::Waiting { beta_tabs: false, fallback_fixture: false } } else { crate::launch::Phase::Unlisted };
     s.launch.set_phase(key.as_str(), phase);
+    crate::tick::ensure_wrapped_inbox_wake(s);
     let wake = s.launch.inbox_wake.clone().or_else(|| (*s.waker).clone());
     let store = Tracked::new(Box::new(peer(key).filter(|_| adopt).map(|p| peer::member(p, wake)).unwrap_or_default()));
     (meta, Half {
@@ -661,14 +586,19 @@ fn new_half(s: &mut App, key: &ServerKey, adopt: bool) -> (Meta, Half) {
     })
 }
 
+#[inline]
+pub(crate) fn parked_count(s: &App) -> usize { s.checkout.slot.parked.len() }
+#[inline]
+pub(crate) fn has_waiting_server(s: &App) -> bool {
+    s.checkout.state_untracked().boot == Boot::Ready && Tracked::untracked(&s.launch).has_waiting()
+}
 fn is_server_waiting(s: &App, key: &ServerKey) -> bool {
     s.checkout.state_untracked().boot == Boot::Ready
-        && Tracked::untracked(&s.launch)
-            .phase(key.as_str())
-            .is_some_and(|p| matches!(p, crate::launch::Phase::Waiting { .. }))
+        && Tracked::untracked(&s.launch).phase(key.as_str()).is_some_and(|p| matches!(p, crate::launch::Phase::Waiting { .. }))
 }
 
 fn start_waiting(s: &mut App, tx: &mut Tx) {
+    crate::tick::ensure_wrapped_inbox_wake(s);
     s.open_outbox();
     crate::launch::start(s, tx);
 }
@@ -717,11 +647,13 @@ pub fn poll_background(s: &mut App, tx: &mut Tx) -> bool {
         let throttled = crate::tick::can_throttle(s);
         let any_waiting = s.checkout.state_untracked().boot == Boot::Ready
             && Tracked::untracked(&s.launch).has_waiting();
-        // Cadence-first skip: inside an active 100 ms Throttled/Dragging window with no newly
-        // waiting server, skip probing parked halves completely (zero per-frame O(n) scans).
+        // Cadence-first skip: inside an active 100 ms Throttled/Dragging window or clean
+        // Quiescent state with unchanged `parked_wake_seq` & `BgUiStamp`, skip probing parked
+        // halves completely (zero per-frame O(n) scans).
         if !any_waiting && crate::tick::bg_servers_in_throttle_window(s, now, tx) {
             return s.sidebar_inbox.state_untracked().redraw;
         }
+        let entry_wake_seq = crate::tick::parked_wake_seq(s);
         let now_ms = *s.now_ms;
         let now_inst = rune::time::Instant::now();
         let mut ready_mask = 0u64;
@@ -737,7 +669,8 @@ pub fn poll_background(s: &mut App, tx: &mut Tx) -> bool {
                 merged = merged.merge(r);
             }
         }
-        let poll_bg = crate::tick::should_poll_bg_servers(s, now, now_inst, merged, tx);
+        let cert_wake_seq = if crate::tick::parked_wake_seq(s) == entry_wake_seq { entry_wake_seq } else { entry_wake_seq.wrapping_sub(1) };
+        let poll_bg = crate::tick::should_poll_bg_servers(s, now, now_inst, merged, cert_wake_seq, tx);
         if poll_bg || any_waiting {
             let start = s.kernel.slots.get_or_default_untracked(&BG_SERVER_CURSOR).get() % parked_len;
             let mut next_cursor = start;
@@ -772,14 +705,13 @@ fn background(s: &mut App, key: &ServerKey, tx: &mut Tx) -> bool {
     let before_tab = snap::tab_stamp(s);
     let before_inbox = (snap::cell(s.sidebar_inbox.state_tracked()), snap::cell(&s.sidebar_inbox.branches));
     let scheduler = s.kernel.scheduler.clone();
+    // `servers.background` already runs under the `POLL_BG_SERVERS` umbrella span in `tick::poll`.
     let redraw = match crate::shell::perf::active_span_handle(s) {
-        Some(spans) => crate::shell::perf::spans::record_with_sample(&spans, crate::shell::perf::spans::POLL_BG_SERVERS, None, || {
-            scheduler.run_per_server_timed(s, *s.clock, tx, &mut |_, name, s, now, tx, run| {
-                let t0 = rune::time::now();
-                let r = run(s, now, tx);
-                spans.record_system_sample(name, t0.elapsed());
-                r
-            })
+        Some(spans) => scheduler.run_per_server_timed(s, *s.clock, tx, &mut |_, name, s, now, tx, run| {
+            let t0 = rune::time::now();
+            let r = run(s, now, tx);
+            spans.record_system_sample(name, t0.elapsed());
+            r
         }),
         None => scheduler.run_per_server(s, *s.clock, tx),
     };

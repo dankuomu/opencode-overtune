@@ -140,12 +140,12 @@ impl RowSpec {
             text,
             ([above, below, ctx.smooth_timeline, ctx.assistive], pf.flags),
             pf.quotes_spring,
-            [pf.fold.viewport.to_bits(), top.to_bits()],
+            [pf.fold.viewport.to_bits(), top.to_bits(), crate::fold::pin_inset(s).to_bits()],
             (s.user_status_version(id), md_aux),
             (turn, more),
         );
         let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_USER, ver);
-        if let Some(w) = cache && !ctx.assistive && !pf.flags[3] && !needs_vp {
+        if let Some(w) = cache && !ctx.assistive && !pf.flags[3] && !pf.flags[4] && !needs_vp {
             stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, message + 1, has_math, false, None, Box::new([]));
         }
         Some(self.memo_row_hashed(p, shell, ver_hash, || {
@@ -179,7 +179,7 @@ impl RowSpec {
             label.as_str(),
             ([above, below, ctx.smooth_timeline], pf.flags),
             pf.quotes_spring,
-            [pf.fold.viewport.to_bits(), top.to_bits()],
+            [pf.fold.viewport.to_bits(), top.to_bits(), crate::fold::pin_inset(s).to_bits()],
             (s.user_status_version(id), md_aux),
         );
         Some(self.memo_row(p, shell, stamp_cache::TAG_PENDING, ver, || {

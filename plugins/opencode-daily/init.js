@@ -11,6 +11,7 @@ const PAGE = 15;
 module.exports = plugin.defineWindow(ctx => {
     const { Server, Servers, Layout, I18n } = ctx.services;
     const changed = ctx.CreateSignal();
+    const progress_changed = ctx.CreateSignal();
     const t = (ru, en) => I18n.Locale().id === "ru" ? ru : en;
     const title = () => t("Статистика", "Daily Usage");
     const description = t("Лимиты подписок, токены и расходы API", "Subscription limits, tokens and API costs");
@@ -39,14 +40,14 @@ module.exports = plugin.defineWindow(ctx => {
     }
 
     function close() {
-        const previous = state;
+        const report = state.report;
+        const server = state.server;
         state = { kind: "idle" };
-        if (previous.kind === "ready") {
-            const expiry = {};
-            const cached = { kind: "cached", expiry, server: previous.server, sessions: previous.sessions };
+        if (report) {
+            const cached = { kind: "cached", server, report };
             state = cached;
             task.delay(120, () => {
-                if (state.kind === "cached" && state.expiry === expiry) state = { kind: "idle" };
+                if (state === cached) state = { kind: "idle" };
             });
         }
         picker = { kind: "closed" };
@@ -61,27 +62,27 @@ module.exports = plugin.defineWindow(ctx => {
             picker = { kind: "closed" };
             state = { kind: "idle" };
         }
-        const previous = state.sessions;
-        const request = { kind: "loading", server, progress: "" };
+        const previous = state.report;
+        const request = { kind: "loading", server, report: previous, progress: "" };
         state = request;
         changed.Fire();
         if (!server || !Server.IsLive()) {
-            state = { kind: "offline", server };
+            state = { kind: "offline", server, report: previous };
             changed.Fire();
             return;
         }
         const current = () => state === request && Servers.Current() === server;
         try {
-            const report = await history.collect(Server, server, current, previous, (done, total) => {
+            const report = await history.collect(Server, server, current, previous?.sessions, (done, total) => {
                 request.progress = " " + number(done) + "/" + number(total);
-                changed.Fire();
+                progress_changed.Fire();
             });
             if (!current()) return;
-            state = { kind: "ready", server, ...report, at: Date.now() };
+            state = { kind: "ready", server, report, at: Date.now() };
         } catch (error) {
             if (!current()) return;
             console.warn("Не удалось собрать статистику: " + String(error));
-            state = { kind: "error", server };
+            state = { kind: "error", server, report: previous };
         }
         reset_rows();
     }
@@ -205,14 +206,14 @@ module.exports = plugin.defineWindow(ctx => {
             onPress: () => { action(); changed.Fire(); } });
     }
 
-    function summary(width) {
+    function summary(report, width) {
         const now = Date.now();
-        const selector = project_picker(state.sessions);
-        const { totals, rows } = history.aggregate(state.sessions, project, period, history.day_key(selected), now);
+        const selector = project_picker(report.sessions);
+        const { totals, rows } = history.aggregate(report.sessions, project, period, history.day_key(selected), now);
         const value = totals[period];
         return ui.col({ w: "full", gap: 10 }, [
             ui.row({ ...ROW, justify: "between", wrap: true }, [ui.text(t("Сводка", "Summary"), { weight: "semibold" }), selector]),
-            state.missing ? ui.text(t("Не загружены сессии: ", "Sessions not loaded: ") + number(state.missing), { ...MUTED, color: "status-warning" }) : null,
+            report.missing ? ui.text(t("Не загружены сессии: ", "Sessions not loaded: ") + number(report.missing), { ...MUTED, color: "status-warning" }) : null,
             periods(totals, width),
             date_controls(now),
             rows.length ? ui.col(CARD, [
@@ -233,6 +234,8 @@ module.exports = plugin.defineWindow(ctx => {
         const server = Servers.Current();
         if (props.active && (state.kind === "idle" || state.kind === "cached" || state.server !== server)) void refresh();
         const loading = state.kind === "loading";
+        const report = state.server === server ? state.report : null;
+        progress_changed.Version();
         const status = loading ? t("Считаю…", "Calculating…") + state.progress :
             state.kind === "offline" ? t("Нет подключения к серверу", "Server offline") :
             state.kind === "error" ? t("Не удалось загрузить историю", "Could not load history") :
@@ -244,8 +247,8 @@ module.exports = plugin.defineWindow(ctx => {
                     disabled: loading, onPress: () => { limits.invalidate(); void refresh(); } }),
             ]),
             limits.panel(props),
-            state.kind === "ready" && state.server === server
-                ? view.Memo("summary", [changed.Version(), props.width, I18n.Locale().id, history.day_key(Date.now())].join("|"), () => summary(props.width))
+            report
+                ? view.Memo("summary", [changed.Version(), props.width, I18n.Locale().id, history.day_key(Date.now())].join("|"), () => summary(report, props.width))
                 : null,
         ]);
     }

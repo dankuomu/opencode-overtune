@@ -221,8 +221,13 @@ pub(super) fn of<S: TimelineHost>(
     flatten_cm: bool,
 ) -> u64 {
     let edits = script_diffs && detail.placement(crate::detail::Category::Edit) != crate::detail::Placement::Hidden;
+    // Stop changes foreground ownership before any part changes. Keep this bit
+    // outside the transcript cache; a closed step already hashes its completion.
+    let executing = group && s.timeline_tiles()
+        && matches!(t.messages[range.clone()].last(), Some(Message::Assistant(a)) if a.completed.is_none())
+        && s.is_session_executing(&t.session);
     let Some(version) = s.transcript_version(&t.session) else {
-        return hash_uncached(&t.messages[range], group);
+        return hash_uncached(&t.messages[range], group) ^ u64::from(executing);
     };
     CACHE.with_borrow_mut(|cache| {
         with_entry(cache, s, t, version, edits, script_diffs, flatten_cm, |entry| {
@@ -247,7 +252,7 @@ pub(super) fn of<S: TimelineHost>(
             entry.ranges.insert((range.start, range.end, group), combined);
             combined
         })
-    })
+    }) ^ u64::from(executing)
 }
 
 /// Content-complete hash of `range` for detailed rows (`Question`, `Subagent`, `Calls`, and open
@@ -583,6 +588,7 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
     for st in steps {
         if let Some(t) = st.tool_ref() {
             s.tool_row_action_version(t.id).hash(&mut h);
+            crate::tools::media::job_stamp(s, t.name, t.payload).hash(&mut h);
             has_images |= !t.files.is_empty();
             if t.name == "shell" || t.name == "bash" {
                 let call = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
@@ -607,7 +613,7 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
 
 pub(super) type LookStamp = (usize, u64, bool, bool, bool, u16, &'static str, [bool; 5], u64, [u64; 2]);
 pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 2], bool);
-pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 4], crate::detail::Detail, [bool; 6], u16, u64);
+pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 4], crate::detail::Detail, [bool; 7], u16, u64);
 pub(super) type SubagentRowStamp = (Option<String>, bool, u64, Option<(u8, Option<i64>, bool)>);
 pub(super) type ToolsAuxStamp<'a> = (Option<&'a str>, u64, u64, u64);
 
@@ -708,9 +714,10 @@ pub(super) fn events_tile_stamp<S: TimelineHost>(
         for st in &steps {
             if let Some(e) = crate::activity::label::step_event(st)
                 && e.verb == crate::activity::events::Verb::Started
-                && let Some(sh) = e.shell.as_deref()
             {
-                s.shell_running(sh).hash(&mut h);
+                if let Some(id) = e.shell.as_deref() {
+                    (s.shell_running(id), s.shell_job_running(id)).hash(&mut h);
+                }
             }
         }
     }
@@ -745,6 +752,7 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             crate::subagent_card::State::Done => 2,
             crate::subagent_card::State::Failed => 3,
             crate::subagent_card::State::Steered => 4,
+            crate::subagent_card::State::Stopped => 5,
         } | (u8::from(run.result.is_some() || !run.steps.is_empty()) << 4);
         let live = event
             .as_ref()

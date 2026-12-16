@@ -4,8 +4,8 @@
 //! each shows and does itself: its view, plugins, notifications and sounds (each claimed
 //! once per event, [`Claim`]), its own sends and stops.
 
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use opencode_kit::client::{Incoming, Request};
@@ -46,18 +46,6 @@ pub(crate) enum TailChange {
 }
 
 pub(crate) static TAIL_CHANGE: opencode_kernel::Slot<TailChange> = opencode_kernel::Slot::new();
-
-/// Each session's assistant steps that were open when its event stream dropped: their text grows
-/// again only from whole text (`Transcript::apply_caught`, the catching-up barrier). Stored in
-/// `App::kernel.slots`.
-#[derive(Default)]
-pub(crate) struct StreamGaps(
-    pub(crate) HashMap<String, HashSet<String>>,
-    /// Sessions with a new execution, prompt, or inbox delivery awaiting their next step's reload.
-    RefCell<HashSet<String>>,
-);
-
-pub(crate) static STREAM_GAPS: opencode_kernel::Slot<StreamGaps> = opencode_kernel::Slot::new();
 
 pub struct StreamEvent {
     pub ty: String,
@@ -157,7 +145,8 @@ fn animates_transcript(ty: &str) -> bool {
         || ty.starts_with("session.compaction.")
         || matches!(
             ty,
-            "session.text.delta" | "session.reasoning.delta" | "session.reasoning.started" | "session.reasoning.ended"
+            "session.text.started" | "session.text.delta" | "session.text.ended"
+                | "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended"
                 | "session.tool.input.started" | "session.tool.called" | "session.tool.progress" | "session.tool.success" | "session.tool.failed"
                 | "session.shell.started" | "session.shell.ended" | "session.step.failed"
         )
@@ -236,8 +225,8 @@ impl App {
                 })
             }
             Incoming::Opened => { crate::reconnect::request_active(self, false); Heard::Message(Box::new(Incoming::Opened)) }
-            // Arm `STREAM_GAPS` before any post-resync delta in the same batch is applied (crucial
-            // when deliberate lifecycle resyncs reopen at 0 ms without emitting `Incoming::StreamDown`).
+            // Arm per-server stream gaps before any post-resync delta in the same batch is applied
+            // (crucial when deliberate lifecycle resyncs reopen at 0 ms without `Incoming::StreamDown`).
             Incoming::Reconnected => {
                 crate::reconnect::arm_stream_gaps(self);
                 self.resync_shared();
@@ -260,18 +249,11 @@ impl App {
     }
 
     fn apply_transcript_event(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> (bool, bool) {
-        let has_gap = self.kernel.slots.untracked(&STREAM_GAPS).0.contains_key(sid);
         let is_running = rune::Tracked::untracked(&self.running).contains(sid);
-        let gaps_slot = &mut self.kernel.slots;
-        let Some(((applied, reread), child_summary)) = self.transcript_edits.edit_event(&mut self.transcripts, sid, ty, data, is_running, |t| {
-            let (dirty, reread) = if has_gap {
-                let gaps = gaps_slot.get_mut(&STREAM_GAPS);
-                let Some(gapped) = gaps.0.get_mut(sid) else { unreachable!("checked contains_key") };
-                let res = t.apply_caught_from(ty, data, now, gapped);
-                if gapped.is_empty() { gaps.0.remove(sid); }
-                res
-            } else {
-                (t.apply_from(ty, data, now), false)
+        let Some(((applied, reread), child_summary)) = self.transcript_edits.edit_event_with_gap(&mut self.transcripts, sid, ty, data, is_running, |t, gapped| {
+            let (dirty, reread) = match gapped {
+                Some(gapped) => t.apply_caught_from(ty, data, now, gapped),
+                None => (t.apply_from(ty, data, now), false),
             };
             (dirty, (dirty.is_some(), reread))
         }) else {
@@ -310,8 +292,8 @@ impl App {
             done.inbox = self.apply_inbox(ty, data, sid);
             done.inbox_notice = done.inbox && (had_waiting || in_inbox(&self.inboxes, waiting));
             self.prune_empty_inbox(sid);
-            if (done.steer_delivery || compaction_delivery) && rune::Tracked::untracked(&self.stops).confirmed(sid) {
-                done.status |= self.stops.resumed(sid);
+            if done.steer_delivery || done.queued_delivery || compaction_delivery {
+                done.status |= self.resume_delivery(sid, data["inboxID"].as_str(), now);
             }
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() { (done.revert, done.reread_inbox) = self.apply_revert(ty, data, sid); }
@@ -346,10 +328,9 @@ impl App {
         }
         if !sid.is_empty()
             && (done.transcript || !rune::Tracked::untracked(&self.transcripts).contains_key(sid))
-            && matches!(ty, "session.user.message" | "session.prompted" | "session.step.started" | "session.compaction.started" | "session.shell.started")
-            && rune::Tracked::untracked(&self.stops).confirmed(sid)
+            && matches!(ty, "session.user.message" | "session.prompted" | "session.compaction.started" | "session.shell.started")
         {
-            done.status |= self.stops.resumed(sid);
+            done.status |= self.resume_delivery(sid, data["messageID"].as_str(), now);
         }
         if ty == "session.renamed" && let Some(title) = data["title"].as_str() && let Some(idx) = self.session_index(sid)
             && rune::Tracked::untracked(&self.sessions)[idx].title.as_ref() != title
@@ -389,23 +370,66 @@ impl App {
         done
     }
 
+    fn resume_delivery(&mut self, sid: &str, message: Option<&str>, now: i64) -> bool {
+        if !self.stops.has(sid) { return false; }
+        let Some(started) = self.stops.resumed(sid, message, now) else { return false };
+        self.start_execution(sid, started)
+    }
+
+    // Both event orders (start then delivery, or delivery then start) must
+    // project the same run, including its Working age and terminal markers.
+    fn start_execution(&mut self, sid: &str, started: i64) -> bool {
+        self.stops.active_sync.note_execution(sid, true);
+        crate::rewind::take_back::forget(self, sid);
+        let mut changed = false;
+        if let Some(idx) = self.session_index(sid) {
+            let busy = opencode_kit::model::OptTimestamp::some(started);
+            let info = &rune::Tracked::untracked(&self.sessions)[idx];
+            if info.busy != busy || info.idle.is_some() || info.outcome_str().is_some() {
+                self.write_session_meta_at(idx, |s| {
+                    s.busy = busy;
+                    s.idle = opencode_kit::model::OptTimestamp::NONE;
+                    s.set_outcome(None);
+                });
+                changed = true;
+            }
+        }
+        if !rune::Tracked::untracked(&self.running).contains(sid) {
+            self.running.insert(sid.to_owned());
+            changed = true;
+        }
+        changed
+    }
+
     /// Running sessions, read state and pending requests, in the server's copy.
     fn apply_status(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
         match ty {
             "session.execution.started" => {
-                self.stops.active_sync.note_execution(sid, true);
                 if let Some(missing) = self.missing_ancestor(sid) { self.fetch_info(&missing); }
-                let waiting = self.inbox_for(sid).is_some_and(crate::stop::resuming);
-                self.stops.started(sid, waiting);
-                crate::rewind::take_back::forget(self, sid);
-                // The run's start, as the server stamps `time.busy`: the inbox's Working age.
-                if let Some(idx) = self.session_index(sid) {
-                    let busy = opencode_kit::model::OptTimestamp::some(event_ms(data, *self.now_ms));
-                    if rune::Tracked::untracked(&self.sessions)[idx].busy != busy { self.write_session_meta_at(idx, |s| s.busy = busy); }
+                let started = event_ms(data, *self.now_ms);
+                // A bare start can still belong to the execution being stopped.
+                // After its terminal event even a promptless watch wake is new.
+                if self.stops.pending(sid) {
+                    self.stops.active_sync.note_execution(sid, true);
+                    self.stops.defer_start(sid, started);
+                    return false;
                 }
-                !rune::Tracked::untracked(&self.running).contains(sid) && self.running.insert(sid.to_owned())
+                if self.stops.confirmed(sid) { self.stops.forget(sid); }
+                self.start_execution(sid, started)
             }
-            t if is_execution_ended(t) => {
+            // Background results can wake a session without a user prompt or inbox row
+            // (packages/client/src/solid/data.ts). Some synthetic messages have no visible notice.
+            "session.synthetic" if !sid.is_empty() => {
+                if self.stops.has(sid) { return self.resume_delivery(sid, None, event_ms(data, *self.now_ms)); }
+                crate::rewind::take_back::forget(self, sid);
+                false
+            }
+            "session.step.started" if !sid.is_empty() && !self.stops.pending(sid)
+                && !rune::Tracked::untracked(&self.running).contains(sid) => {
+                if self.stops.confirmed(sid) { self.stops.forget(sid); }
+                self.start_execution(sid, event_ms(data, *self.now_ms))
+            }
+            t if is_execution_ended(t) || t == "session.idle" => {
                 self.stops.active_sync.note_execution(sid, false);
                 let was = rune::Tracked::untracked(&self.running).contains(sid) && self.running.remove(sid);
                 crate::stop::confirmed(self, sid);
@@ -413,7 +437,11 @@ impl App {
                 if is_shutdown_interrupt(ty, data) { return was; }
                 if let Some(idx) = self.session_index(sid) {
                     let idle = opencode_kit::model::OptTimestamp::some(event_ms(data, *self.now_ms));
-                    if rune::Tracked::untracked(&self.sessions)[idx].idle != idle { self.write_session_meta_at(idx, |s| s.idle = idle); }
+                    let outcome = ty.strip_prefix("session.execution.").or_else(|| data["outcome"].as_str());
+                    self.write_session_meta_at(idx, |s| {
+                        s.idle = idle;
+                        if outcome.is_some() { s.set_outcome(outcome); }
+                    });
                 }
                 // The server's own idle mark, like Desktop's re-read after a run ends.
                 if let Source::Live { requests: Some(r), .. } = &*self.source { r.send(Request::Info(sid.to_owned())).ok(); }
@@ -477,20 +505,20 @@ impl App {
             if let Some(to) = data["to"].as_str() {
                 self.note_unloaded_revert(sid, to);
                 if let Some(inbox) = self.inboxes.get_mut(sid) && !inbox.items.is_empty() {
-                    let before = inbox.items.len();
-                    inbox.items.retain(|i| i.id.as_str() < to);
-                    changed |= inbox.items.len() != before;
+                    changed |= inbox.retain_items(|i| i.id.as_str() < to);
                     reread_inbox = true;
                 }
             }
-            self.prune_empty_inbox(sid);
+            if !reread_inbox {
+                self.prune_empty_inbox(sid);
+            }
         }
         (changed, reread_inbox)
     }
 
     /// Drops an empty, unsynced inbox map entry once drained so `self.inboxes` does not grow monotonically.
     fn prune_empty_inbox(&mut self, sid: &str) {
-        if self.inboxes.get(sid).is_some_and(opencode_kit::model::Inbox::is_prunable) { self.inboxes.remove(sid); }
+        crate::shell::memory_reclaim::prune_empty_inbox(self, sid);
     }
 
     /// Whether `sid`'s transcript is on screen: the open session's family (its page, agent

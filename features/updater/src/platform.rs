@@ -132,8 +132,8 @@ pub fn make(exe: &Path, version: &str, build_channel: &str, updates: PathBuf) ->
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (version, build_channel);
-        super::mac::platform(exe, updates).map(|p| Arc::new(p) as Arc<dyn Platform>)
+        let _ = version;
+        super::mac::platform(exe, build_channel, updates).map(|p| Arc::new(p) as Arc<dyn Platform>)
     }
     #[cfg(windows)]
     {
