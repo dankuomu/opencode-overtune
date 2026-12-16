@@ -401,9 +401,12 @@ impl Feature<App> for SunsetFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&SUNSET);
-        builder
-            .schedule(crate::tick::stage::REACT_SHELL, "sunset.poll", poll)
-            .after("splash.poll");
+        // Upstream retired its orange build; Overtune keeps its own release channel.
+        if !matches!(crate::updater::build_channel(), "overtune-stable" | "overtune-nightly") {
+            builder
+                .schedule(crate::tick::stage::REACT_SHELL, "sunset.poll", poll)
+                .after("splash.poll");
+        }
         builder.register_overlay(
             OverlayRegistration::<App>::new(OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
