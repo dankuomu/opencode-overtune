@@ -653,6 +653,27 @@ pub(super) fn wrap_scroller<H: FilesHost + 'static>(
     page: bool,
 ) -> El {
     let key = scroll_key(sid, path);
+    let scope = format!("markdown-selection-{:016x}", super::index::pane_tag(sid, path));
+    let (scope_key, session, file) = (scope.clone(), sid.to_owned(), path.to_owned());
+    let body = col().key(scope).w_full().child(body)
+        .on_secondary_press(move |host: &mut H, press: rune::PointerPress, tx: &mut Tx| {
+            let Some(selection) = tx.text_selection().filter(|s| !s.truncated() && !s.text().trim().is_empty()) else { return };
+            if selection.texts().is_empty()
+                || !selection.texts().iter().all(|text| text.path().split('/').any(|part| part == scope_key))
+                || !host.can_attach_file_selection(&session, &file, selection.text())
+            {
+                return;
+            }
+            let (sid, path, text) = (session.clone(), file.clone(), selection.text().to_owned());
+            let menu = opencode_ui::popup::Menu::new(opencode_i18n::t!("rune.browser.menu.addToChat"))
+                .item(opencode_ui::popup::Item::new("copy", opencode_i18n::t!("rune.browser.menu.copy")))
+                .item(opencode_ui::popup::Item::new("add-to-chat", opencode_i18n::t!("rune.browser.menu.addToChat")));
+            host.open_context_menu(menu, press.into(), tx, Box::new(move |host, picked, tx| match picked {
+                Some("copy") => tx.copy(text),
+                Some("add-to-chat") => host.attach_file_selection(&sid, &path, &text, tx),
+                _ => {}
+            }));
+        });
     if page {
         let pane = format!("{key}-pane");
         let narrow = memo::layout_with(&pane, |r| r[2] <= 600.0).unwrap_or(false);

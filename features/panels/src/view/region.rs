@@ -656,9 +656,14 @@ fn region_body<H: PanelsHost + 'static>(
             body_split_h
         };
         let (pane_held, pane_compact) = if pane == SessionPane::Split { (held.1, compact.1) } else { (held.0, compact.0) };
+        let zoom = host.right_pane_scale();
         let pane_el = pane_box(
-            host, p, reg, pane, (width, ph), env_scale, pose_owner, pane_held, pane_compact,
+            host, p, reg, pane, (width / zoom, ph / zoom), env_scale, pose_owner, pane_held, pane_compact,
             (idx == 0, pane_visible, in_strip, unlisted),
+        );
+        let pane_el = col().w_full().grow(1.0).min_h(0.0).child(
+            col().w_frac(zoom.recip()).h_frac(zoom.recip()).min_h(0.0)
+                .origin(0.0, 0.0).scale(zoom).child(pane_el.grow(1.0)),
         );
         // The lower pane takes its height from the split, under a 1 px `border-base` rule.
         let sized = if idx == 0 {

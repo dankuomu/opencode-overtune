@@ -104,6 +104,14 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
             let bars = super::prompts::view_bars(s, p, tab.id);
             let modal = super::prompts::view_modal(s, p, tab.id);
             let zoom = s.effective_zoom();
+            let scaled_pane = crate::view::focus_mode::panel_scale(s) != 1.0
+                && s.browser_tab_session(tab_id).is_some_and(|sid| {
+                    let side = s.kernel.slots.untracked(&crate::panels::SIDE);
+                    side.sessions.get(s.panel_root(sid)).is_some_and(|st| {
+                        let key = crate::panels::panel_key("browser", &tab_id.to_string());
+                        crate::panels::tabs::session_tab_pane(&st.tab_state.tabs, &key) != crate::panels::SessionPane::Bottom
+                    })
+                });
             let ext_popup = s
                 .workspace_panes
                 .browser
@@ -146,6 +154,18 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
             let comment_overlay = super::comment::view(s, p, tab.id);
             // `embeds.View`: the page on the pane's base background, with top prompt/popup bars
             // above the page and any comment/note overlay, page modal, or extension popup overlaid.
+            let surface = s.workspace_panes.browser.host.surface_el_with_read(
+                "browser-surface",
+                tab.id,
+                scale / zoom,
+                zoom,
+                |app: &App| &rune::Tracked::untracked(&app.workspace_panes.browser).host,
+                |app: &mut App| &mut app.workspace_panes.browser.host,
+                App::focus_browser_page,
+            );
+            // In Focus the viewport is laid out in pane points and enlarged when painted.
+            // The usual one-texel-per-device-pixel rule would leave the page unscaled.
+            let surface = if scaled_pane { surface.surface_unscaled(false) } else { surface };
             let page_stack = col()
                 .key("browser-page-stack")
                 .grow(1.0)
@@ -160,15 +180,7 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                         tx.live_only();
                     }
                 })
-                .child(s.workspace_panes.browser.host.surface_el_with_read(
-                    "browser-surface",
-                    tab.id,
-                    scale / zoom,
-                    zoom,
-                    |app: &App| &rune::Tracked::untracked(&app.workspace_panes.browser).host,
-                    |app: &mut App| &mut app.workspace_panes.browser.host,
-                    App::focus_browser_page,
-                ))
+                .child(surface)
                 .children(ext_popup)
                 .children(comment_overlay)
                 .children(modal);

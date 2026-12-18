@@ -91,6 +91,34 @@ fn live_driver(
     captured
 }
 
+fn selection_source(tab: &browser_pane::BrowserTab, info: &PageContextMenu) -> Option<String> {
+    if let Some(preview) = &tab.preview_spec {
+        return Some(match preview {
+            browser_pane::PreviewSpec::Local { document, .. }
+            | browser_pane::PreviewSpec::Remote { document, .. } => document.clone(),
+            browser_pane::PreviewSpec::Artifact { artifact_id, path } => format!("artifact://{artifact_id}/{path}"),
+        });
+    }
+    let url = [&info.frame_url, &info.page_url, &tab.url].into_iter().find_map(|raw| {
+        url::Url::parse(raw).ok().filter(|url| matches!(url.scheme(), "http" | "https"))
+    })?;
+    // Keep the page identifiable without including credentials, query tokens or fragments.
+    let mut url = url;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn can_attach_selection(app: &App, tab_id: u64) -> bool {
+    let Some(sid) = crate::quote::QuoteHost::quote_session(app) else { return false };
+    app.side_open()
+        && app.browser_tab_session(tab_id) == Some(sid)
+        && app.active_browser_tab_id() == Some(tab_id)
+        && !app.session_family_archived(sid)
+}
+
 fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx) {
     let Some(tab) = app.workspace_panes.browser.host.tab(tab_id) else {
         app.workspace_panes.browser.host.run_context_menu_action(tab_id, info.id, None);
@@ -119,6 +147,13 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
         .link_url
         .as_deref()
         .is_some_and(|u| app.external_url_allowed_for_tab(tab_id, u));
+    let quote_source = (!info.is_editable
+        && !info.selection_text.trim().is_empty()
+        && crate::quote::can_quote(app, &info.selection_text)
+        && can_attach_selection(app, tab_id))
+        .then(|| selection_source(tab, &info))
+        .flatten();
+    let quote_route = quote_source.as_ref().map(|_| (*app.route).clone());
 
     // At most six groups: navigation, open page, link, image, spelling, edit.
     let mut groups: Vec<Vec<Item>> = Vec::with_capacity(6);
@@ -183,7 +218,11 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
             Item::new("select-all", t!("rune.browser.menu.selectAll")).enabled(info.can_select_all),
         ]);
     } else if !info.selection_text.is_empty() {
-        groups.push(vec![Item::new("copy", t!("rune.browser.menu.copy")).enabled(info.can_copy)]);
+        let mut items = vec![Item::new("copy", t!("rune.browser.menu.copy")).enabled(info.can_copy)];
+        if quote_source.is_some() {
+            items.push(Item::new("add-to-chat", t!("rune.browser.menu.addToChat")));
+        }
+        groups.push(items);
     }
 
     let mut menu = Menu::new(t!("rune.browser.menu.page"));
@@ -225,6 +264,7 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
     }
 
     let menu_id = info.id;
+    let selection = quote_source.as_ref().map(|_| info.selection_text);
     let link_url = info.link_url;
     let src_url = info.src_url;
     let misspelled = info.misspelled_word;
@@ -235,6 +275,15 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
     crate::popup::open(app, menu, anchor, tx, move |s: &mut App, picked: Option<&str>, tx: &mut Tx| {
         let mut engine_cmd: Option<ContextMenuCommand> = None;
         match picked {
+            Some("add-to-chat") => {
+                if quote_route.as_ref() == Some(&*s.route)
+                    && can_attach_selection(s, tab_id)
+                    && let (Some(text), Some(source)) = (selection.as_deref(), quote_source.as_deref())
+                {
+                    let source = opencode_kit::quote::source(source, "globe", source);
+                    crate::quote::quote_selected_from(s, text, source, false, None, tx);
+                }
+            }
             Some("back") => engine_cmd = Some(ContextMenuCommand::Back),
             Some("forward") => engine_cmd = Some(ContextMenuCommand::Forward),
             Some("reload") => engine_cmd = Some(ContextMenuCommand::Reload),

@@ -339,6 +339,7 @@ fn header_in_with_toggle(
         .children(status_el)
         .children(find_el.map(|bar| bar.shrink().min_w(0.0)))
         .children(slots)
+        .children(scope.is_empty().then(|| super::focus_mode::controls(s, p)).flatten())
         // Pulled back over its gap, so with the side region open it takes no room at all: the
         // actions end 12 from the header's end, as Desktop's do.
         .children(s.fixture_run.stage.is_none().then(|| {

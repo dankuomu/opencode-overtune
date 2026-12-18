@@ -65,6 +65,8 @@ thread_local! {
 }
 
 impl PanelsHost for App {
+    fn right_pane_scale(&self) -> f32 { crate::view::focus_mode::panel_scale(self) }
+
     crate::kernel::impl_app_slot_methods!(SIDE => get: side, untracked: side_untracked, mut: side_mut -> SideState);
     crate::kernel::delegate_app_host_methods!(
         settings_open,

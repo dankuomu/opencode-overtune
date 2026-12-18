@@ -19,6 +19,7 @@ use crate::pickers::Kind;
 mod chrome;
 mod composer;
 mod draft;
+pub(crate) mod focus_mode;
 pub(crate) mod draft_location;
 mod header;
 mod header_fit;
@@ -533,7 +534,7 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
                 },
             ),
             Route::Automations => automations_region(s, p, [panel_sz.0, panel_sz.1]),
-            Route::Session { id, .. } => session_page(s, p, id),
+            Route::Session { id, .. } => focus_mode::chat(s, session_page(s, p, id)),
             Route::Draft(_) => draft_region(s, p, panel_sz),
         } });
     let drop_overlay = crate::dropzone::overlay(s, p, panel_sz).clip_corners([10.0, 10.0, drop_bot_r, drop_bot_r]);
@@ -598,7 +599,8 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
             }
             col().key("main-content").grow(1.0).min_w(0.0).h_full().paint_contained(main).child(panel).child(bottom_spacer)
         })
-        .child(crate::panels::view::side_region(s, p, win_w, bottom_reserve, main, cx));
+        .child(crate::panels::view::side_region(s, p, win_w, bottom_reserve, main, cx))
+        .children(focus_mode::popover(s, p));
     let live_main_w = open && sidebar_dragging && measured_w > 0.0;
     if let Some(dock) = dock {
         // Keep pin/motion/paint_contained on a thin wrapper so `bottom-dock`'s `region_with`

@@ -368,6 +368,21 @@ impl FilesHost for App {
         });
     }
 
+    fn can_attach_file_selection(&self, sid: &str, path: &str, text: &str) -> bool {
+        self.side_open()
+            && crate::quote::QuoteHost::quote_session(self) == Some(sid)
+            && !self.session_family_archived(sid)
+            && self.active_file_tab().is_some_and(|(active, file)| active == sid && file.as_deref() == Some(path))
+            && crate::quote::can_quote(self, text)
+    }
+
+    fn attach_file_selection(&mut self, sid: &str, path: &str, text: &str, tx: &mut Tx) {
+        if self.can_attach_file_selection(sid, path, text) {
+            let source = opencode_kit::quote::source(path, "file", path);
+            crate::quote::quote_selected_from(self, text, source, false, None, tx);
+        }
+    }
+
     fn html_pose_layer_id(
         &self,
         p: &Pal,

@@ -309,7 +309,7 @@ impl App {
     }
 
     pub fn shows_sidebar(&self) -> bool {
-        shows_sidebar(self)
+        !crate::view::focus_mode::active(self) && shows_sidebar(self)
     }
 
     pub fn narrow_view(&self) -> &str {

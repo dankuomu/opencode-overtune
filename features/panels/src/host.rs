@@ -26,6 +26,8 @@ pub struct PanelChrome {
 /// Generic `H: PanelsHost + 'static` bounds appear only at `rune::El` view/callback
 /// boundaries, delegating 1-line to non-generic handlers.
 pub trait PanelsHost: opencode_kernel::AppEnv {
+    fn right_pane_scale(&self) -> f32 { 1.0 }
+
     /// Side/split/bottom panel state (tracked read).
     fn side(&self) -> &SideState;
     /// Side/split/bottom panel state without subscribing the caller's tracked region.

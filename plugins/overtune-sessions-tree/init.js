@@ -71,9 +71,11 @@ module.exports = plugin.defineWindow((ctx) => {
     const folded = new Set();
     const unread_keys = new Set();
     const manual_unread = new Set();
+    const pinned_keys = new Set();
     const branches = saved_keys("foldedBranches", folded);
     const replies = saved_keys("unreadReplies", unread_keys);
     const manual = saved_keys("manualUnread", manual_unread);
+    const pins = saved_keys("projectPins", pinned_keys);
 
     function saved_keys(name, keys) {
         const store = Store.Value(name, []);
@@ -96,7 +98,8 @@ module.exports = plugin.defineWindow((ctx) => {
     function load_keys() {
         branches.load();
         const changed = replies.load();
-        if (manual.load() || changed) catalog = null;
+        const pins_changed = pins.load();
+        if (manual.load() || changed || pins_changed) catalog = null;
     }
 
     function toggle_branch(key, reduced) {
@@ -234,7 +237,10 @@ module.exports = plugin.defineWindow((ctx) => {
         load_keys();
         let manual_changed = false;
         if (event.type === "session.archived" || event.type === "session.deleted") {
-            if (event.type === "session.deleted") nesting.forget(key);
+            if (event.type === "session.deleted") {
+                nesting.forget(key);
+                if (pinned_keys.delete(key)) pins.save();
+            }
             if (folded.delete(key)) branches.save();
             manual_changed = set_manual_unread(key, false);
             drop_recent(key);
@@ -390,6 +396,9 @@ module.exports = plugin.defineWindow((ctx) => {
         const options = [];
         if (!session.draft) options.push({ id: "rename", title: I18n.T("session.rename") });
         if (!depth) options.push({ id: "tag", title: I18n.T("tag.moveMenu") });
+        if (!depth && catalog?.sessions.get(key)?.pin_rank !== undefined) {
+            options.push({ id: "pin", title: I18n.T(pinned_keys.has(key) ? "session.unpin" : "session.pin") });
+        }
         if (!session.draft) {
             options.push(
                 { id: "unread", title: I18n.T("session.markUnread") },
@@ -401,7 +410,14 @@ module.exports = plugin.defineWindow((ctx) => {
         const position = event && event.x != null ? { x: event.x, y: event.y } : { anchorKey: anchor };
         const choice = await Menu.OpenAsync({ ...position, items: options });
         if (choice === "tag") await tags.choose(key);
-        else if (choice === "unread") {
+        else if (choice === "pin") {
+            if (catalog?.sessions.get(key)?.pin_rank === undefined) return;
+            pins.load();
+            if (!pinned_keys.delete(key)) pinned_keys.add(key);
+            pins.save();
+            catalog = null;
+            revision.Fire();
+        } else if (choice === "unread") {
             if (set_manual_unread(key, true)) {
                 const item = catalog?.sessions.get(key);
                 if (item) update_item(item, item.session);
@@ -510,6 +526,9 @@ module.exports = plugin.defineWindow((ctx) => {
         for (const key of stopped) if (!sessions.has(key)) stopped.delete(key);
         for (const key of recent_bumps.keys()) if (!present.has(key)) recent_bumps.delete(key);
         const groups = new Map();
+        const pin_order = new Map();
+        const positions = nesting.layout.Get();
+        if (!by_tag) for (const key of pinned_keys) pin_order.set(key, pin_order.size + 1);
         const assigned = by_tag ? tags.assignments.Get() : {};
         if (by_tag) {
             for (const tag of [tags.untagged, ...tags.folders.Get()]) groups.set(tag.id, { tag, items: [] });
@@ -521,6 +540,9 @@ module.exports = plugin.defineWindow((ctx) => {
             if (by_tag) {
                 (groups.get(assigned[key]) || groups.get(tags.untagged.id)).items.push(item);
             } else if (session.projectId) {
+                if (!session.draft && !session.parentId && !entry(tree, key).fork_of && !positions[key]?.parent) {
+                    item.pin_rank = pin_order.get(key) || 0;
+                }
                 const id = JSON.stringify([session.serverId, session.projectId]);
                 if (!groups.has(id)) groups.set(id, { items: [] });
                 groups.get(id).items.push(item);
@@ -559,7 +581,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 item.end = rows.length;
             }
         }
-        for (const item of group.items.sort(recent_first)) {
+        for (const item of group.items.sort((a, b) => (b.pin_rank || 0) - (a.pin_rank || 0) || recent_first(a, b))) {
             append(item, 0, 0, true);
             item.end = rows.length;
         }
@@ -644,7 +666,7 @@ module.exports = plugin.defineWindow((ctx) => {
             catalog = null;
             revision.Fire();
         }
-        function session_row({ session, key, anchor, status, depth, children, summary, stems, last }) {
+        function session_row({ session, key, anchor, status, depth, children, summary, stems, last, pin_rank }) {
             const title = session.title || I18n.T("session.new");
             const origin = entry(tree, key);
             const working_agent = session.parentId && !origin.fork_of && status === "busy";
@@ -655,7 +677,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ...(summary.waiting ? [I18n.T(STATUS[summary.waiting])] : []),
                 ...(summary.unread ? [I18n.T(STATUS.unread)] : []),
             ] : [];
-            const label = [title, ...(status ? [I18n.T(STATUS[status])] : []), ...details].join(" · ");
+            const label = [title, ...(pin_rank ? [I18n.T("session.pinned")] : []), ...(status ? [I18n.T(STATUS[status])] : []), ...details].join(" · ");
             const original = origin.fork_of && sessions.get(origin.fork_of);
             const parent_hint = original ? "\n" + I18n.T("nest.source", { name: original.session.title || original.session.id }) : "";
             const source = origin.preview ? "\n" + I18n.T(origin.message ? "fork.after" : "fork.preview", { text: origin.preview }) : "";
@@ -678,6 +700,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     key: "fork-mark", w: 7, h: 7, shrink: false, radius: 3.5, border: "icon-base", borderWidth: 1.25,
                     ...(compact ? { pin: { left: 0, top: 0 }, fill: "bg-base" } : {}),
                 })] : []),
+                ...(pin_rank ? [ui.icon("overtune-sessions-tree:pin", { size: compact ? 9 : 12, color: "icon-weak", shrink: false })] : []),
                 ...(!compact ? [ui.row({ key: "title", grow: 1, minW: 0, shrink: true, enter: LABEL_FADE, exit: LABEL_FADE }, [
                     ui.row({ key: "title:" + title, grow: 1, minW: 0, shrink: true, enter: title_enter, exit: title_exit }, [
                         ui.text(title, { size: 12, grow: 1, shrink: true, minW: 0, fadeOut: true }),
