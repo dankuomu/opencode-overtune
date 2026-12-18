@@ -360,6 +360,13 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    async function archive_session(session) {
+        // Stop without resume=true so queued steers cannot restart the run.
+        const stopped = await request(session, "POST", "/interrupt");
+        if (!stopped.ok) throw new Error(stopped.error || I18n.T("session.saveFailed"));
+        return request(session, "PATCH", "", { archived: true });
+    }
+
     async function fork_session(session, before, preview) {
         if (fork_state.Get() !== "idle") return;
         fork_state.Set("running");
@@ -409,14 +416,14 @@ module.exports = plugin.defineWindow((ctx) => {
                     const nested = await nesting.archive_list(catalog?.sessions.get(key));
                     if (!nested) return;
                     for (const child of nested) {
-                        const saved = await request(child, "PATCH", "", { archived: true });
+                        const saved = await archive_session(child);
                         if (!saved.ok) throw new Error(saved.error || I18n.T("session.saveFailed"));
                         const child_key = session_key(child);
                         clear_archived_marks(child_key);
                         close_archived(child, child_key);
                     }
                 }
-                const response = await request(session, "PATCH", "", archive ? { archived: true } : { title });
+                const response = archive ? await archive_session(session) : await request(session, "PATCH", "", { title });
                 if (!response.ok) throw new Error(response.error || I18n.T("session.saveFailed"));
                 if (archive) {
                     clear_archived_marks(key);

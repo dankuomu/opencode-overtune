@@ -172,7 +172,7 @@ impl Feature<App> for TimelineExtrasFeature {
                 crate::overlays::escape_band::PAGE_POPOVER,
                 |s| s.permission_asked().is_some(),
                 |s, ev, tx| {
-                    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+                    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo || tx.key_repeat() {
                         return;
                     }
                     if let Some(p) = s.permission_asked() {

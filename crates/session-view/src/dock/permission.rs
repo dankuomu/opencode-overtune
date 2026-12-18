@@ -13,7 +13,7 @@
 //! (`permission-machine.ts`).
 
 use opencode_kit::model::Pending;
-use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{El, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
 use super::{DockHost, DockPendingStamp, Variant, button, face_transition, morph};
@@ -353,6 +353,20 @@ pub fn decide<S: DockHost>(s: &mut S, id: &str, decision: &str, tx: &mut Tx) {
     morph(s, tx);
 }
 
+// Unlike session-permission-dock.tsx, Overtune gives the visible request explicit shortcuts.
+pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let m = ev.mods;
+    let primary = if cfg!(target_os = "macos") { m.cmd && !m.ctrl } else { m.ctrl && !m.logo };
+    if ev.key != Key::Enter || !primary || m.alt {
+        return false;
+    }
+    let Some(Pending::Permission { id, can_save, .. }) = asked(s) else { return false };
+    if !tx.key_repeat() && !s.dock_busy(&id) && (!m.shift || can_save) {
+        decide(s, &id, if m.shift { "always" } else { "once" }, tx);
+    }
+    true
+}
+
 /// The permission's face of the composer surface: header and patterns, then the answers.
 pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let (Pending::Permission { id, session, action, resources, message, input, can_save, .. }, total) = active(s)? else {
@@ -431,9 +445,13 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         // Keyed by request: the next one's words fade in over the last's instead of swapping.
         .child(col().key(format!("permission-{id}")).w_full().pl(INDENT).gap(4.0).transition(fade()).child(what).children(message).children(input).children(patterns));
     let live = !s.dock_busy(&id);
-    let answer = |key: &str, label: &str, variant: Variant, decision: &'static str| {
+    let answer = |key: &str, label: &str, variant: Variant, decision: &'static str, hint: &str| {
         let id = id.clone();
-        let b = button(p, key, label, variant, None, live);
+        let ink = if variant == Variant::Submit { p.q.submit_text } else { p.text };
+        let b = button(p, key, label, variant, None, live).child(
+            row().key("hint").h(17.0).px(4.0).center().radius(4.0).border(0.75, ink.alpha(0.32))
+                .child(text(hint.to_owned()).font(super::BUTTON).color(ink).opacity(0.65)),
+        );
         if live { b.on_press(move |s: &mut S, tx: &mut Tx| decide(s, &id, decision, tx)) } else { b }
     };
     let footer = row()
@@ -441,15 +459,19 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .w_full()
         .padding(8.0)
         .center_y()
-        .child(spacer())
         .child(
             row()
                 .key("permission-actions")
+                .w_full()
                 .gap(8.0)
-                .child(answer("perm-deny", opencode_i18n::t!("ui.permission.deny"), Variant::Ghost, "reject"))
+                .flex_wrap()
+                .justify_end()
+                .child(answer("perm-deny", opencode_i18n::t!("ui.permission.deny"), Variant::Ghost, "reject", "Esc"))
                 // `session-permission-dock.tsx:55` (`opencode#67687`): hide Allow always when `save` is empty.
-                .children(can_save.then(|| answer("perm-always", opencode_i18n::t!("ui.permission.allowAlways"), Variant::Neutral, "always")))
-                .child(answer("perm-once", opencode_i18n::t!("ui.permission.allowOnce"), Variant::Submit, "once")),
+                .children(can_save.then(|| answer("perm-always", opencode_i18n::t!("ui.permission.allowAlways"), Variant::Neutral, "always",
+                    if cfg!(target_os = "macos") { "⌘⇧↵" } else { "Ctrl+Shift+Enter" })))
+                .child(answer("perm-once", opencode_i18n::t!("ui.permission.allowOnce"), Variant::Submit, "once",
+                    if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl+Enter" })),
         );
     // Its own card (`dock-prompt[data-kind="permission"]`): mask the tray edge behind the card
     // with an opaque `bg-base` 0.5 pt ring underneath `--v2-elevation-raised` (`composer/mod.rs:473`),

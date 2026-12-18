@@ -53,11 +53,14 @@ impl session_view::dock::DockHost for App {
         self.kernel.slots.get_mut(&crate::question::QUESTION)
     }
     fn dock_pending(&self, id: &str) -> Vec<opencode_kit::model::Pending> {
+        if self.pending.is_empty() || self.session_family_archived(id) {
+            return Vec::new();
+        }
         self.pending_for(id).into_iter().cloned().collect()
     }
     fn dock_pending_stamp(&self, id: &str) -> session_view::dock::DockPendingStamp {
         let pending = rune::Tracked::untracked(&self.pending);
-        if pending.is_empty() {
+        if pending.is_empty() || self.session_family_archived(id) {
             return session_view::dock::DockPendingStamp::Empty;
         }
         let auto_accept = self.auto_accepts(id);

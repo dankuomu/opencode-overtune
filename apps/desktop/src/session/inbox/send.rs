@@ -22,6 +22,13 @@ pub enum SubmitMode {
 }
 
 impl App {
+    pub(crate) fn session_family_archived(&self, id: &str) -> bool {
+        self.ancestors(id).any(|sid| {
+            self.session(sid).is_some_and(|info| info.is_archived())
+                || self.inbox_archived().iter().any(|info| info.id == sid)
+        })
+    }
+
     pub fn send(&mut self, tx: &mut Tx) {
         self.submit_mode(SubmitMode::Default, tx);
     }
@@ -35,6 +42,9 @@ impl App {
     /// Sends the composer's prompt with explicit [`SubmitMode`] (`Default`, `Alternate`, or
     /// `QueueFirst`).
     pub fn submit_mode(&mut self, mode: SubmitMode, tx: &mut Tx) {
+        if self.active_session_id().is_some_and(|id| self.session_family_archived(id)) {
+            return;
+        }
         let alternate = mode == SubmitMode::Alternate;
         if !self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() && attachments::stage_incompatible_audio(self) {
             crate::status_toast::say(self, opencode_i18n::t!("rune.send.uploading.title"), opencode_i18n::t!("rune.send.uploading.description"));
@@ -124,6 +134,9 @@ impl App {
     }
 
     fn send_prompt_inner(&mut self, mode: SubmitMode, launch_from: Option<&str>, clear_draft: bool, tx: &mut Tx) {
+        if self.active_session_id().is_some_and(|id| self.session_family_archived(id)) {
+            return;
+        }
         let alternate = mode == SubmitMode::Alternate;
         // Held, not dropped, while the session still opens (`submit.rs`).
         if self.hold_submit(mode) { return; }

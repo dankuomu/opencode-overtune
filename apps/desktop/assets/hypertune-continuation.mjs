@@ -289,6 +289,11 @@ export default {
                 if (editor.get(id)) continue;
                 editor.update(id, agent => Object.assign(agent, structuredClone(profile)));
             }
+            // Sessions created before 0.7.1 retain this ID. Keep it out of the picker.
+            if (!editor.get("overtune")) {
+                const { id, ...profile } = structuredClone(editor.get("overtune-mode-overtune"));
+                editor.update("overtune", agent => Object.assign(agent, profile, { hidden: true }));
+            }
         });
         const builtin = async id => (await ctx.agent.get({ agentID: id })).data.system === profiles[id].system;
         const permissions = await ctx.permission.hook("evaluate", async event => {

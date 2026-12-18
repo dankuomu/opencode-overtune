@@ -73,6 +73,8 @@ impl Server {
 
     /// Archives `session` (`PATCH /api/session/:id` with `{ archived: true }`, Desktop's `session.update`).
     pub fn archive(&self, session: &str) -> Result<(), WireError> {
+        // Unlike Desktop's archive-only session.update, stop without resuming queued steers.
+        self.interrupt(session)?;
         self.write("PATCH", &format!("/api/session/{session}"), Some(serde_json::json!({ "archived": true }))).map(|_| ())
     }
 

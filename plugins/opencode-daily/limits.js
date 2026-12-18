@@ -82,8 +82,9 @@ module.exports = ctx => {
             || groups.filter(g => name.startsWith(g.name.toLowerCase().replace(/\s+/g, "-") + "-"))
                 .sort((a, b) => b.name.length - a.name.length)[0];
         if (!group) return [];
-        return [300, 10080].map(minutes => group.windows.find(w => w.minutes === minutes && Number.isFinite(w.left) && w.reset > Date.now()))
-            .filter(Boolean);
+        const now = Date.now();
+        return group.windows.filter(w => Number.isFinite(w.left) && w.reset > now)
+            .sort((a, b) => a.minutes - b.minutes);
     }
 
     function source_of(provider, model) {
@@ -108,15 +109,13 @@ module.exports = ctx => {
     }
 
     function ring(w, active, labeled) {
-        const warning = w.left < 10 ? { progress: "status-danger" } : {};
-        if (Math.round(w.left) === 0) warning.track = "status-danger";
-        const circle = ui.progressCircle({ size: 16, percentage: w.left, ...warning });
+        const circle = ui.progressCircle({ size: 16, percentage: spent(w), progress: "text-strong" });
         if (!labeled) return circle;
         const weekly = w.minutes === 10080;
         return ui.box({ w: 16, h: 16, center: true }, [
             circle,
             ui.box({ pin: { top: weekly ? 0 : 1.5, bottom: weekly ? 1 : 0, left: 0, right: 0 }, center: true }, [
-                ui.text(weekly ? "w" : "h", { size: 10.5, color: active ? "text-weak" : "text-weaker" }),
+                ui.text(weekly ? "w" : w.minutes >= 40320 ? "m" : "h", { size: 10.5, color: active ? "text-weak" : "text-weaker" }),
             ]),
         ]);
     }
@@ -142,8 +141,12 @@ module.exports = ctx => {
             }
         }
         const hint = ru ? "Открыть все лимиты" : "View all limits";
+        const selected = header && active;
         const button = ui.row({ key: "quota-" + source, h: 26, px: 6, gap: 5, align: "center", radius: 6,
-            hover: "surface-hover", role: "button", label: title + " · " + hint,
+            fill: selected ? "surface-hover" : undefined,
+            border: selected ? "border-base" : undefined, borderWidth: 0.5,
+            hover: selected ? "surface-press" : "surface-hover", role: "button",
+            label: title + (selected ? (ru ? " · Активная подписка" : " · Active subscription") : "") + " · " + hint,
             onPress: view.Handler(() => {
                 Layout.OpenPanel("summary", { pane: "side" });
             }),
@@ -188,23 +191,28 @@ module.exports = ctx => {
     ctx.AddSlot({ id: "limits", at: "composer.toolbar", render });
     ctx.AddSlot({ id: "session-limits", at: "session.header", order: 5, render });
 
+    function spent(window) {
+        return Math.round((100 - window.left) * 10) / 10;
+    }
+
     function meter(window) {
         const ru = I18n.Locale().id === "ru";
-        const amount = window.left;
+        const amount = spent(window);
         const minutes = Math.ceil((window.reset - Date.now()) / 60000);
         const hours = Math.floor(minutes / 60);
         const time = hours >= 24
             ? Math.floor(hours / 24) + (ru ? " д " : "d ") + (hours % 24) + (ru ? " ч" : "h")
             : (hours ? hours + (ru ? " ч " : "h ") : "") + (minutes % 60) + (ru ? " мин" : "m");
         const title = window.minutes === 10080 ? (ru ? "Неделя" : "Week") :
-            window.minutes === 300 ? (ru ? "5 часов" : "5 hours") : window.minutes + (ru ? " мин" : " min");
+            window.minutes === 300 ? (ru ? "5 часов" : "5 hours") :
+            window.minutes >= 40320 ? (ru ? "Месяц" : "Month") : window.minutes + (ru ? " мин" : " min");
         return ui.col({ grow: 1, gap: 4 }, [
             ui.row({ justify: "between", align: "center", w: "full" }, [
                 ui.text(title, { size: 11, color: "text-weak" }),
-                ui.text((ru ? "Осталось " : "Remaining ") + I18n.Number(amount) + "%", { size: 12, weight: "semibold", tabular: true, noWrap: true }),
+                ui.text((ru ? "Израсходовано " : "Used ") + I18n.Number(amount) + "%", { size: 12, weight: "semibold", tabular: true, noWrap: true }),
             ]),
             ui.box({ w: "full", h: 5, radius: 3, fill: "surface-4" }, [
-                amount > 0 ? ui.box({ w: amount + "%", h: 5, radius: 3, fill: amount < 10 ? "status-danger" : "accent" }) : null,
+                amount > 0 ? ui.box({ w: amount + "%", h: 5, radius: 3, fill: "text-strong" }) : null,
             ]),
             ui.text((ru ? "Сброс через " : "Resets in ") + time, { size: 10, color: "text-weak" }),
         ]);

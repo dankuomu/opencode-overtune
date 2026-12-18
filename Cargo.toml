@@ -91,7 +91,7 @@ rune-mac = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
 rune-perf-monitor = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["ui"] }
 rune-register = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
-rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", default-features = false }
 base64 = "0.22"
 polling = "3.11"
 rustc-hash = "2"

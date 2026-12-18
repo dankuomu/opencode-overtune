@@ -284,7 +284,9 @@ fn start_tabs_open(
     require_remote_proxy_if_remote(att, app)?;
     let raw_url = cmd.action.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty());
     let research = att.research_mode(app).ok_or_else(|| op_fail("Browser session mode is not available yet."))?;
-    let focus = !research && cmd.action.get("focus").and_then(Value::as_bool).unwrap_or(true);
+    // `packages/plugin-browser/src/rpc.ts`: tabs.open selects the tab unless focus is false,
+    // regardless of the isolated context used to load the page.
+    let focus = cmd.action.get("focus").and_then(Value::as_bool).unwrap_or(true);
     let target_url = match raw_url {
         Some(u) => normalize_nav_url(att, app, u)?,
         None => "about:blank".to_owned(),
@@ -312,7 +314,7 @@ fn start_tabs_open(
             Some(app.open_resolved_preview_tab(Some(&sid), &display_url, spec, None, focus, Some(browser_pane::TabDriver::Agent)))
         }
         None if research => Some(app.open_new_browser_tab_with_context(
-            Some(&sid), &target_url, None, false, false, browser_pane::ContextKind::Research,
+            Some(&sid), &target_url, None, focus, false, browser_pane::ContextKind::Research,
             Some(browser_pane::TabDriver::Agent),
         )),
         None => Some(app.open_new_agent_browser_tab_for_session(Some(&sid), &target_url, None, focus)),

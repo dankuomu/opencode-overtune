@@ -44,19 +44,18 @@ module.exports = plugin.defineWindow(ctx => {
     function rings(source) {
         const data = quotas.kind === "ready" ? quotas.windows[source] : null;
         const now = Date.now();
-        const windows = [300, 10080].map(minutes => data?.find(item =>
-            item.minutes === minutes && item.reset > now && Number.isFinite(item.left)
-        )).filter(Boolean);
+        const windows = (data || []).filter(item => item.reset > now && Number.isFinite(item.left))
+            .sort((a, b) => a.minutes - b.minutes);
         if (!windows.length) return ui.text(t("connected"), { size: 12, color: "text-weak" });
         return ui.row({ gap: 5, align: "center", wrap: true }, [
-            ui.text(t("remaining"), { size: 11, color: "text-weak" }),
+            ui.text(t("used"), { size: 11, color: "text-weak" }),
             ...windows.map(({ minutes, left }) => {
-                const warning = left < 10 ? { progress: "status-danger" } : {};
-                if (Math.round(left) === 0) warning.track = "status-danger";
-                const period = t(minutes === 300 ? "hours" : "week");
-                const hint = period + " · " + t("remaining") + " " + left + "%";
+                const used = Math.round((100 - left) * 10) / 10;
+                const period = minutes === 300 ? t("hours") : minutes === 10080 ? t("week") :
+                    minutes >= 40320 ? t("month") : I18n.Number(minutes) + " min";
+                const hint = period + " · " + t("used") + " " + I18n.Number(used) + "%";
                 return ui.row({ gap: 3, align: "center", label: hint, help: hint }, [
-                    ui.progressCircle({ size: 16, percentage: left, ...warning }),
+                    ui.progressCircle({ size: 16, percentage: used, progress: "text-strong" }),
                     ui.text(period, { size: 11 }),
                 ]);
             }),

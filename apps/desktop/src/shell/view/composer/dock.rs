@@ -286,6 +286,7 @@ pub(super) fn dictation_stamp(s: &App) -> u64 {
 pub(in crate::shell::view) struct ComposerDockStamp {
     dock_hash: u64,
     is_child: bool,
+    archived: bool,
     missing: bool,
     free_limited: bool,
     body_hash: Option<u64>,
@@ -398,8 +399,9 @@ pub(in crate::shell::view) fn composer_dock_hash(
         ),
         _ => (None, false),
     };
-    let missing = !is_child && crate::location_missing::replaces_composer(s);
-    let free_limited = !is_child && !missing && crate::free_limit::replaces_composer(s);
+    let archived = session_id.is_some_and(|id| s.session_family_archived(id));
+    let missing = !archived && !is_child && crate::location_missing::replaces_composer(s);
+    let free_limited = !archived && !is_child && !missing && crate::free_limit::replaces_composer(s);
     // Only child/subagent docks (`SubagentBar`) and missing-location cards depend on per-session
     // `session_chrome_stamp` (`id`/`title`/`dir`); normal root sessions feed their visible
     // composer dependencies via `composer_body_hash` so clean-to-clean tab switches hit cache.
@@ -412,7 +414,7 @@ pub(in crate::shell::view) fn composer_dock_hash(
             })
         })
         .flatten();
-    let queue_key = (!is_child && !missing)
+    let queue_key = (!archived && !is_child && !missing)
         .then(|| {
             session_id.and_then(|id| {
                 let rows = crate::queue::rows(s, id);
@@ -421,24 +423,24 @@ pub(in crate::shell::view) fn composer_dock_hash(
         })
         .flatten();
     let pending_stamp = pending_requests_stamp(s);
-    let chrome_stamp = (!is_child && !missing && !free_limited)
+    let chrome_stamp = (!archived && !is_child && !missing && !free_limited)
         .then(|| composer_chrome_stamp_hash(s));
     let body_hash = chrome_stamp.map(|cs| composer_body_hash(s, p, pending_stamp, cs, composer_surfaces_ver));
     // `composer_body_hash` already reads and hashes `selected.model`, `presets`, and
     // `model_badge_stamp_for`, so skip the duplicate `selected_model_badge` lookup when present.
-    let selected_badge = (!is_child && body_hash.is_none()).then(|| selected_model_badge(s));
+    let selected_badge = (!archived && !is_child && body_hash.is_none()).then(|| selected_model_badge(s));
     let inputs = (
         (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),
         session_view::style::dock_w().to_bits(),
         composer_surfaces_ver,
         pill_tip_ver,
-        (is_child, missing, free_limited, session_chrome, queue_key, body_hash),
+        (archived, is_child, missing, free_limited, session_chrome, queue_key, body_hash),
         (crate::go_limit::dock_stamp(s), pending_stamp, selected_badge),
     );
     let mut h = DefaultHasher::new();
     inputs.hash(&mut h);
-    ComposerDockStamp { dock_hash: h.finish(), is_child, missing, free_limited, body_hash, chrome_stamp }
+    ComposerDockStamp { dock_hash: h.finish(), is_child, archived, missing, free_limited, body_hash, chrome_stamp }
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
@@ -458,9 +460,14 @@ pub(in crate::shell::view) fn composer_dock_with(
     p: &Pal,
     stamp: ComposerDockStamp,
 ) -> El {
-    let ComposerDockStamp { dock_hash, is_child, missing, free_limited, body_hash, chrome_stamp } = stamp;
+    let ComposerDockStamp { dock_hash, is_child, archived, missing, free_limited, body_hash, chrome_stamp } = stamp;
     if let Some(slot) = s.kernel.slots.try_untracked(&COMPOSER_EDITOR_REGION) {
         slot.last_chrome_stamp.set(chrome_stamp);
+    }
+    if archived {
+        return col().w_full().center().padding(12.0).child(
+            rune::text(opencode_i18n::t!("rune.undo.sessionArchived")).color(p.muted),
+        );
     }
     let target = match rune::Tracked::untracked(&s.route) {
         Route::Session { id, .. } | Route::Draft(id) => id.as_str(),

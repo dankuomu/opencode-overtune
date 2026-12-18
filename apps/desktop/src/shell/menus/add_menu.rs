@@ -218,7 +218,8 @@ impl App {
     pub fn has_composer(&self) -> bool {
         match &*self.route {
             Route::Draft(_) => true,
-            Route::Session { id, .. } => self.session(id).is_none_or(|i| i.parent.is_none()),
+            Route::Session { id, .. } => self.session(id).is_none_or(|i| i.parent.is_none())
+                && !self.session_family_archived(id),
             Route::Home | Route::Automations => false,
         }
     }
@@ -358,6 +359,9 @@ impl App {
     /// immediately on send so they never leak into subsequent prompts and restore cleanly if the
     /// server rejects or fails the command.
     pub fn send_command(&mut self, mut prompt: Prompt, alternate: bool, tx: &mut Tx) {
+        if self.active_session_id().is_some_and(|id| self.session_family_archived(id)) {
+            return;
+        }
         let req_id = prompt.id.get_or_insert_with(opencode_kit::client::message_id).clone();
         let target = crate::restore::draft_key(&self.route).unwrap_or_default();
         let draft = crate::prompt_history::Entry::of(&self.composer);
@@ -429,6 +433,9 @@ impl App {
             crate::status_toast::say(self, t!("rune.composer.shell.needsSession"), t!("rune.composer.shell.needsSession.description"));
             return;
         };
+        if self.session_family_archived(&id) {
+            return;
+        }
         if alternate && self.busy(&id) {
             crate::status_toast::say(self, t!("rune.composer.shell.noQueue"), t!("rune.composer.shell.noQueue.description"));
             return;

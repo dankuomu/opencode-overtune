@@ -111,6 +111,8 @@ fn overlays_and_shortcuts(s: &mut App, ev: &KeyEvent, tx: &mut Tx, include_panel
         || overlays.handle_key_band(crate::overlays::key_band::LOW, s, ev, tx)
         || (include_panels && s.panels_key(ev, tx))
         || (include_panels && s.opening.is_none() && s.question_key(ev, tx))
+        || (include_panels && ev.key == Key::Enter && s.opening.is_none() && !s.settings_open()
+            && session_view::dock::permission::key(s, ev, tx))
         || s.add_key(ev, tx)
         || s.draft_location_key(ev, tx)
         || crate::shortcuts::run_window_accelerators(s, ev, tx)
