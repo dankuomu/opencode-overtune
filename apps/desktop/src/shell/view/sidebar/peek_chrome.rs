@@ -39,7 +39,7 @@ pub(crate) fn peek(s: &App) -> Vec<El> {
         .w(PEEK_EDGE)
         .on_hover_change(|s: &mut App, inside, tx: &mut Tx| {
             tx.live_only();
-            let can_peek = !*s.sidebar_open && can_peek(s);
+            let can_peek = !s.sidebar_expanded() && can_peek(s);
             s.queue_peek(PeekEvent::Edge { inside, can_peek, held: held(s) }, tx);
         });
     let corridor_w = surface_width(s) + CORRIDOR;
@@ -51,7 +51,7 @@ pub(crate) fn peek(s: &App) -> Vec<El> {
             tx.live_only();
             s.queue_peek(PeekEvent::Corridor { inside, held: held(s) }, tx);
         });
-    if *s.sidebar_open && matches!(*s.gestures.sidebar_drag, Resize::Dragging(_)) {
+    if s.sidebar_expanded() && matches!(*s.gestures.sidebar_drag, Resize::Dragging(_)) {
         let lv = s.kernel.slots.untracked(&SIDEBAR_LIVE);
         lv.corridor_w.snap(corridor_w);
         corridor = corridor.live_width(&lv.corridor_w);
@@ -178,7 +178,7 @@ pub(crate) fn collapsed_slot(s: &App) -> El {
     let w = if chrome().collapsed_slot() == 0.0 {
         0.0
     } else {
-        let open = *s.sidebar_open || !s.shows_sidebar() || (compact(s) && chrome().lights_end == 0.0);
+        let open = s.sidebar_expanded() || !s.shows_sidebar() || (compact(s) && chrome().lights_end == 0.0);
         chrome().toggle_space(open)
     };
     el().key("toggle-space").w(w).h(28.0).motion(SIDEBAR_SPRING)

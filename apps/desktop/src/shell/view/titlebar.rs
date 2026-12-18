@@ -115,7 +115,7 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
     }
     if !top {
         // Stationary titlebar toggle swaps immediately (`packages/app/src/shell/titlebar/titlebar.tsx:810`).
-        let open = *s.sidebar_open;
+        let open = s.sidebar_expanded();
         let toggle = if open {
             // When the sidebar is open, `toggle_button` draws no unread badge and never depends on
             // the routed session; memoizing it pauses tracked reads so `toggle_button`'s

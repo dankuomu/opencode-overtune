@@ -17,6 +17,13 @@ struct Focus {
     mode: Mode,
     chat: u16,
     panel: u16,
+    sidebar: Sidebar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sidebar {
+    Collapsed,
+    Expanded,
 }
 
 enum Event {
@@ -42,7 +49,7 @@ fn update(s: &mut App, event: Event, tx: &mut Tx) {
 
 impl Default for Focus {
     fn default() -> Self {
-        Self { mode: Mode::Off, chat: 115, panel: 115 }
+        Self { mode: Mode::Off, chat: 115, panel: 115, sidebar: Sidebar::Collapsed }
     }
 }
 
@@ -70,8 +77,24 @@ pub(crate) fn panel_scale(s: &App) -> f32 {
     if active(s) { f32::from(state(s).panel) * 0.01 } else { 1.0 }
 }
 
+pub(crate) fn sidebar_expanded(s: &App) -> Option<bool> {
+    active(s).then(|| state(s).sidebar == Sidebar::Expanded)
+}
+
+pub(crate) fn set_sidebar_expanded(s: &mut App, open: bool) -> bool {
+    if !active(s) {
+        return false;
+    }
+    s.kernel.slots.get_or_default(&FOCUS).sidebar = if open { Sidebar::Expanded } else { Sidebar::Collapsed };
+    true
+}
+
+pub(super) fn chat_scale(s: &App) -> f32 {
+    if active(s) { f32::from(state(s).chat) * 0.01 } else { 1.0 }
+}
+
 pub(super) fn chat(s: &App, page: El) -> El {
-    let scale = if active(s) { f32::from(state(s).chat) * 0.01 } else { 1.0 };
+    let scale = chat_scale(s);
     col().key("focus-chat").w_full().grow(1.0).shrink().min_h(0.0).child(
         col().w_frac(scale.recip()).h_frac(scale.recip()).min_h(0.0).origin(0.0, 0.0).scale(scale).child(page),
     )

@@ -417,7 +417,7 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
     let side_tabs = s.shows_sidebar();
     // A narrow window's panel runs edge to edge, 1 pt clear for its outline (`--shell-inline-inset`).
     let inset = if s.narrow() { 1.0 } else { 8.0 };
-    let open = *s.sidebar_open && side_tabs;
+    let open = s.sidebar_expanded() && side_tabs;
     // The side region's width comes from the row's while it's open or sliding shut (it keeps the
     // last as the far end of a close's travel); shut, nothing reads it, so a resize runs no view.
     // Opening reads it fresh, in the frame it opens.
@@ -636,7 +636,7 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
                 .radius(radius).fill(p.layer2).border(chrome().hairline, p.border)
                 .inert().a11y_hidden());
         }
-        root = root.child(sidebar_toggle(s, p, *s.sidebar_open, w));
+        root = root.child(sidebar_toggle(s, p, s.sidebar_expanded(), w));
     }
     let foot_clear = sb.foot_clear;
     // Full-width row hosting `window-main` + optional `window.right` below the pinned titlebar band.

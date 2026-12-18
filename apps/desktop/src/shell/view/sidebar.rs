@@ -57,7 +57,7 @@ fn rail_hover(s: &mut App, inside: bool, tx: &mut Tx) {
 }
 
 pub(crate) fn compact(s: &App) -> bool {
-    s.tab_layout() == crate::layout_state::TabLayout::Overtune && !*s.sidebar_open && s.shows_sidebar() && !s.narrow()
+    s.tab_layout() == crate::layout_state::TabLayout::Overtune && !s.sidebar_expanded() && s.shows_sidebar() && !s.narrow()
         && crate::plugin_host::has_running_slot(s, opencode_plugin_spec::SlotName::SidebarReplace)
 }
 pub const SIDEBAR_MIN: f32 = 136.0;
@@ -145,7 +145,7 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
     }
     let rail = compact(s);
     let dragging = matches!(*s.gestures.sidebar_drag, Resize::Dragging(_));
-    let (w, open, peek) = (if rail { RAIL_W } else { effective_w(s) }, *s.sidebar_open || rail, s.peek_state());
+    let (w, open, peek) = (if rail { RAIL_W } else { effective_w(s) }, s.sidebar_expanded() || rail, s.peek_state());
     let peek_shown = peek.shown();
     let reduced = *s.appearance_state.reduced_motion;
     // Past the window's start: closed, or a peek sliding away. Under Reduce Motion a peek fades
@@ -179,6 +179,13 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
     };
     let row_h = chrome().row_h;
     let body = contents_region(s, p, chrome().top() - row_h, peek_shown);
+    let scale = super::focus_mode::chat_scale(s);
+    let body = if open && !rail && scale != 1.0 {
+        col().w_frac(scale.recip()).h_frac(scale.recip()).min_h(0.0)
+            .origin(0.0, 0.0).scale(scale).child(body)
+    } else {
+        body
+    };
     let dim = el()
         .key("sidebar-dim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -699,7 +706,7 @@ pub(super) fn resize_handle(s: &App, w: f32) -> El {
                         }
                         return tx.instant();
                     }
-                    let open_shown = *rune::Tracked::untracked(&s.sidebar_open) && s.shows_sidebar();
+                    let open_shown = s.sidebar_expanded() && s.shows_sidebar();
                     let mut need_commit = !open_shown;
                     if side_shown {
                         let next_side_w = s.side_width(laid_w);

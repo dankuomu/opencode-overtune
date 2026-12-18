@@ -310,8 +310,11 @@ impl App {
         {
             tx.wake_after(after);
         }
-        *self.sidebar_open = !*self.sidebar_open;
-        let event = if *self.sidebar_open { crate::layout_state::PeekEvent::DockOpened } else { crate::layout_state::PeekEvent::DockClosed };
+        let open = !self.sidebar_expanded();
+        if !crate::view::focus_mode::set_sidebar_expanded(self, open) {
+            *self.sidebar_open = open;
+        }
+        let event = if open { crate::layout_state::PeekEvent::DockOpened } else { crate::layout_state::PeekEvent::DockClosed };
         self.peek_event(event, *self.clock);
         if self.peek_state().due().is_some() {
             tx.wake_after(std::time::Duration::from_secs_f64(crate::layout_state::PEEK_HANDOFF_TIMEOUT));
@@ -323,7 +326,7 @@ impl App {
     pub(crate) fn sidebar_shown_w(&self) -> f32 {
         if crate::view::sidebar::compact(self) {
             crate::view::sidebar::RAIL_W
-        } else if *self.sidebar_open && self.shows_sidebar() {
+        } else if self.sidebar_expanded() && self.shows_sidebar() {
             crate::view::sidebar::effective_w(self)
         } else {
             0.0

@@ -30,7 +30,7 @@ pub(in crate::shell::view) fn titlebar_band(
     }
     let insets = cx.chrome_insets();
     let top = chrome_now.layout == TabLayout::Horizontal;
-    let sidebar_open = *s.sidebar_open;
+    let sidebar_open = s.sidebar_expanded();
     let show_tabs_stamp = top || chrome_now.narrow || !sidebar_open;
     let show_titlebar_items = top || chrome_now.narrow;
     let include_pins = top
