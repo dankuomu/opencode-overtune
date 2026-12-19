@@ -340,6 +340,14 @@ impl Feature<App> for ConnectFeature {
             };
         }
         builder.register_slot(&CONNECT).register_slot(&CATALOGS);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::session::external_agent as external;
+            builder.register_slot(&external::STATE);
+            builder.schedule(crate::tick::stage::INGEST_SESSION_PRE, "external-agent.poll", external::poll);
+            builder.register_overlay(dialog_overlay!("external-agent.dialog", OVERLAY_ID, external::dialog, external::dismiss));
+            builder.add_close("external-agent.close", external::shutdown);
+        }
         builder.add_command(
             CommandEntry::<App>::from_key(
                 "provider.connect",

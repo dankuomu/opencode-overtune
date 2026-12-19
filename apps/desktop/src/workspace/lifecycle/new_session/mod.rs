@@ -82,7 +82,7 @@ impl App {
     /// Prepares session `id`'s provisional metadata and promotes the open draft tab before
     /// registering the start in `queue.starts` and routing to it via `open_with(KeepMotion)`.
     /// Returns the draft's id, or None when no draft showed.
-    fn prepare_start(&mut self, id: &str, directory: &str) -> Option<String> {
+    pub(crate) fn prepare_start(&mut self, id: &str, directory: &str) -> Option<String> {
         let draft_route = match &*self.route {
             Route::Draft(d) => Some(d.clone()),
             _ => None,

@@ -59,6 +59,9 @@ pub trait PickerHost: ComposerHost {
     fn picker_changed(&mut self, _scope: &str) {}
     /// Whether switching agents is enabled by host settings (`general.showCustomAgents`).
     fn picker_agent_enabled(&self) -> bool { true }
+    fn external_selection(&self) -> Option<Selection> { None }
+    fn external_items(&self, _kind: Kind) -> Option<PickerItems> { None }
+    fn external_pick(&mut self, _kind: Kind, _key: &str) -> Option<bool> { None }
     fn picker_pins_draft_agent(&self) -> bool { false }
     fn picker_draft_agent(&self, requested: &str) -> String { requested.to_owned() }
     fn picker_agents(&self) -> PickerItems {
@@ -132,6 +135,7 @@ pub trait PickerHost: ComposerHost {
     }
 
     fn selection(&self) -> Selection {
+        if let Some(selected) = self.external_selection() { return selected; }
         match self.pickers().selections.get(&self.picker_scope()) {
             Some(pick) => {
                 let mut selected = pick.clone();
@@ -193,6 +197,7 @@ pub trait PickerHost: ComposerHost {
     }
 
     fn picker_items_for(&self, kind: Kind) -> PickerItems {
+        if let Some(items) = self.external_items(kind) { return items; }
         let selection = self.selection();
         let pk = self.pickers();
         match kind {
@@ -473,6 +478,7 @@ pub trait PickerHost: ComposerHost {
     }
 
     fn apply_selection_for(&mut self, kind: Kind, key: &str) -> bool {
+        if let Some(applied) = self.external_pick(kind, key) { return applied; }
         selection::apply(self, kind, key)
     }
 

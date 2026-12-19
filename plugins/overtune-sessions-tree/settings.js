@@ -12,6 +12,7 @@ module.exports = function (ctx, grouping, fork_markers, archive_children) {
         { key: "grouping", store: grouping, choices: ["projects", "tags", "both"], keywords: "Projects Tags" },
         { key: "forkMarkers", store: fork_markers, on: true, off: false, keywords: "Forks Tree" },
         { key: "archiveChildren", store: archive_children, on: true, off: false, keywords: "Archive Tree" },
+        { key: "focusButton", store: Store.Value("showFocusButton", true), on: true, off: false, keywords: "Focus Zoom" },
         { key: "slides", store: strip, on: "visible", off: "hidden", keywords: "Artifacts Slides" },
         { key: "quotas", store: rings, on: true, off: false, keywords: "Daily Usage" },
         { key: "resetIcon", store: reset_icon, choices: ["none", "reset", "clock"], keywords: "Daily Usage Timer" },

@@ -233,6 +233,8 @@ impl crate::App {
     }
 
     pub fn open_page(&mut self, id: &str, tx: &mut rune::Tx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::native(id) { crate::session::external_agent::restore(self,id,tx); return; }
         if self.queue.starts.has(id) { return; }
         if !self.transcripts.contains_key(id) { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); self.pages.cursor_recovered.remove(id); }
         rune::Tracked::untracked(&self.pages).sync_protected_tabs(rune::Tracked::version(&self.tabs), crate::servers::runtime::active(self), rune::Tracked::untracked(&self.tabs));

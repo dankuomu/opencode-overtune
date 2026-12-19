@@ -206,6 +206,8 @@ impl App {
     /// Like [`Self::stop`], carrying the frame transaction so cancelling a pending session start
     /// settles back to the draft tab cleanly.
     pub fn stop_tx(&mut self, tx: &mut rune::Tx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let crate::Route::Session { id, .. } = (*self.route).clone() && crate::session::external_agent::stop(self, &id) { return; }
         let Route::Session { id: sid, .. } = (*self.route).clone() else { return };
         if self.cancel_start(&sid, tx) {
             return;

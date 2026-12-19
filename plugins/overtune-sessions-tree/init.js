@@ -56,6 +56,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const revision = ctx.CreateSignal();
     const disclosure = ctx.CreateSignal();
     const recent_bumps = new Map();
+    const prompt_receipts = new Set();
 
     function effective_updated(session) {
         const key = session_key(session);
@@ -153,6 +154,63 @@ module.exports = plugin.defineWindow((ctx) => {
     const stopped = new Set();
     let catalog;
     let key_generation = 0;
+    let reorder = { phase: "idle" };
+    let last_positions = new Map();
+
+    function reorder_offset(motion, key) {
+        return motion ? Math.round((motion.offsets.get(key) || 0) * motion.remaining * 10) / 10 : 0;
+    }
+
+    function reorder_rows(rows, by_tag, reduced) {
+        if (by_tag || reduced || transitions.size) {
+            reorder = { phase: "idle" };
+            last_positions.clear();
+            return null;
+        }
+        const first = Math.max(0, visible_start - 6);
+        const end = Math.min(rows.length, Math.max(first + 32, Math.min(visible_end + 6, first + 96)));
+        const positions = new Map();
+        for (let i = first; i < end; i++) {
+            if (rows[i]?.session) positions.set(rows[i].anchor, i);
+        }
+        if (reorder.phase === "queued") {
+            const offsets = new Map();
+            for (const [key, index] of positions) {
+                const old = last_positions.get(key);
+                if (old == null) continue;
+                const offset = (old - index) * ROW_H + reorder_offset(reorder.previous, key);
+                if (offset) offsets.set(key, offset);
+            }
+            if (offsets.size) {
+                // Virtual rows are positioned before Rune's layout animation can see the move.
+                // Keep the new order and translate only the rows already in the viewport.
+                const motion = { phase: "moving", offsets, remaining: 1 };
+                reorder = motion;
+                task.spawn(async () => {
+                    await task.wait();
+                    let elapsed = 0;
+                    while (reorder === motion) {
+                        elapsed += await task.wait();
+                        if (reorder !== motion) return;
+                        const t = Math.min(1, elapsed / 0.18);
+                        motion.remaining = 1 - t * t * (3 - 2 * t);
+                        if (t === 1) reorder = { phase: "idle" };
+                        disclosure.Fire();
+                    }
+                });
+            } else {
+                reorder = { phase: "idle" };
+            }
+        }
+        last_positions = positions;
+        if (reorder.phase !== "moving") return null;
+        const offsets = new Map();
+        for (const [key, index] of positions) {
+            const y = reorder_offset(reorder, key);
+            if (y) offsets.set(key, { index, y });
+        }
+        return offsets;
+    }
 
     function bump_recent(key) {
         if (!key) return;
@@ -175,7 +233,18 @@ module.exports = plugin.defineWindow((ctx) => {
         const data = event_data(event);
         if (!data || !data.sessionID) return;
         const key = session_key({ serverId: event.serverId, id: data.sessionID });
-        if (bump_recent(key)) revision.Fire();
+        if (data.messageID) {
+            const receipt = JSON.stringify([key, data.messageID]);
+            if (prompt_receipts.has(receipt)) return;
+            prompt_receipts.add(receipt);
+            if (prompt_receipts.size > 512) prompt_receipts.delete(prompt_receipts.values().next().value);
+        }
+        if (bump_recent(key)) {
+            if (reorder.phase !== "queued") {
+                reorder = { phase: "queued", previous: reorder.phase === "moving" ? reorder : null };
+            }
+            revision.Fire();
+        }
     }
 
     function clear_open_marks(key) {
@@ -534,6 +603,16 @@ module.exports = plugin.defineWindow((ctx) => {
             for (const tag of [tags.untagged, ...tags.folders.Get()]) groups.set(tag.id, { tag, items: [] });
         }
         nesting.link(sessions, tree, by_tag);
+        if (!by_tag) {
+            for (const [key, rank] of recent_bumps) {
+                let root = sessions.get(key);
+                if (!root?.parent_key || root.agent) continue;
+                for (let depth = 0; root?.parent_key && depth < sessions.size; depth++) {
+                    root = sessions.get(root.parent_key);
+                }
+                if (root && !root.parent_key) root.branch_rank = Math.max(root.branch_rank ?? 0, rank);
+            }
+        }
         for (const item of sessions.values()) {
             const { session, key } = item;
             if (item.parent_key || item.agent) continue;
@@ -581,7 +660,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 item.end = rows.length;
             }
         }
-        for (const item of group.items.sort((a, b) => (b.pin_rank || 0) - (a.pin_rank || 0) || recent_first(a, b))) {
+        const rank = item => Math.max(item.rank ?? effective_updated(item.session), item.branch_rank ?? 0);
+        for (const item of group.items.sort((a, b) => (b.pin_rank || 0) - (a.pin_rank || 0) || rank(b) - rank(a))) {
             append(item, 0, 0, true);
             item.end = rows.length;
         }
@@ -940,6 +1020,10 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         }
 
+        const offsets = reorder_rows(rows, by_tag, view.reducedMotion);
+        if (offsets) {
+            for (const { index, y } of offsets.values()) versions[index] = [versions[index], y];
+        }
         viewport.Version();
         const fade_rows = 2;
         function notifications(first, last) {
@@ -1019,7 +1103,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 key: "overtune-sessions-tree:sessions", w: "full", grow: 1, minH: 0, scrollY: true, stickyHeaders: headers,
             }, [ui.virtualList({
                 key: "rows", w: "full", scrollY: false, count: rows.length + 4, estimatedRowHeight: ROW_H,
-                onVisibleRows: !waiting.length && !unread.length ? undefined : view.Handler(event => {
+                onVisibleRows: view.Handler(event => {
                     visible_start = event.first;
                     visible_end = event.last;
                     const next = notifications(visible_start, visible_end);
@@ -1033,7 +1117,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 renderRow: index => {
                     const row = rows[index];
                     if (!row) return ui.box({ h: ROW_H });
-                    return ui.col({ ...(row.header ? { fill: "bg-base" } : {}), h: row.height || ROW_H, clip: !!row.height, w: "full", exit: "none" }, [
+                    const y = offsets?.get(row.anchor)?.y;
+                    return ui.col({ ...(row.header ? { fill: "bg-base" } : {}), ...(y ? { offset: { x: 0, y } } : {}), h: row.height || ROW_H, clip: !!row.height, w: "full", exit: "none" }, [
                         ui.col({ key: row.anchor || row.key, h: ROW_H, shrink: false, w: "full", enter: LABEL_FADE, exit: "none" }, [row.render ? row.render() : session_row(row)]),
                     ]);
                 },

@@ -39,6 +39,8 @@ pub struct Half {
     pub events: RefCell<Vec<(u64, String, Option<String>, JsVal)>>,
     /// Fires a script signal, by VM: `(signal, ...args) => signal.Fire(...args)`.
     pub fire: RefCell<HashMap<u64, JsFn>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub external_agent: RefCell<Option<Rc<crate::session::external_agent::Provider>>>,
     /// Per-VM count of unsettled host async Promises (`async_method` / `tracked_async_fn`).
     pub in_flight_async: RefCell<HashMap<u64, Arc<AtomicU32>>>,
     /// Optional `ctx.BindHotState` save hook for the active VM.
@@ -157,6 +159,8 @@ impl Half {
             signal_mask: Cell::new(0),
             events: RefCell::default(),
             fire: RefCell::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            external_agent: RefCell::default(),
             in_flight_async: RefCell::default(),
             hot_save: RefCell::default(),
             hot_load: RefCell::default(),

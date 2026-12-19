@@ -452,6 +452,32 @@ pub(crate) fn run_menu(s: &mut App) {
     }
 }
 
+pub(crate) fn staged_version(s: &App) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.untracked(&UPDATER).service().and_then(|svc| {
+            match &svc.borrow().snapshot().state {
+                opencode_feature_updater::machine::View::Ready(version) => Some(version.clone()),
+                _ => None,
+            }
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        None
+    }
+}
+
+pub(crate) fn restart_staged(s: &mut App, _: &mut Tx) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if staged_version(s).is_some() && !opencode_feature_updater::is_suppressed() {
+        progress::install(s);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = s;
+}
+
 /// Staged or required update version string while an update pill is shown (`None` otherwise or on `wasm32`).
 pub(crate) fn pending_version_untracked(s: &App) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]

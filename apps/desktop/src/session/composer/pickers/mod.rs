@@ -93,9 +93,24 @@ impl PickerHost for App {
         agents::Source::current(self) == agents::Source::Builtin
     }
     fn picker_agents(&self) -> PickerItems {
-        agents::Source::current(self).items(self)
+        let items = agents::Source::current(self).items(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::local(self) {
+            let mut rows = items.to_vec();
+            crate::session::external_agent::append_agents(self, &mut rows);
+            return PickerItems::from_vec(rows);
+        }
+        items
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn external_selection(&self) -> Option<Selection> { crate::session::external_agent::selection(self) }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn external_items(&self, kind: Kind) -> Option<PickerItems> { crate::session::external_agent::items(self, kind) }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn external_pick(&mut self, kind: Kind, key: &str) -> Option<bool> { crate::session::external_agent::pick(self, kind, key) }
     fn picker_agent_enabled(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::available(self) { return true; }
         self.settings.show_agent
             || agents::Source::current(self) != agents::Source::Server
             || matches!(
@@ -104,6 +119,8 @@ impl PickerHost for App {
             )
     }
     fn picker_model_presets(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::selected(self) { return false; }
         self.settings.model_presets()
             && !self.narrow()
             && !self.composer_ext.pickers.catalog.models.is_empty()

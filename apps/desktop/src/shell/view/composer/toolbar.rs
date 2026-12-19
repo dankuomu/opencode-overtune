@@ -139,7 +139,11 @@ impl ToolbarModelMeta {
                 };
                 narrow::text_w(effort.as_ref(), UI)
             });
-            let agent = self.show_agent.then(|| crate::pickers::agent_label(&s.composer_ext.pickers.catalog.agents, &self.selected.agent));
+            let agent = self.show_agent.then(|| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(label) = crate::session::external_agent::display_name(s, &self.selected.agent) { return label; }
+                crate::pickers::agent_label(&s.composer_ext.pickers.catalog.agents, &self.selected.agent)
+            });
             let model_name = s.composer_ext.pickers.model_name(model);
             let provider = s.composer_ext.pickers.provider_label(model);
             let model_w = if self.presets {

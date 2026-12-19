@@ -294,6 +294,12 @@ impl App {
     /// Opens a session with explicit [`OpenMode`]: held-key repeats switch the visible route and
     /// timeline immediately while coalescing invisible background HTTP/RPC side effects.
     pub(crate) fn open_mode(&mut self, id: &str, mode: OpenMode, tx: &mut Tx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::native(id) {
+            crate::session::external_agent::restore(self, id, tx);
+            self.open_now_mode(id, mode, tx);
+            return;
+        }
         crate::tabs::strip_motion::cancel_user_close(
             self,
             &crate::tabs::session_uid(crate::servers::runtime::active(self), self.root_of(id)),
@@ -506,6 +512,8 @@ impl App {
             session_view::jump::settle(self, tx);
         }
         let diff = if prepare_diff_now { DiffPrefetch::AlreadyPrepared } else { DiffPrefetch::Deferred };
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::native(id) { cancel_pending_side_effects(self, tx); return; }
         match (&*self.source, mode) {
             // A session still starting has nothing to read yet (`new_session.rs`).
             (Source::Live { .. }, _) if self.queue.starts.has(id) => {

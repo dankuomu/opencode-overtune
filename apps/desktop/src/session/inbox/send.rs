@@ -45,6 +45,8 @@ impl App {
         if self.active_session_id().is_some_and(|id| self.session_family_archived(id)) {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::submit(self, matches!(mode, SubmitMode::Default | SubmitMode::InPlace), tx) { return; }
         let alternate = mode == SubmitMode::Alternate;
         if !self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() && attachments::stage_incompatible_audio(self) {
             crate::status_toast::say(self, opencode_i18n::t!("rune.send.uploading.title"), opencode_i18n::t!("rune.send.uploading.description"));
@@ -137,6 +139,8 @@ impl App {
         if self.active_session_id().is_some_and(|id| self.session_family_archived(id)) {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::submit(self, false, tx) { return; }
         let alternate = mode == SubmitMode::Alternate;
         // Held, not dropped, while the session still opens (`submit.rs`).
         if self.hold_submit(mode) { return; }

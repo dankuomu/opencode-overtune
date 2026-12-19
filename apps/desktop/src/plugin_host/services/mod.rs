@@ -138,6 +138,8 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         "Plugins" => plugins::build(ctx, vmx, obj)?,
         #[cfg(not(target_arch = "wasm32"))]
         "Process" => process::build(ctx, vmx, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
+        "ExternalAgent" => crate::session::external_agent::service(ctx, vmx, obj)?,
         "Store" | "Contracts" | "Console" => store::build(ctx, vmx, name, obj)?,
         "Diagnostics" => diag::build(ctx, vmx, obj)?,
         #[cfg(not(target_arch = "wasm32"))]

@@ -17,6 +17,8 @@
   "settings.slides": "Show slide thumbnails",
   "settings.slidesHint": "The sidebar button in Slides changes this setting too.",
   "settings.quotas": "Show model quota rings",
+  "settings.focusButton": "Show Focus button",
+  "settings.focusButtonHint": "Hide the Focus button and restore the normal layout if Focus is active.",
   "settings.quotasHint": "Show remaining limits in the session header. Daily Usage stays available when off.",
   "settings.resetIcon": "Quota reset timer",
   "settings.resetIconHint": "Show the time until the active subscription’s five-hour limit resets in the session header.",

@@ -599,6 +599,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         .after_all(&["session_state.poll", "tips.poll"]);
 
     b.schedule(stage::REACT_SHELL, "layout_state.poll", |s, now, tx| crate::layout_state::poll(s, now, tx));
+    b.schedule(stage::REACT_SHELL, "focus_mode.poll", crate::view::focus_mode::poll);
     b.schedule(stage::REACT_SHELL, "splash.poll", |s, _, tx| crate::view::splash::poll(s, tx));
     // Known/precaution: reads `tab_layout()` and `narrow` settled by `layout_state.poll` -> `narrow.poll`.
     b.schedule(stage::REACT_SHELL, "inbox_model.poll", |s, now, tx| crate::inbox_model::poll(s, now, tx))

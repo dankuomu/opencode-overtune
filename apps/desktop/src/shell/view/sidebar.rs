@@ -179,7 +179,7 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
     };
     let row_h = chrome().row_h;
     let body = contents_region(s, p, chrome().top() - row_h, peek_shown);
-    let scale = super::focus_mode::chat_scale(s);
+    let scale = super::focus_mode::sidebar_scale(s);
     let body = if open && !rail && scale != 1.0 {
         col().w_frac(scale.recip()).h_frac(scale.recip()).min_h(0.0)
             .origin(0.0, 0.0).scale(scale).child(body)

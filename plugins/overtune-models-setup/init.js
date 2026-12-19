@@ -6,6 +6,8 @@ const KEYS = [["openrouter", "OpenRouter"], ["deepseek", "DeepSeek"]];
 
 module.exports = plugin.defineWindow(ctx => {
     const { Server, Servers, Dialog, Commands, Composer, I18n } = ctx.services;
+    let external;
+    try { external = ctx.GetService("ExternalAgent"); } catch { /* Older Desktop or web. */ }
     const changed = ctx.CreateSignal();
     const t = key => I18n.T(key);
     const custom = require("./servers")(ctx, changed, t);
@@ -71,7 +73,11 @@ module.exports = plugin.defineWindow(ctx => {
 
     function subscription(view, name, integration, source) {
         const content = [brand(name)];
-        if (!source) content.push(ui.text(t("soon"), { size: 12, color: "text-weak" }));
+        if (!source) content.push(ui.button({ text: t("login"), size: "small", disabled: !Server.IsLocal() || !Server.CanWrite() || !external?.Available("overtune-antigravity-native"),
+            onPress: view.Handler(() => {
+                Dialog.Close();
+                Commands.Run("overtune-antigravity-native.connect");
+            }) }));
         else if (integration.connected) content.push(rings(source));
         else content.push(ui.button({ text: t("login"), size: "small", disabled: !integration.available || !Server.CanWrite(),
             onPress: view.Handler(() => {
@@ -79,7 +85,7 @@ module.exports = plugin.defineWindow(ctx => {
                 Commands.Run("provider.connect", integration.id);
             }) }));
         return ui.row({ ...CARD, key: name, minW: integration?.connected ? 235 : 192, minH: 40,
-            py: 6, justify: "between", opacity: source ? 1 : 0.65 }, content);
+            py: 6, justify: "between" }, content);
     }
 
     async function save_key(id, server, directory) {

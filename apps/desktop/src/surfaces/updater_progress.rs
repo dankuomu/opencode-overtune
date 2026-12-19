@@ -364,6 +364,9 @@ fn result_entry(app: &App, view: StateView) -> Option<(Entry, Option<f64>, bool)
         }
         "ready" => {
             let description = msg("toast.ready.description", "OpenCode {{version}} is ready to install").replace("{{version}}", &version);
+            if app.tab_layout() == crate::layout_state::TabLayout::Overtune {
+                return Some((Entry::new(msg("dialog.ready.title", "Update Ready"), Some(description), false), Some(status_toast::DURATION), false));
+            }
             let buttons = vec![button(msg("toast.restartNow", "Restart Now"), "toast-update-restart", true, UpdateButton::Restart), later()];
             (Entry { buttons, ..Entry::new(msg("dialog.ready.title", "Update Ready"), Some(description), true) }, None, false)
         }

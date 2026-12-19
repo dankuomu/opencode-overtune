@@ -579,6 +579,7 @@ impl App {
 
     /// Closes tab `key` (`tab_at`).
     pub fn close_tab(&mut self, key: &str, tx: &mut Tx) {
+        if crate::session::closing_native(self, key) { return; }
         let Some(i) = self.tab_at(key) else { return };
         crate::tabs::groups::remember_auto(self);
         let uid = self.tabs[i].uid();
@@ -595,6 +596,7 @@ impl App {
     /// right-to-left so successive ⇧⌘T reopens restore original positions, removes them in one
     /// pass, and navigates once to a surviving tab (or Home) if the active tab was among them.
     pub fn close_tabs_bulk(&mut self, keys: &[String], tx: &mut Tx) {
+        if keys.iter().any(|key| crate::session::closing_native(self, key)) { return; }
         if keys.is_empty() { return; }
         tx.instant();
         let removed: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();

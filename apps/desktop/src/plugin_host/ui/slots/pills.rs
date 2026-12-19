@@ -68,15 +68,24 @@ pub(crate) fn composer_pill_fresh(
 /// [`titlebar_pill`](titlebar_pill), in the titlebar or, `vertical`, the sidebar's footer.
 fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> (Vec<El>, Option<El>) {
     let inline = vertical && app.tab_layout() == crate::layout_state::TabLayout::Overtune;
+    let staged = inline.then(|| crate::updater::staged_version(app)).flatten();
     // A check for updates someone asked for and closed the toast of runs on behind a pill drawn
     // here, natively, so the `updater` plugin's VM sleeps through it; a press opens the toast.
-    let mut update = crate::updater::progress_pill(app)
+    let mut update = staged.as_ref().map(|version| {
+        // OverTune's staged update is a restart action, not the upstream Update offer
+        // (packages/gui-plugins/src/updater/renderer.tsx). It works with the plugin asleep.
+        let label = crate::updater::msg("dialog.restart", "Restart");
+        let title = crate::updater::menu_label(&crate::updater::MenuItem::Restart(version.clone()));
+        let icon = (&titlebar_pill::DOWNLOAD).into();
+        let pill = titlebar_pill::Pill { key: "updater.restart", label, title, icon, busy: false, working: false, pressed: false, popover_backed: false, popover_open: false };
+        titlebar_pill::view(app, p, vertical, pill, Some(crate::updater::restart_staged))
+    }).or_else(|| crate::updater::progress_pill(app)
         .map(|label| {
             let title = crate::updater::msg("pill.title", "Show update progress");
             let icon = (&titlebar_pill::DOWNLOAD).into();
             let pill = titlebar_pill::Pill { key: "updater.progress", label, title: Some(title), icon, busy: false, working: true, pressed: false, popover_backed: false, popover_open: false };
             titlebar_pill::view(app, p, vertical, pill, Some(crate::updater::progress_pill_pressed))
-        });
+        }));
     let progress = update.is_some();
     let mut out = Vec::new();
     if !inline {
