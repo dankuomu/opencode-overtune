@@ -3,7 +3,7 @@ const create = require("./acp");
 
 module.exports = plugin.defineWindow(ctx => {
     const host = ctx.GetService("ExternalAgent");
-    const { Process } = ctx.services;
+    const Process = ctx.GetService("Process");
     const runs = new Map();
 
     function close(token) {
@@ -14,21 +14,32 @@ module.exports = plugin.defineWindow(ctx => {
     }
 
     function start(token, command) {
-        // Process.Output is chunked; JSON-RPC is newline delimited.
         const login = command.type === "login";
-        const child = Process.Spawn({
-            program: command.program,
-            args: login ? ["acp", "--login"] : ["acp"],
-            cwd: command.directory,
-            keepStdin: !login,
-            ...(login ? { timeout: 180 } : {}),
-        });
-        const run = { child, session: null };
-        runs.set(token, run);
+        const run = { child: null, session: null };
         function emit(event) {
             if (runs.get(token) !== run) return;
             if (!host.Emit(token, JSON.stringify(event)) || event.type === "error") close(token);
         }
+        // Spawn queues the process. Write is only safe after the first ACP response.
+        let stdin = "";
+        if (!login) {
+            run.session = create(command, packet => {
+                const line = JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\n";
+                if (!run.child) stdin += line;
+                else if (!run.child.Write(line)) emit({ type: "error", reason: "connection" });
+            }, emit);
+            run.session.initialize();
+        }
+        const child = Process.Spawn({
+            program: command.program,
+            args: login ? ["acp", "--login"] : ["acp"],
+            cwd: command.directory,
+            stdin,
+            keepStdin: !login,
+            ...(login ? { timeout: 180 } : {}),
+        });
+        run.child = child;
+        runs.set(token, run);
         child.Exited.Connect(exit => {
             if (runs.get(token) !== run) return;
             runs.delete(token);
@@ -37,11 +48,7 @@ module.exports = plugin.defineWindow(ctx => {
         });
         if (login) return;
 
-        const write = packet => {
-            if (!child.Write(JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\n"))
-                emit({ type: "error", reason: "connection" });
-        };
-        run.session = create(command, write, emit);
+        // Process.Output is chunked; JSON-RPC is newline delimited.
         let buffer = "";
         child.Output.Connect((stream, text) => {
             if (stream !== "stdout" || runs.get(token) !== run) return;
@@ -56,7 +63,6 @@ module.exports = plugin.defineWindow(ctx => {
                 emit({ type: "error", reason: "protocol" });
             }
         });
-        run.session.initialize();
     }
 
     host.Register("Antigravity", "agy", "https://antigravity.google/docs/cli/", "Google", (token, input) => {
