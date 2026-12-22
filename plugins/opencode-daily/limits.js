@@ -45,7 +45,7 @@ module.exports = ctx => {
         changed.Fire();
     }
 
-    for (const event of ["integration.updated", "credential.", "config.updated"]) {
+    for (const event of ["integration.updated", "credential.", "config.updated", "plugin.updated"]) {
         Server.OnEvent(event).Connect(invalidate);
     }
 
@@ -90,7 +90,11 @@ module.exports = ctx => {
         const data = {};
         for (const source of sources) {
             try {
-                const res = await Server.RpcAsync("opencode-daily", "quotas", { source }, { server: request.server });
+                let res = await Server.RpcAsync("overtune-quotas", "quotas", { source }, { server: request.server });
+                // A server started by an older Desktop may still own the previous RPC.
+                if (res.json?.type === "rpc.unavailable" && state === request) {
+                    res = await Server.RpcAsync("opencode-daily", "quotas", { source }, { server: request.server });
+                }
                 if (state !== request) return;
                 if (res.ok) data[source] = res.json?.output?.groups || [];
             } catch (err) {

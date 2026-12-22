@@ -240,7 +240,8 @@ pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Res
     } else {
         bundled
     };
-    let mut daily_configured = configured_plugin(&layer, "opencode-daily");
+    // Legacy user-installed opencode-daily can expose only summary. Never let it mask quota hooks.
+    let mut quotas_configured = configured_plugin(&layer, "overtune-quotas");
     let mut messaging_configured = configured_plugin(&layer, "opencode-messaging");
     let files = var("OPENCODE_CONFIG").map(PathBuf::from).into_iter().chain(config_dir_with(var).into_iter().flat_map(|dir| {
         ["opencode.json", "opencode.jsonc", "config.json"].map(|name| dir.join(name))
@@ -248,7 +249,7 @@ pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Res
     for path in files {
         let Ok(raw) = std::fs::read_to_string(path) else { continue };
         let Ok(config) = serde_json::from_str(&strip_jsonc(raw.trim_start_matches('\u{feff}'))) else { continue };
-        daily_configured |= configured_plugin(&config, "opencode-daily");
+        quotas_configured |= configured_plugin(&config, "overtune-quotas");
         messaging_configured |= configured_plugin(&config, "opencode-messaging");
     }
     const CONTINUATION: &str = include_str!("../../../../assets/hypertune-continuation.mjs");
@@ -263,9 +264,9 @@ pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Res
             Ok(path) => paths.push(Value::String(path)),
             Err(err) => eprintln!("Overtune: встроенные режимы недоступны: {err}"),
         }
-        let daily = [
-            ("server.mjs", include_str!("../../../../../../server-plugins/opencode-daily/server.mjs")),
-            ("package.json", include_str!("../../../../../../server-plugins/opencode-daily/package.json")),
+        let quotas = [
+            ("server.mjs", include_str!("../../../../../../server-plugins/overtune-quotas/server.mjs")),
+            ("package.json", include_str!("../../../../../../server-plugins/overtune-quotas/package.json")),
         ];
         let messaging = [
             ("LICENSE", include_str!("../../../../../../server-plugins/opencode-messaging/LICENSE")),
@@ -279,7 +280,7 @@ pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Res
             ("package.json", include_str!("../../../../../../server-plugins/opencode-messaging/package.json")),
         ];
         for (name, configured, files) in [
-            ("opencode-daily", daily_configured, daily.as_slice()),
+            ("overtune-quotas", quotas_configured, quotas.as_slice()),
             ("opencode-messaging", messaging_configured, messaging.as_slice()),
         ] {
             if !configured {

@@ -113,8 +113,8 @@ function quotaTracker(ctx) {
   }
 }
 
-const daily = {
-  id: "opencode-daily",
+const quotaRpc = {
+  id: "overtune-quotas",
   events: {},
   methods: {
     quotas: {
@@ -130,12 +130,12 @@ const daily = {
 }
 
 export default Plugin.define({
-  id: "opencode-daily",
+  id: "overtune-quotas",
   async setup(ctx) {
     const quotas = quotaTracker(ctx)
     const http = await ctx.session.hook("http.response", quotas.http)
     const socket = await ctx.session.hook("experimental.ws.receive", quotas.socket)
-    const registration = await ctx.rpc.register(daily, {
+    const registration = await ctx.rpc.register(quotaRpc, {
       quotas: async ({ source }) => (await quotas.read(source))[source],
     })
 

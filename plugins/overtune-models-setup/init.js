@@ -32,7 +32,11 @@ module.exports = plugin.defineWindow(ctx => {
         const windows = {};
         for (const source of sources) {
             try {
-                const res = await Server.RpcAsync("opencode-daily", "quotas", { source }, { server });
+                let res = await Server.RpcAsync("overtune-quotas", "quotas", { source }, { server });
+                // A server started by an older Desktop may still own the previous RPC.
+                if (res.json?.type === "rpc.unavailable" && quotas === request) {
+                    res = await Server.RpcAsync("opencode-daily", "quotas", { source }, { server });
+                }
                 if (quotas !== request) return;
                 windows[source] = res.json?.output?.groups?.[0]?.windows || [];
             } catch {
@@ -240,6 +244,6 @@ module.exports = plugin.defineWindow(ctx => {
                 Commands.Run("provider.connect");
             }) })]) });
     ctx.AddCommand({ id: "open", title: t("title"), run: () => Dialog.Open("setup") });
-    for (const event of ["integration.updated", "credential.", "config.updated"]) Server.OnEvent(event).Connect(invalidate);
+    for (const event of ["integration.updated", "credential.", "config.updated", "plugin.updated"]) Server.OnEvent(event).Connect(invalidate);
     Server.Connected.Connect(invalidate);
 });
