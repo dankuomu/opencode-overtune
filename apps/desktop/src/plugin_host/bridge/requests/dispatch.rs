@@ -285,6 +285,9 @@ pub(super) fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, 
             #[cfg(not(target_arch = "wasm32"))]
             (None, None) if id == "external-agent.connect" && app.plugins.is_builtin_plugin(plugin) =>
                 crate::session::external_agent::connect(app, plugin, tx),
+            #[cfg(not(target_arch = "wasm32"))]
+            (None, Some(provider)) if id == "external-agent.refresh" && app.plugins.is_builtin_plugin(plugin) =>
+                crate::session::external_agent::refresh(app, &provider, tx),
             (None, Some(provider)) if id == "provider.connect"
                 && plugin.as_ref() == "overtune-models-setup"
                 && matches!(provider.as_str(), "openai" | "claude-agent" | "anthropic")

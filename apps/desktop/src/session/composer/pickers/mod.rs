@@ -120,7 +120,7 @@ impl PickerHost for App {
     }
     fn picker_model_presets(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if crate::session::external_agent::selected(self) { return false; }
+        if crate::session::external_agent::selected(self) || crate::session::external_agent::has_models(self) { return false; }
         self.settings.model_presets()
             && !self.narrow()
             && !self.composer_ext.pickers.catalog.models.is_empty()
@@ -280,6 +280,9 @@ impl PickerHost for App {
         }
     }
     fn picker_open_unpaid(&mut self, tx: &mut Tx) -> bool {
+        // The server catalog does not include local ACP subscriptions.
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::session::external_agent::has_models(self) { return false; }
         crate::connect::unpaid::open(self, tx);
         true
     }

@@ -197,17 +197,26 @@ pub trait PickerHost: ComposerHost {
     }
 
     fn picker_items_for(&self, kind: Kind) -> PickerItems {
-        if let Some(items) = self.external_items(kind) { return items; }
+        let external = self.external_items(kind);
+        if kind != Kind::Model && let Some(items) = external.as_ref() { return items.clone(); }
         let selection = self.selection();
         let pk = self.pickers();
         match kind {
-            Kind::Model => pk.cached_model_items(
-                &selection.model.provider,
-                &selection.model.id,
-                self.picker_subscriptions(),
-                crate::style::narrow(),
-                |grouped| models::model_items(pk, &selection.model.key(), grouped),
-            ),
+            Kind::Model => {
+                let regular = pk.cached_model_items(
+                    &selection.model.provider,
+                    &selection.model.id,
+                    self.picker_subscriptions(),
+                    crate::style::narrow(),
+                    |grouped| models::model_items(pk, &selection.model.key(), grouped),
+                );
+                let Some(extra) = external.filter(|rows| !rows.is_empty()) else { return regular };
+                let mut rows = regular.to_vec();
+                rows.extend(extra.iter().cloned());
+                let mut combined = PickerItems::from_vec(rows);
+                combined.1 = regular.1.clone();
+                combined
+            }
             Kind::Agent => self.picker_agents(),
             Kind::Effort => {
                 let variants = pk.catalog.models.iter().find(|m| m.id() == selection.model.id && m.provider() == selection.model.provider);

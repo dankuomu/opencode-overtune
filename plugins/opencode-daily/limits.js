@@ -7,6 +7,20 @@ module.exports = ctx => {
     const changed = ctx.CreateSignal();
     let state = { kind: "idle" };
     let version = 0;
+    const nativeId = "overtune-antigravity-native";
+    let external;
+    try { external = ctx.GetService("ExternalAgent"); } catch { /* Web or older desktop */ }
+    Server.OnEvent("external-agent.changed").Connect(() => changed.Fire());
+    let wake;
+    function native(force = false) {
+        const snapshot = external?.Snapshot?.(nativeId, force);
+        if (snapshot && !wake) wake = task.delay(60, () => {
+            wake = null;
+            changed.Fire();
+        });
+        return snapshot;
+    }
+    ctx.Disposing.Connect(() => { if (wake) task.cancel(wake); });
 
     function clear() {
         if (state.kind === "ready") task.cancel(state.timer);
@@ -108,6 +122,35 @@ module.exports = ctx => {
         return sources;
     }
 
+    function available(w) {
+        return Number.isFinite(w.left) && (!w.reset || w.reset > Date.now());
+    }
+
+    function nativeBadge(view, snapshot, active) {
+        const items = [ui.icon("overtune-models-setup:antigravity", { size: 15, color: "icon-base" })];
+        for (const group of snapshot.groups || []) {
+            const gemini = group.id === "gemini";
+            if (!gemini) items.push(ui.box({ w: 1, h: 14, fill: "border-base" }));
+            const pair = ui.row({ gap: 4, align: "center", label: group.name }, [
+                ui.icon("overtune-models-setup:" + (gemini ? "gemini" : "claude"),
+                    { size: 14, color: gemini ? "#85baff" : "#ec936e" }),
+                ...group.windows.map(w => available(w) ? ring(w, active, true) :
+                    ui.text("—", { size: 11, color: "text-weak" })),
+            ]);
+            items.push(ui.tooltip({ key: "native-" + group.id, side: "bottom" }, [pair,
+                ui.col({ w: 244, gap: 8 }, [
+                    ui.text("Antigravity · " + group.name, { size: 13, weight: "medium" }),
+                    ...group.windows.map(meter),
+                ]),
+            ]));
+        }
+        return ui.row({ key: "quota-native", h: 26, px: 6, gap: 6, radius: 6, align: "center",
+            fill: active ? "surface-hover" : "surface-1", hover: "surface-press",
+            border: "border-base", borderWidth: 0.5, role: "button", label: "Antigravity · Gemini · Claude / GPT",
+            onPress: view.Handler(() => Layout.OpenPanel("summary", { pane: "side" })),
+        }, items);
+    }
+
     function ring(w, active, labeled) {
         const circle = ui.progressCircle({ size: 16, percentage: spent(w), progress: "text-strong" });
         if (!labeled) return circle;
@@ -169,6 +212,7 @@ module.exports = ctx => {
             clear();
             return null;
         }
+        const snapshot = native();
         if (!enabled.Get()) return null;
         const picked = header ? Composer.Model() : null;
         const model = picked?.modelId || props.model || "";
@@ -176,14 +220,14 @@ module.exports = ctx => {
         const directory = props.directory || Composer.Directory();
         const sources = subscriptions(server, directory, active);
         const data = read(server, directory, sources);
-        if (!data) return null;
         const buttons = [];
         for (const source of sources) {
             if (!header && source !== active) continue;
-            const windows = model_windows(data[source] || [], model);
+            const windows = model_windows(data?.[source] || [], model);
             if (!windows.length || (!header && props.width < 54 && windows.length > 1)) continue;
             buttons.push(trigger(view, source, windows, model, source === active, header, props.compact));
         }
+        if (snapshot && (header || props.width >= 160)) buttons.push(nativeBadge(view, snapshot, picked?.providerId === nativeId));
         if (!buttons.length) return null;
         return ui.row({ key: "quota-rings", gap: 4, align: "center" }, buttons);
     }
@@ -192,12 +236,12 @@ module.exports = ctx => {
     ctx.AddSlot({ id: "session-limits", at: "session.header", order: 5, render });
 
     function spent(window) {
-        return Math.round((100 - window.left) * 10) / 10;
+        return Math.round((100 - window.left) * 100) / 100;
     }
 
     function meter(window) {
         const ru = I18n.Locale().id === "ru";
-        const amount = spent(window);
+        const amount = available(window) ? spent(window) : null;
         const minutes = Math.ceil((window.reset - Date.now()) / 60000);
         const hours = Math.floor(minutes / 60);
         const time = hours >= 24
@@ -209,12 +253,12 @@ module.exports = ctx => {
         return ui.col({ grow: 1, gap: 4 }, [
             ui.row({ justify: "between", align: "center", w: "full" }, [
                 ui.text(title, { size: 11, color: "text-weak" }),
-                ui.text((ru ? "Израсходовано " : "Used ") + I18n.Number(amount) + "%", { size: 12, weight: "semibold", tabular: true, noWrap: true }),
+                ui.text(amount == null ? "—" : (ru ? "Израсходовано " : "Used ") + I18n.Number(amount) + "%", { size: 12, weight: "semibold", tabular: true, noWrap: true }),
             ]),
             ui.box({ w: "full", h: 5, radius: 3, fill: "surface-4" }, [
                 amount > 0 ? ui.box({ w: amount + "%", h: 5, radius: 3, fill: "text-strong" }) : null,
             ]),
-            ui.text((ru ? "Сброс через " : "Resets in ") + time, { size: 10, color: "text-weak" }),
+            window.reset && amount != null ? ui.text((ru ? "Сброс через " : "Resets in ") + time, { size: 10, color: "text-weak" }) : null,
         ]);
     }
 
@@ -253,6 +297,17 @@ module.exports = ctx => {
                 ]));
             }
         }
+        const snapshot = native();
+        if (snapshot) {
+            const content = [ui.text("Antigravity", { size: 13, weight: "medium" })];
+            for (const group of snapshot.groups || []) {
+                content.push(ui.text(group.name, { size: 12, color: "text-weak" }));
+                const meters = group.windows.map(meter);
+                content.push(props.width < 380 ? ui.col({ w: "full", gap: 8 }, meters)
+                    : ui.row({ w: "full", gap: 16 }, meters));
+            }
+            cards.push(ui.col({ w: "full", pad: 10, gap: 8, fill: "surface-1", radius: 10 }, content));
+        }
         const empty = state.kind === "loading" ? (ru ? "Загрузка…" : "Loading…") :
             (ru ? "Нет данных о лимитах" : "No quota data");
         return ui.col({ w: "full", gap: 8 }, [
@@ -262,5 +317,5 @@ module.exports = ctx => {
         ]);
     }
 
-    return { panel, invalidate };
+    return { panel, invalidate: () => { native(true); invalidate(); } };
 };

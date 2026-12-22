@@ -144,8 +144,11 @@ impl ToolbarModelMeta {
                 if let Some(label) = crate::session::external_agent::display_name(s, &self.selected.agent) { return label; }
                 crate::pickers::agent_label(&s.composer_ext.pickers.catalog.agents, &self.selected.agent)
             });
-            let model_name = s.composer_ext.pickers.model_name(model);
-            let provider = s.composer_ext.pickers.provider_label(model);
+            let regular = || (s.composer_ext.pickers.model_name(model), s.composer_ext.pickers.provider_label(model));
+            #[cfg(not(target_arch = "wasm32"))]
+            let (model_name, provider) = crate::session::external_agent::model_label(s, model).unwrap_or_else(regular);
+            #[cfg(target_arch = "wasm32")]
+            let (model_name, provider) = regular();
             let model_w = if self.presets {
                 session_view::pickers::presets::view::trigger_label_w(s, |w| narrow::text_w(w, UI))
             } else {

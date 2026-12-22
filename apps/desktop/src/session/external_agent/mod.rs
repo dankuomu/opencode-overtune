@@ -43,6 +43,7 @@ enum Panel {
     Connected,
     Failed,
     New(String),
+    NewModel(String, String),
     Close(String, String),
 }
 struct Run {
@@ -73,6 +74,30 @@ pub(crate) fn native(id: &str) -> bool {
 }
 pub(crate) fn available(s: &App) -> bool {
     local(s) && providers(s).next().is_some()
+}
+pub(crate) fn has_models(s: &App) -> bool {
+    local(s) && providers(s).any(|p| !p.account.borrow().models.is_empty())
+}
+
+pub(crate) fn model_label(
+    s: &App,
+    model: &opencode_kit::model::ModelRef,
+) -> Option<(String, Option<String>)> {
+    let p = provider(s, &model.provider)?;
+    let account = p.account.borrow();
+    let label = account
+        .models
+        .iter()
+        .find(|(id, _)| id == &model.id)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| {
+            if model.id.is_empty() {
+                label("Default", "По умолчанию").into()
+            } else {
+                model.id.clone()
+            }
+        });
+    Some((label, None))
 }
 pub(crate) fn append_agents(s: &App, rows: &mut Vec<crate::pickers::Item>) {
     rows.extend(
@@ -170,6 +195,56 @@ fn check(s: &mut App, tx: &mut Tx, login: bool) {
     }
     tx.wake_after(Duration::ZERO);
 }
+fn notify(s: &mut App) {
+    crate::plugin_host::server_event(s, "external-agent.changed", &std::sync::Arc::new(json!({})));
+}
+
+pub(crate) fn refresh(s: &mut App, plugin: &str, tx: &mut Tx) {
+    if !local(s) {
+        return;
+    }
+    let key = format!("status:{plugin}");
+    let state = s.kernel.slots.untracked(&STATE);
+    if state.runs.contains_key(&key) || state.runs.contains_key("") {
+        return;
+    }
+    let Some(p) = provider(s, plugin) else { return };
+    let dir = s.composer_directory();
+    if !std::path::Path::new(&dir).is_absolute() {
+        return;
+    }
+    p.account.borrow_mut().refreshed = Some(Instant::now());
+    if launch(s, plugin, key, dir, None, false) {
+        tx.wake_after(Duration::ZERO);
+    }
+}
+
+fn status(s: &mut App, id: &str, v: Value) {
+    let p = s.kernel.slots.untracked(&STATE).runs[id]
+        .worker
+        .provider
+        .clone();
+    let mut a = p.account.borrow_mut();
+    if v["type"] == "catalog" {
+        if a.models.is_empty() {
+            a.models = serde_json::from_value(v["choices"].clone()).unwrap_or_default();
+            a.current = v["current"].as_str().unwrap_or_default().to_owned();
+            drop(a);
+            notify(s);
+        }
+        return;
+    }
+    if v["type"] == "disconnected" {
+        *a = transport::Account::default();
+    } else {
+        a.usage = v["groups"].clone();
+    }
+    a.refreshed = Some(Instant::now());
+    drop(a);
+    close(s, id);
+    notify(s);
+}
+
 pub(crate) fn shutdown(s: &mut App) {
     let ids: Vec<_> = s
         .kernel
@@ -284,6 +359,19 @@ pub(crate) fn submit(s: &mut App, plain: bool, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    if existing.is_none() {
+        let selected = s.selection().model;
+        if selected.provider == plugin && !selected.id.is_empty() {
+            s.kernel
+                .slots
+                .get_mut(&STATE)
+                .runs
+                .get_mut(&id)
+                .unwrap()
+                .machine
+                .phase = Phase::Opening(Some(selected.id));
+        }
+    }
     let message = opencode_kit::client::message_id();
     let reply = opencode_kit::client::message_id();
     if existing.is_none() {
@@ -379,7 +467,16 @@ fn dispatch(s: &mut App, id: &str, event: Event) {
             }
         }
         Effect::Ready => {
+            let p = run.worker.provider.clone();
+            {
+                let mut account = p.account.borrow_mut();
+                account.models.clone_from(&run.machine.models);
+                account.current.clone_from(&run.machine.model);
+            }
             if id.is_empty() {
+                close(s, &format!("status:{}", p.id));
+                p.account.borrow_mut().refreshed = None;
+                p.account.borrow_mut().usage = Value::Null;
                 let state = s.kernel.slots.get_mut(&STATE);
                 state.panel = Panel::Connected;
                 close(s, id);
@@ -388,6 +485,7 @@ fn dispatch(s: &mut App, id: &str, event: Event) {
                 s.kernel.slots.get_mut(&STATE).history.bind(id, remote);
                 prompt(s, id);
             }
+            notify(s);
         }
         Effect::Update(v) => {
             update(s, id, v);
@@ -486,11 +584,33 @@ fn end_reply(s: &mut App, id: &str, reply: &str, text: &str) {
     );
 }
 fn fail(s: &mut App, id: &str, reason: &str) {
+    if id.starts_with("status:") {
+        status(
+            s,
+            id,
+            if reason == "missing" {
+                json!({"type":"disconnected"})
+            } else {
+                Value::Null
+            },
+        );
+        return;
+    }
+    if reason == "login"
+        && let Some(run) = s.kernel.slots.untracked(&STATE).runs.get(id)
+    {
+        *run.worker.provider.account.borrow_mut() = transport::Account::default();
+        notify(s);
+    }
     let msg = match reason {
         "login" => label("Sign in via Quick Connect", "Войдите через Quick Connect"),
         "readonly" => label(
             "History only. Start a new chat.",
             "Только история. Начните новый чат.",
+        ),
+        "model" => label(
+            "Selected model unavailable. Nothing was sent.",
+            "Модель недоступна. Сообщение не отправлено.",
         ),
         "cancel" => label("Stopped", "Остановлено"),
         _ => label(
@@ -547,7 +667,14 @@ pub(crate) fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             }
             match r.worker.output.try_recv() {
                 Ok(Frame::Resolved(Some(program))) => {
-                    let cmd = json!({"type":if matches!(r.machine.phase,Phase::SigningIn){"login"}else{"open"},"program":program,"directory":r.machine.directory,"session":r.machine.session});
+                    let kind = if id.starts_with("status:") {
+                        "status"
+                    } else if matches!(r.machine.phase, Phase::SigningIn) {
+                        "login"
+                    } else {
+                        "open"
+                    };
+                    let cmd = json!({"type":kind,"program":program,"directory":r.machine.directory,"session":r.machine.session});
                     if !r.worker.send(s, cmd) {
                         fail(s, &id, "connection")
                     }
@@ -561,6 +688,7 @@ pub(crate) fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     {
                         check(s, tx, false)
                     }
+                    Ok(v) if id.starts_with("status:") => status(s, &id, v),
                     Ok(v) => dispatch(s, &id, Event::Packet(v)),
                     Err(_) => fail(s, &id, "connection"),
                 },

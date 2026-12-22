@@ -9,6 +9,7 @@ module.exports = plugin.defineWindow(ctx => {
     let external;
     try { external = ctx.GetService("ExternalAgent"); } catch { /* Older Desktop or web. */ }
     const changed = ctx.CreateSignal();
+    Server.OnEvent("external-agent.changed").Connect(() => changed.Fire());
     const t = key => I18n.T(key);
     const custom = require("./servers")(ctx, changed, t);
     const editors = { openrouter: ctx.CreateEditor(""), deepseek: ctx.CreateEditor("") };
@@ -71,7 +72,36 @@ module.exports = plugin.defineWindow(ctx => {
         ]);
     }
 
+    function nativeSubscription(groups) {
+        const content = [brand("Antigravity"), ui.box({ grow: 1 })];
+        if (!groups?.length) content.push(ui.text(t("connected"), { size: 12, color: "status-success" }));
+        else {
+            content.push(ui.text(t("used"), { size: 11, color: "text-weak" }));
+            for (const group of groups) {
+                const gemini = group.id === "gemini";
+                if (!gemini) content.push(ui.box({ w: 1, h: 14, fill: "border-base" }));
+                content.push(ui.icon("overtune-models-setup:" + (gemini ? "gemini" : "claude"),
+                    { size: 14, color: gemini ? "#85baff" : "#ec936e" }));
+                for (const w of group.windows) {
+                    const period = w.minutes === 300 ? t("hours") : t("week");
+                    const valid = Number.isFinite(w.left) && (!w.reset || w.reset > Date.now());
+                    const used = valid ? Math.round((100 - w.left) * 100) / 100 : null;
+                    const hint = group.name + " · " + period + " · " + t("used") + " " +
+                        (valid ? I18n.Number(used) + "%" : "—");
+                    content.push(ui.row({ gap: 3, align: "center", label: hint, help: hint }, [
+                        valid ? ui.progressCircle({ size: 16, percentage: used, progress: "text-strong" })
+                            : ui.text("—", { size: 11, color: "text-weak" }),
+                        ui.text(period, { size: 11 }),
+                    ]));
+                }
+            }
+        }
+        return ui.row({ ...CARD, key: "Antigravity", w: "full", minH: 40, wrap: true, py: 6 }, content);
+    }
+
     function subscription(view, name, integration, source) {
+        const native = !source && external?.Snapshot?.("overtune-antigravity-native");
+        if (native) return nativeSubscription(native.groups);
         const content = [brand(name)];
         if (!source) content.push(ui.button({ text: t("login"), size: "small", disabled: !Server.IsLocal() || !Server.CanWrite() || !external?.Available("overtune-antigravity-native"),
             onPress: view.Handler(() => {
@@ -84,7 +114,7 @@ module.exports = plugin.defineWindow(ctx => {
                 Dialog.Close();
                 Commands.Run("provider.connect", integration.id);
             }) }));
-        return ui.row({ ...CARD, key: name, minW: integration?.connected ? 235 : 192, minH: 40,
+        return ui.row({ ...CARD, key: name, ...(source ? {} : { w: "full" }), minW: integration?.connected ? 235 : 192, minH: 40,
             py: 6, justify: "between" }, content);
     }
 
@@ -156,8 +186,8 @@ module.exports = plugin.defineWindow(ctx => {
             ui.row({ gap: 7, w: "full", wrap: true }, [
                 subscription(view, "OpenAI", openai, "codex"),
                 subscription(view, "Claude", claude, "claude"),
-                subscription(view, "Antigravity"),
             ]),
+            subscription(view, "Antigravity"),
             heading("keys"),
         ];
         const connected = [];

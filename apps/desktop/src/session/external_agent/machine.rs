@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 pub(super) enum Phase {
     SigningIn,
-    Opening,
+    Opening(Option<String>),
     Ready,
-    Changing,
+    Changing(String),
     Running,
     Permission(Value),
     Cancelling,
@@ -43,7 +43,7 @@ impl Machine {
             phase: if login {
                 Phase::SigningIn
             } else {
-                Phase::Opening
+                Phase::Opening(None)
             },
             models: vec![],
             model: String::new(),
@@ -65,7 +65,7 @@ impl Machine {
             Event::Model(id)
                 if matches!(self.phase, Ready) && self.models.iter().any(|m| m.0 == id) =>
             {
-                self.phase = Changing;
+                self.phase = Changing(id.clone());
                 self.deadline = Some(now + Duration::from_secs(30));
                 return Effect::Write(json!({"type":"model","model":id}));
             }
@@ -104,7 +104,7 @@ impl Machine {
             Some("ready" | "models") => {
                 let ready = packet["type"] == "ready";
                 if ready {
-                    if !matches!(self.phase, Opening | Changing) {
+                    if !matches!(self.phase, Opening(_) | Changing(_)) {
                         return Effect::None;
                     }
                     let Some(id) = packet["session"].as_str().filter(|x| !x.is_empty()) else {
@@ -114,6 +114,23 @@ impl Machine {
                         return self.fail("readonly");
                     }
                     self.session = Some(id.into());
+                    let current = packet["current"].as_str().unwrap_or_default();
+                    match &self.phase {
+                        Opening(Some(requested)) if requested != current => {
+                            if !packet["choices"]
+                                .as_array()
+                                .is_some_and(|rows| rows.iter().any(|row| row[0] == *requested))
+                            {
+                                return self.fail("model");
+                            }
+                            let model = requested.clone();
+                            self.phase = Changing(model.clone());
+                            self.deadline = Some(now + Duration::from_secs(30));
+                            return Effect::Write(json!({"type":"model","model":model}));
+                        }
+                        Changing(requested) if requested != current => return self.fail("model"),
+                        _ => {}
+                    }
                     self.phase = Ready;
                     self.deadline = None;
                 }

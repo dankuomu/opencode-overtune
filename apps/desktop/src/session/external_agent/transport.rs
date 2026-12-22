@@ -15,8 +15,17 @@ pub(crate) struct Provider {
     pub program: String,
     pub install: String,
     pub login: String,
+    pub(super) account: RefCell<Account>,
     callback: JsFn,
     channels: RefCell<HashMap<String, SyncSender<Frame>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Account {
+    pub models: Vec<(String, String)>,
+    pub current: String,
+    pub usage: Value,
+    pub refreshed: Option<std::time::Instant>,
 }
 
 pub(crate) fn service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
@@ -29,6 +38,36 @@ pub(crate) fn service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResul
         let id = arg_str(ctx, args, 0)?;
         with_app("ExternalAgent.Available", |s| {
             Ok(Val::from(super::local(s) && provider(s, &id).is_some()))
+        })
+    });
+    let reader = vmx.clone();
+    method(ctx, obj, "Snapshot", move |ctx, args| {
+        let id = arg_str(ctx, args, 0)?;
+        let force = arg_opt_bool(args, 1)?.unwrap_or(false);
+        with_app("ExternalAgent.Snapshot", |s| {
+            if !super::local(s) {
+                return Ok(Val::UNDEFINED);
+            }
+            let Some(p) = provider(s, &id) else {
+                return Ok(Val::UNDEFINED);
+            };
+            let account = p.account.borrow();
+            if account
+                .refreshed
+                .is_none_or(|t| t.elapsed().as_secs() >= if force { 15 } else { 300 })
+            {
+                cx::ask(
+                    &reader.half.id,
+                    cx::Request::RunCommand {
+                        id: "external-agent.refresh".into(),
+                        input: Some(id),
+                    },
+                );
+            }
+            if account.models.is_empty() {
+                return Ok(Val::UNDEFINED);
+            }
+            Ok(json_to_val(ctx, &json!({"groups":account.usage})))
         })
     });
     let owner = vmx.clone();
@@ -52,6 +91,7 @@ pub(crate) fn service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResul
             program,
             install,
             login: arg_str(ctx, args, 3)?,
+            account: RefCell::default(),
             callback,
             channels: RefCell::default(),
         };

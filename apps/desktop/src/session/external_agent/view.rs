@@ -10,41 +10,70 @@ use rune_kit::ButtonVariant;
 pub(crate) fn selection(s: &App) -> Option<Selection> {
     let id = s.picker_scope();
     let plugin = engine(s)?;
-    let current = s
-        .kernel
-        .slots
-        .get(&STATE)
-        .runs
-        .get(&id)
-        .map(|r| r.machine.model.as_str())
-        .filter(|v| !v.is_empty())
-        .unwrap_or(label("Default", "По умолчанию"));
+    let current = if active(s).is_some() {
+        s.kernel
+            .slots
+            .get(&STATE)
+            .runs
+            .get(&id)
+            .map(|r| r.machine.model.clone())
+            .unwrap_or_default()
+    } else {
+        s.composer_ext
+            .pickers
+            .selections
+            .get(&id)
+            .filter(|v| v.model.provider == plugin)
+            .map(|v| v.model.id.clone())
+            .unwrap_or_default()
+    };
     Some(Selection {
         agent: format!("{PREFIX}{plugin}"),
         model: opencode_kit::model::ModelRef {
             provider: plugin,
-            id: current.into(),
+            id: current,
             variant: String::new(),
         },
         effort: Effort::Chosen,
     })
 }
 pub(crate) fn items(s: &App, kind: Kind) -> Option<PickerItems> {
-    if matches!(kind, Kind::Agent | Kind::Project) || !selected(s) {
+    if matches!(kind, Kind::Agent | Kind::Project) {
         return None;
     }
-    let mut list = vec![];
-    if kind == Kind::Model
-        && let Some(run) = active(s).and_then(|id| s.kernel.slots.get(&STATE).runs.get(id))
-    {
-        for (key, name) in &run.machine.models {
-            let mut item = Item::new(format!("{}:{key}", run.worker.provider.id), name.clone());
-            item.group = run.worker.provider.id.clone();
-            item.heading = run.worker.provider.name.clone();
+    if kind != Kind::Model {
+        return selected(s).then(PickerItems::empty);
+    }
+    if !local(s) {
+        return None;
+    }
+    let pk = &s.composer_ext.pickers;
+    let query = pk.search.text.trim().to_lowercase();
+    let run = active(s).and_then(|id| s.kernel.slots.get(&STATE).runs.get(id));
+    let mut list = Vec::new();
+    for p in providers(s) {
+        if pk.provider_filter.as_ref().is_some_and(|id| id != &p.id) {
+            continue;
+        }
+        let account = p.account.borrow();
+        let models = run
+            .filter(|r| r.worker.provider.id == p.id && !r.machine.models.is_empty())
+            .map_or(&account.models, |r| &r.machine.models);
+        for (key, name) in models {
+            if !query.is_empty()
+                && !format!("{} {name} {key}", p.name)
+                    .to_lowercase()
+                    .contains(&query)
+            {
+                continue;
+            }
+            let mut item = Item::new(format!("{}:{key}", p.id), name.clone());
+            item.group = p.id.clone();
+            item.heading = p.name.clone();
             list.push(item);
         }
     }
-    Some(PickerItems::from_vec(list))
+    (!list.is_empty()).then(|| PickerItems::from_vec(list))
 }
 pub(crate) fn pick(s: &mut App, kind: Kind, key: &str) -> Option<bool> {
     if kind == Kind::Project {
@@ -71,6 +100,10 @@ pub(crate) fn pick(s: &mut App, kind: Kind, key: &str) -> Option<bool> {
         }
         let mut pick = s.selection();
         pick.agent = key.into();
+        let p = provider(s, external?)?;
+        pick.model.provider = p.id.clone();
+        pick.model.id = p.account.borrow().current.clone();
+        pick.model.variant.clear();
         s.composer_ext
             .pickers
             .selections
@@ -78,18 +111,59 @@ pub(crate) fn pick(s: &mut App, kind: Kind, key: &str) -> Option<bool> {
         s.picker_changed(&scope);
         return Some(true);
     }
-    if !selected(s) {
+    if kind != Kind::Model {
+        return selected(s).then_some(false);
+    }
+    let (plugin, model) = key.split_once(':')?;
+    let p = provider(s, plugin);
+    if let Route::Session { id, .. } = &*s.route {
+        if owner(id) == Some(plugin) {
+            let id = id.clone();
+            if !local(s) || p.is_none() {
+                return Some(false);
+            }
+            let state = s.kernel.slots.untracked(&STATE);
+            if !state.runs.get(&id).is_some_and(|r| {
+                matches!(r.machine.phase, Phase::Ready)
+                    && r.machine.models.iter().any(|(k, _)| k == model)
+            }) {
+                return Some(false);
+            }
+            dispatch(s, &id, Event::Model(model.into()));
+            return Some(true);
+        }
+        if native(id) || p.is_some() {
+            let title = p.map_or_else(|| model.to_owned(), |p| p.name.clone());
+            s.kernel.slots.get_mut(&STATE).panel = Panel::NewModel(key.into(), title);
+            return Some(true);
+        }
         return None;
     }
-    if kind == Kind::Model
-        && let Some(plugin) = engine(s)
-        && let Some(model) = key.strip_prefix(&format!("{plugin}:"))
-        && let Some(id) = active(s).map(str::to_owned)
-    {
-        dispatch(s, &id, Event::Model(model.to_owned()));
-        return Some(true);
+    if !matches!(*s.route, Route::Draft(_)) {
+        return None;
     }
-    Some(false)
+    let scope = s.picker_scope();
+    let Some(p) = p else {
+        if selected(s) {
+            s.composer_ext.pickers.selections.remove(&scope);
+        }
+        return None;
+    };
+    if !local(s) || !p.account.borrow().models.iter().any(|(k, _)| k == model) {
+        return Some(false);
+    }
+    let mut value = s.selection();
+    value.agent = format!("{PREFIX}{plugin}");
+    value.model.provider = plugin.into();
+    value.model.id = model.into();
+    value.model.variant.clear();
+    value.effort = Effort::Chosen;
+    s.composer_ext
+        .pickers
+        .selections
+        .insert(scope.clone(), value);
+    s.picker_changed(&scope);
+    Some(true)
 }
 pub(crate) fn closing(s: &mut App, key: &str) -> bool {
     if s.kernel.slots.untracked(&STATE).runs.is_empty() {
@@ -124,6 +198,7 @@ enum Action {
     Login,
     Install,
     New(String),
+    NewModel(String),
     Close(String, String),
     Reply(String, String, Value, Option<String>),
 }
@@ -150,6 +225,12 @@ fn act(s: &mut App, tx: &mut Tx, action: &Action) {
         Action::Install => {
             if let Some(p) = provider(s, &s.kernel.slots.untracked(&STATE).connecting) {
                 crate::open_in::open_external(tx, &p.install);
+            }
+        }
+        Action::NewModel(key) => {
+            s.new_session(tx);
+            if matches!(*s.route, Route::Draft(_)) {
+                s.apply_selection_for(Kind::Model, key);
             }
         }
         Action::New(agent) => {
@@ -265,6 +346,19 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
             "Подключено. Выберите агента в новом чате.",
         )
         .into(),
+        Panel::NewModel(key, title) => {
+            actions.push((
+                label("New chat", "Новый чат").into(),
+                Action::NewModel(key.clone()),
+            ));
+            format!(
+                "{} {title}?",
+                label(
+                    "Keep history here and start a new chat with",
+                    "Сохранить историю здесь и открыть новый чат с"
+                )
+            )
+        }
         Panel::New(agent) => {
             actions.push((
                 label("New chat", "Новый чат").into(),
@@ -309,11 +403,18 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         );
     let cancel_btn = cancel.clone();
     body = body.child(
-        button(opencode_i18n::t!("common.cancel"), ButtonVariant::Neutral)
-            .on_press(move |s: &mut App, tx: &mut Tx| act(s, tx, &cancel_btn))
-            .build(k)
-            .key("external-agent-cancel")
-            .autofocus(),
+        button(
+            if matches!(state.panel, Panel::Connected) {
+                label("Done", "Готово").into()
+            } else {
+                opencode_i18n::t!("common.cancel")
+            },
+            ButtonVariant::Neutral,
+        )
+        .on_press(move |s: &mut App, tx: &mut Tx| act(s, tx, &cancel_btn))
+        .build(k)
+        .key("external-agent-cancel")
+        .autofocus(),
     );
     for (i, (name, action)) in actions.into_iter().enumerate() {
         body = body.child(
