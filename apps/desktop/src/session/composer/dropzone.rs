@@ -110,6 +110,10 @@ pub fn overlay(s: &App, p: &Pal, size: (f32, f32)) -> El {
 impl App {
     /// What the selected model reads natively besides text.
     pub fn attachment_input(&self) -> AttachmentInput {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(input) = crate::session::external_agent::attachment_input(self) {
+            return input;
+        }
         let model = self.selection().model;
         let pickers = &self.composer_ext.pickers;
         if !self.live() {

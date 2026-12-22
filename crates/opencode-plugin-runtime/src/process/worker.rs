@@ -41,14 +41,70 @@ pub(super) fn start(mut job: Job) {
     if let Some(file) = log.as_ref().and_then(|l| l.handle()) {
         cmd.stderr(file);
     }
-    if let Some(base_env) = base_env {
+    // Opt-in for supervised tools that should not inherit service or provider credentials.
+    let isolated = spec
+        .env
+        .iter()
+        .any(|(k, v)| k == "OPENCODE_PROCESS_MINIMAL_ENV" && v == "1");
+    if isolated {
+        cmd.env_clear();
+        const KEEP: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TZ",
+            "SHELL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "PROGRAMFILES",
+            "PROGRAMDATA",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "ALL_PROXY",
+        ];
+        for (key, value) in std::env::vars_os() {
+            if key
+                .to_str()
+                .is_some_and(|k| KEEP.iter().any(|name| k.eq_ignore_ascii_case(name)))
+            {
+                cmd.env(key, value);
+            }
+        }
+    } else if let Some(base_env) = base_env {
         cmd.env_clear();
         for (k, v) in base_env {
             cmd.env(k, v);
         }
     }
     for (k, v) in &spec.env {
-        cmd.env(k, v);
+        if k != "OPENCODE_PROCESS_MINIMAL_ENV" {
+            cmd.env(k, v);
+        }
     }
     if !spec.cwd.is_empty() {
         cmd.current_dir(&spec.cwd);

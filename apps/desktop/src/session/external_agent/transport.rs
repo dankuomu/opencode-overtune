@@ -24,6 +24,8 @@ pub(crate) struct Provider {
 pub(super) struct Account {
     pub models: Vec<(String, String)>,
     pub current: String,
+    pub controls: Value,
+    pub blocked: bool,
     pub usage: Value,
     pub refreshed: Option<std::time::Instant>,
 }
@@ -52,9 +54,10 @@ pub(crate) fn service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResul
                 return Ok(Val::UNDEFINED);
             };
             let account = p.account.borrow();
-            if account
-                .refreshed
-                .is_none_or(|t| t.elapsed().as_secs() >= if force { 15 } else { 300 })
+            if !account.blocked
+                && account
+                    .refreshed
+                    .is_none_or(|t| t.elapsed().as_secs() >= if force { 15 } else { 300 })
             {
                 cx::ask(
                     &reader.half.id,
@@ -124,7 +127,7 @@ pub(crate) fn service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResul
         let Some(tx) = channels.get(&token) else {
             return Ok(Val::from(false));
         };
-        let ok = packet.len() <= 4 * 1024 * 1024 && tx.try_send(Frame::Event(packet)).is_ok();
+        let ok = packet.len() <= 256 * 1024 && tx.try_send(Frame::Event(packet)).is_ok();
         if !ok {
             channels.remove(&token);
         }
@@ -153,7 +156,7 @@ pub(super) struct Worker {
 impl Worker {
     pub fn new(provider: Rc<Provider>, dir: String) -> Self {
         let token = opencode_kit::client::message_id();
-        let (out, output) = mpsc::sync_channel(256);
+        let (out, output) = mpsc::sync_channel(128);
         provider
             .channels
             .borrow_mut()

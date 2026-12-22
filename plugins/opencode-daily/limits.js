@@ -12,6 +12,18 @@ module.exports = ctx => {
     try { external = ctx.GetService("ExternalAgent"); } catch { /* Web or older desktop */ }
     Server.OnEvent("external-agent.changed").Connect(() => changed.Fire());
     let wake;
+    let afterTurn;
+    let nextTurnRefresh = 0;
+    Server.OnEvent("external-agent.finished").Connect(() => {
+        if (afterTurn) return;
+        afterTurn = task.delay(Math.max(1, (nextTurnRefresh - Date.now()) / 1000), () => {
+            afterTurn = null;
+            nextTurnRefresh = Date.now() + 60000;
+            native(true);
+            changed.Fire();
+        });
+    });
+    ctx.Disposing.Connect(() => { if (afterTurn) task.cancel(afterTurn); });
     function native(force = false) {
         const snapshot = external?.Snapshot?.(nativeId, force);
         if (snapshot && !wake) wake = task.delay(60, () => {
@@ -239,7 +251,7 @@ module.exports = ctx => {
         return Math.round((100 - window.left) * 100) / 100;
     }
 
-    function meter(window) {
+    function meter(window, showMissingReset = false) {
         const ru = I18n.Locale().id === "ru";
         const amount = available(window) ? spent(window) : null;
         const minutes = Math.ceil((window.reset - Date.now()) / 60000);
@@ -258,7 +270,8 @@ module.exports = ctx => {
             ui.box({ w: "full", h: 5, radius: 3, fill: "surface-4" }, [
                 amount > 0 ? ui.box({ w: amount + "%", h: 5, radius: 3, fill: "text-strong" }) : null,
             ]),
-            window.reset && amount != null ? ui.text((ru ? "Сброс через " : "Resets in ") + time, { size: 10, color: "text-weak" }) : null,
+            window.reset && amount != null ? ui.text((ru ? "Сброс через " : "Resets in ") + time, { size: 10, color: "text-weak" }) :
+                showMissingReset === true ? ui.text(ru ? "Время сброса не указано" : "Reset time unavailable", { size: 10, color: "text-weak" }) : null,
         ]);
     }
 
@@ -299,14 +312,22 @@ module.exports = ctx => {
         }
         const snapshot = native();
         if (snapshot) {
-            const content = [ui.text("Antigravity", { size: 13, weight: "medium" })];
+            const content = [ui.row({ gap: 7, align: "center" }, [
+                ui.icon("overtune-models-setup:antigravity", { size: 17, color: "icon-base" }),
+                ui.text("Antigravity", { size: 15, weight: "semibold" }),
+            ])];
             for (const group of snapshot.groups || []) {
-                content.push(ui.text(group.name, { size: 12, color: "text-weak" }));
-                const meters = group.windows.map(meter);
-                content.push(props.width < 380 ? ui.col({ w: "full", gap: 8 }, meters)
-                    : ui.row({ w: "full", gap: 16 }, meters));
+                if (content.length > 1) content.push(ui.box({ w: "full", h: 1, fill: "border-base" }));
+                const gemini = group.id === "gemini";
+                content.push(ui.row({ gap: 6, align: "center" }, [
+                    ui.icon("overtune-models-setup:" + (gemini ? "gemini" : "claude"),
+                        { size: 14, color: gemini ? "#85baff" : "#ec936e" }),
+                    ui.text(group.name, { size: 13, weight: "medium" }),
+                ]));
+                content.push(...group.windows.map(window => meter(window, true)));
             }
-            cards.push(ui.col({ w: "full", pad: 10, gap: 8, fill: "surface-1", radius: 10 }, content));
+            cards.push(ui.col({ w: "full", pad: 14, gap: 10, fill: "surface-1", radius: 10,
+                border: "border-base", borderWidth: 1 }, content));
         }
         const empty = state.kind === "loading" ? (ru ? "Загрузка…" : "Loading…") :
             (ru ? "Нет данных о лимитах" : "No quota data");

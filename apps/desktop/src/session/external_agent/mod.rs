@@ -1,6 +1,10 @@
 mod cli;
 mod history;
 mod machine;
+mod send;
+use send::Preparation;
+pub(crate) use send::{attachment_input, submit};
+pub(crate) use view::settings_button;
 mod transport;
 mod view;
 use crate::{App, Route, Source, pickers::PickerHost};
@@ -32,6 +36,7 @@ pub(crate) struct State {
     panel: Panel,
     connecting: String,
     history: history::Store,
+    discard: rune::TextEdit,
 }
 #[derive(Default)]
 enum Panel {
@@ -42,6 +47,10 @@ enum Panel {
     Login,
     Connected,
     Failed,
+    Settings(String),
+    Resume(String),
+    Compact(String, String),
+    Elevate(String, String),
     New(String),
     NewModel(String, String),
     Close(String, String),
@@ -50,8 +59,60 @@ struct Run {
     machine: Machine,
     worker: Worker,
     turn: Option<Turn>,
+    preparation: Preparation,
+}
+// Use the same per-kind ordinals as the native session stream (status_move.rs).
+// Only answer text belongs in the local external-agent history.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Block {
+    #[default]
+    Idle,
+    Thinking,
+    Answer,
+}
+
+#[derive(Default)]
+struct Output {
+    block: Block,
+    thoughts: usize,
+    texts: usize,
+}
+type Boundary = Option<(&'static str, usize)>;
+impl Output {
+    fn step(&mut self, next: Block) -> [Boundary; 2] {
+        if self.block == next {
+            return [None, None];
+        }
+        let end = match self.block {
+            Block::Idle => None,
+            Block::Thinking => Some(("session.reasoning.ended", self.thoughts - 1)),
+            Block::Answer => Some(("session.text.ended", self.texts - 1)),
+        };
+        self.block = next;
+        let start = match next {
+            Block::Idle => None,
+            Block::Thinking => {
+                self.thoughts += 1;
+                Some(("session.reasoning.started", self.thoughts - 1))
+            }
+            Block::Answer => {
+                self.texts += 1;
+                Some(("session.text.started", self.texts - 1))
+            }
+        };
+        [end, start]
+    }
+}
+fn transition(s: &mut App, id: &str, reply: &str, events: [Boundary; 2]) {
+    for (ty, ordinal) in events.into_iter().flatten() {
+        s.apply_event(
+            ty,
+            &json!({"sessionID":id,"assistantMessageID":reply,"ordinal":ordinal}),
+        );
+    }
 }
 struct Turn {
+    output: Output,
     message: String,
     reply: String,
     answer: String,
@@ -164,6 +225,7 @@ fn launch(
             machine: Machine::new(dir, session, login),
             worker,
             turn: None,
+            preparation: Preparation::Idle,
         },
     );
     true
@@ -213,6 +275,9 @@ pub(crate) fn refresh(s: &mut App, plugin: &str, tx: &mut Tx) {
     if !std::path::Path::new(&dir).is_absolute() {
         return;
     }
+    if p.account.borrow().blocked {
+        return;
+    }
     p.account.borrow_mut().refreshed = Some(Instant::now());
     if launch(s, plugin, key, dir, None, false) {
         tx.wake_after(Duration::ZERO);
@@ -226,7 +291,8 @@ fn status(s: &mut App, id: &str, v: Value) {
         .clone();
     let mut a = p.account.borrow_mut();
     if v["type"] == "catalog" {
-        if a.models.is_empty() {
+        if a.models.is_empty() || v["refreshed"] == true {
+            a.controls = v["controls"].clone();
             a.models = serde_json::from_value(v["choices"].clone()).unwrap_or_default();
             a.current = v["current"].as_str().unwrap_or_default().to_owned();
             drop(a);
@@ -236,6 +302,7 @@ fn status(s: &mut App, id: &str, v: Value) {
     }
     if v["type"] == "disconnected" {
         *a = transport::Account::default();
+        a.blocked = true;
     } else {
         a.usage = v["groups"].clone();
     }
@@ -280,164 +347,10 @@ fn say(s: &mut App, en: &'static str, ru: &'static str) {
     crate::status_toast::say(s, label("External agent", "Внешний агент"), label(en, ru));
 }
 
-// packages/desktop/apps/desktop/src/session/inbox/send.rs: keep the
-// draft's promotion and local echo, but never enter the OpenCode outbox.
-pub(crate) fn submit(s: &mut App, plain: bool, tx: &mut Tx) -> bool {
-    let Some(plugin) = engine(s) else {
-        return false;
-    };
-    if provider(s, &plugin).is_none() {
-        say(
-            s,
-            "Agent plugin is disabled. Your draft was kept.",
-            "Плагин агента отключён. Черновик сохранён.",
-        );
-        return true;
-    }
-    if !local(s)
-        || !plain
-        || !s.mention_wire().files.is_empty()
-        || s.composer_ext.attach.any()
-        || s.kernel.slots.get(&crate::quote::QUOTE).any()
-        || s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
-        || s.has_pending_draft_blobs()
-        || !crate::session::composer::secrets::capture(s).is_empty()
-        || s.composer.text.trim_start().starts_with('/')
-    {
-        say(
-            s,
-            "Local text prompts only",
-            "Только текст в локальном проекте",
-        );
-        return true;
-    }
-    let text = s.composer.text.to_string();
-    if text.trim().is_empty() {
-        return true;
-    }
-    let dir = s.composer_directory();
-    if !std::path::Path::new(&dir).is_absolute() {
-        say(s, "Select a folder", "Выберите папку");
-        return true;
-    }
-    let existing = active(s).map(str::to_owned);
-    if existing.is_none() && s.hold_submit(crate::session::inbox::send::SubmitMode::Default) {
-        return true;
-    }
-    let id = existing
-        .clone()
-        .unwrap_or_else(|| format!("ext_{plugin}_{}", opencode_kit::client::session_id()));
-    let state = s.kernel.slots.untracked(&STATE);
-    if state.history.loading(&id) {
-        say(s, "Loading history", "Загрузка истории");
-        return true;
-    }
-    if let Some(run) = state.runs.get(&id) {
-        if run.machine.directory != dir
-            || !matches!(run.machine.phase, Phase::Ready)
-            || run.turn.is_some()
-        {
-            say(
-                s,
-                "Wait for the current operation",
-                "Дождитесь окончания операции",
-            );
-            return true;
-        }
-    } else {
-        let resume = if existing.is_some() {
-            let Some(remote) = state.history.resume(&id, &dir) else {
-                s.kernel.slots.get_mut(&STATE).panel = Panel::New(format!("{PREFIX}{plugin}"));
-                return true;
-            };
-            Some(remote)
-        } else {
-            None
-        };
-        if !launch(s, &plugin, id.clone(), dir.clone(), resume, false) {
-            say(s, "Agent unavailable", "Агент недоступен");
-            return true;
-        }
-    }
-    if existing.is_none() {
-        let selected = s.selection().model;
-        if selected.provider == plugin && !selected.id.is_empty() {
-            s.kernel
-                .slots
-                .get_mut(&STATE)
-                .runs
-                .get_mut(&id)
-                .unwrap()
-                .machine
-                .phase = Phase::Opening(Some(selected.id));
-        }
-    }
-    let message = opencode_kit::client::message_id();
-    let reply = opencode_kit::client::message_id();
-    if existing.is_none() {
-        s.prepare_start(&id, &dir);
-        s.pages.mark_exhausted(&id);
-        s.open_with(&id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
-    }
-    let now = *s.now_ms;
-    let state = s.kernel.slots.get_mut(&STATE);
-    let run = state.runs.get_mut(&id).unwrap();
-    state.history.begin(&id, &dir, &text, now);
-    run.turn = Some(Turn {
-        message: text.clone(),
-        reply: reply.clone(),
-        answer: String::new(),
-        actions: HashMap::new(),
-        checkpoint: Instant::now(),
-    });
-    let ready = matches!(run.machine.phase, Phase::Ready);
-    if let Some(i) = s.session_index(&id) {
-        s.sessions[i].updated = now;
-        if existing.is_none() {
-            s.sessions[i].title = text.chars().take(64).collect::<String>().into();
-        }
-    }
-    s.transcripts
-        .entry(id.clone())
-        .or_insert_with(|| Transcript::new(id.clone(), vec![]))
-        .messages
-        .push(Message::User {
-            id: message.clone(),
-            text: text.into(),
-        });
-    session_view::composer::land(s, &id, &message, "prompt", tx);
-    s.composer.clear();
-    // Native execution has no server-side Info or inbox to reconcile.
-    s.running.insert(id.clone());
-    // The Recent plugin listens for prompt admissions. It only needs the ID.
-    crate::plugin_host::server_event(
-        s,
-        "session.prompted",
-        &std::sync::Arc::new(json!({"sessionID":id})),
-    );
-    if let Some(i) = s.session_index(&id) {
-        s.sessions[i].busy = opencode_kit::model::OptTimestamp::some(now);
-    }
-    begin_reply(s, &id, &reply);
-    if ready {
-        prompt(s, &id)
-    }
-    tx.wake_after(Duration::ZERO);
-    true
-}
 fn begin_reply(s: &mut App, id: &str, reply: &str) {
     let plugin = owner(id).unwrap_or_default();
     let agent = name(s, plugin);
     s.apply_event("session.step.started",&json!({"sessionID":id,"assistantMessageID":reply,"agent":agent,"model":{"id":agent,"providerID":plugin}}));
-    s.apply_event(
-        "session.text.started",
-        &json!({"sessionID":id,"assistantMessageID":reply,"ordinal":0}),
-    );
-}
-fn prompt(s: &mut App, id: &str) {
-    if let Some(t) = s.kernel.slots.untracked(&STATE).runs[id].turn.as_ref() {
-        dispatch(s, id, Event::Prompt(t.message.clone()));
-    }
 }
 pub(crate) fn stop(s: &mut App, id: &str) -> bool {
     if !native(id) {
@@ -449,7 +362,7 @@ pub(crate) fn stop(s: &mut App, id: &str) -> bool {
                 dispatch(s, id, Event::Answer(p["id"].clone(), None));
                 dispatch(s, id, Event::Cancel);
             }
-            Phase::Running => dispatch(s, id, Event::Cancel),
+            Phase::Running | Phase::Quiet | Phase::Question(_) => dispatch(s, id, Event::Cancel),
             Phase::Cancelling => {}
             _ => fail(s, id, "cancel"),
         }
@@ -470,6 +383,8 @@ fn dispatch(s: &mut App, id: &str, event: Event) {
             let p = run.worker.provider.clone();
             {
                 let mut account = p.account.borrow_mut();
+                account.blocked = false;
+                account.controls.clone_from(&run.machine.controls);
                 account.models.clone_from(&run.machine.models);
                 account.current.clone_from(&run.machine.model);
             }
@@ -481,9 +396,8 @@ fn dispatch(s: &mut App, id: &str, event: Event) {
                 state.panel = Panel::Connected;
                 close(s, id);
             } else {
-                let remote = run.machine.session.clone();
-                s.kernel.slots.get_mut(&STATE).history.bind(id, remote);
-                prompt(s, id);
+                let state = s.kernel.slots.get_mut(&STATE);
+                state.history.bind(id, &state.runs[id].machine);
             }
             notify(s);
         }
@@ -497,7 +411,16 @@ fn dispatch(s: &mut App, id: &str, event: Event) {
                 t.checkpoint = Instant::now();
             }
         }
-        Effect::End(stopped) => finish(s, id, stopped.then(|| label("Stopped", "Остановлено"))),
+        Effect::End(stopped) => {
+            let state = s.kernel.slots.get_mut(&STATE);
+            state.history.bind(id, &state.runs[id].machine);
+            finish(s, id, stopped.then(|| label("Stopped", "Остановлено")));
+            crate::plugin_host::server_event(
+                s,
+                "external-agent.finished",
+                &std::sync::Arc::new(json!({})),
+            );
+        }
         Effect::Fail(msg) => fail(s, id, msg),
         Effect::None => {}
     }
@@ -514,14 +437,30 @@ fn update(s: &mut App, id: &str, v: Value) {
         return;
     };
     match v["type"].as_str() {
-        Some("text") => {
-            let Some(delta) = v["text"].as_str() else {
+        Some("text" | "reasoning") => {
+            let Some(delta) = v["text"].as_str().filter(|d| !d.is_empty()) else {
                 return;
             };
-            t.answer.push_str(delta);
-            let data =
-                json!({"sessionID":id,"assistantMessageID":t.reply,"ordinal":0,"delta":delta});
-            s.apply_event("session.text.delta", &data);
+            let thinking = v["type"] == "reasoning";
+            if thinking && t.output.block != Block::Thinking && delta.trim().is_empty() {
+                return;
+            }
+            let events = t.output.step(if thinking {
+                Block::Thinking
+            } else {
+                Block::Answer
+            });
+            let (ty, ordinal) = if thinking {
+                ("session.reasoning.delta", t.output.thoughts - 1)
+            } else {
+                t.answer.push_str(delta);
+                ("session.text.delta", t.output.texts - 1)
+            };
+            let data = json!({"sessionID":id,"assistantMessageID":t.reply,"ordinal":ordinal,"delta":delta});
+            if events[1].is_some() {
+                transition(s, id, data["assistantMessageID"].as_str().unwrap(), events);
+            }
+            s.apply_event(ty, &data);
         }
         Some("tool") => {
             let Some(key) = v["key"].as_str() else {
@@ -540,6 +479,8 @@ fn update(s: &mut App, id: &str, v: Value) {
                 call["status"] = json!(status)
             }
             let data = call.clone();
+            let events = t.output.step(Block::Idle);
+            transition(s, id, data["assistantMessageID"].as_str().unwrap(), events);
             if first {
                 s.apply_event("session.tool.input.started", &data);
                 s.apply_event("session.tool.called", &data);
@@ -567,17 +508,25 @@ fn finish(s: &mut App, id: &str, error: Option<&str>) {
         t.answer.push_str(reason)
     }
     state.history.checkpoint(id, &t, false);
-    end_reply(s, id, &t.reply, &t.answer);
+    transition(s, id, &t.reply, t.output.step(Block::Idle));
+    if let Some(reason) = error {
+        let ordinal = t.output.texts;
+        s.apply_event(
+            "session.text.started",
+            &json!({"sessionID":id,"assistantMessageID":t.reply,"ordinal":ordinal}),
+        );
+        s.apply_event(
+            "session.text.ended",
+            &json!({"sessionID":id,"assistantMessageID":t.reply,"ordinal":ordinal,"text":reason}),
+        );
+    }
+    end_reply(s, id, &t.reply);
     s.running.remove(id);
     if let Some(i) = s.session_index(id) {
         s.sessions[i].idle = opencode_kit::model::OptTimestamp::some(*s.now_ms);
     }
 }
-fn end_reply(s: &mut App, id: &str, reply: &str, text: &str) {
-    s.apply_event(
-        "session.text.ended",
-        &json!({"sessionID":id,"assistantMessageID":reply,"ordinal":0,"text":text}),
-    );
+fn end_reply(s: &mut App, id: &str, reply: &str) {
     s.apply_event(
         "session.step.ended",
         &json!({"sessionID":id,"assistantMessageID":reply,"finish":"stop"}),
@@ -596,13 +545,26 @@ fn fail(s: &mut App, id: &str, reason: &str) {
         );
         return;
     }
-    if reason == "login"
+    if matches!(reason, "login" | "forbidden")
         && let Some(run) = s.kernel.slots.untracked(&STATE).runs.get(id)
     {
-        *run.worker.provider.account.borrow_mut() = transport::Account::default();
+        let mut account = run.worker.provider.account.borrow_mut();
+        *account = transport::Account::default();
+        account.blocked = true;
+        drop(account);
         notify(s);
     }
     let msg = match reason {
+        "forbidden" => label(
+            "Access denied. Check your account.",
+            "Доступ запрещён. Проверьте аккаунт.",
+        ),
+        "quota" => label(
+            "Quota reached. See Daily Usage.",
+            "Квота исчерпана. Откройте статистику.",
+        ),
+        "protocol" => label("Invalid response from agent.", "Некорректный ответ агента."),
+        "timeout" => label("Agent timed out.", "Агент не ответил вовремя."),
         "login" => label("Sign in via Quick Connect", "Войдите через Quick Connect"),
         "readonly" => label(
             "History only. Start a new chat.",
@@ -614,10 +576,20 @@ fn fail(s: &mut App, id: &str, reason: &str) {
         ),
         "cancel" => label("Stopped", "Остановлено"),
         _ => label(
-            "Agent interrupted. Check Quick Connect.",
-            "Связь с агентом прервана. Проверьте Quick Connect.",
+            "Connection lost. Delivery unconfirmed; check before retrying.",
+            "Связь прервана. Отправка не подтверждена. Проверьте результат перед повтором.",
         ),
     };
+    let pending = s
+        .kernel
+        .slots
+        .untracked(&STATE)
+        .runs
+        .get(id)
+        .is_some_and(|r| r.turn.is_none());
+    if pending && !id.is_empty() {
+        crate::status_toast::say(s, label("External agent", "Внешний агент"), msg);
+    }
     finish(s, id, Some(msg));
     let state = s.kernel.slots.get_mut(&STATE);
     if let Some(plugin) = owner(id) {
@@ -696,6 +668,36 @@ pub(crate) fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                 _ => dispatch(s, &id, Event::Lost),
             }
             dirty = true;
+        }
+        dirty |= send::advance(s, &id, tx);
+        if let Some(r) = s.kernel.slots.untracked(&STATE).runs.get(&id) {
+            if matches!(r.machine.phase, Phase::Running)
+                && r.machine.activity.elapsed() >= Duration::from_secs(120)
+            {
+                dispatch(s, &id, Event::Quiet);
+                if active(s) == Some(&id) {
+                    say(
+                        s,
+                        "No response for two minutes. Use Stop to cancel.",
+                        "Нет ответа две минуты. Для отмены нажмите «Стоп».",
+                    );
+                }
+                dirty = true;
+                continue;
+            }
+            if matches!(r.machine.phase, Phase::Ready)
+                && matches!(r.preparation, Preparation::Idle)
+                && r.turn.is_none()
+                && (!native(&id) || r.machine.controls["restore"] == true)
+            {
+                let idle = r.machine.activity.elapsed();
+                if idle >= Duration::from_secs(900) {
+                    close(s, &id);
+                    dirty = true
+                } else {
+                    tx.wake_after(Duration::from_secs(900) - idle)
+                }
+            }
         }
     }
     if s.kernel

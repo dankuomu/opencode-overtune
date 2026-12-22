@@ -332,6 +332,10 @@ fn items_inner(
             .shrink()
             .min_w(0.0),
         ));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(settings) = crate::session::external_agent::settings_button(s, p) {
+            out.push(hidden(settings));
+        }
         if effort_shows {
             out.push(hidden(session_view::pickers::view::effort_trigger(s, p, &model.variant, fold.chevrons)));
         }

@@ -17,7 +17,12 @@ pub(crate) fn selection(s: &App) -> Option<Selection> {
             .runs
             .get(&id)
             .map(|r| r.machine.model.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                s.kernel.slots.get(&STATE).history.settings(&id)["model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into()
+            })
     } else {
         s.composer_ext
             .pickers
@@ -125,6 +130,7 @@ pub(crate) fn pick(s: &mut App, kind: Kind, key: &str) -> Option<bool> {
             let state = s.kernel.slots.untracked(&STATE);
             if !state.runs.get(&id).is_some_and(|r| {
                 matches!(r.machine.phase, Phase::Ready)
+                    && matches!(r.preparation, Preparation::Idle)
                     && r.machine.models.iter().any(|(k, _)| k == model)
             }) {
                 return Some(false);
@@ -162,6 +168,14 @@ pub(crate) fn pick(s: &mut App, kind: Kind, key: &str) -> Option<bool> {
         .pickers
         .selections
         .insert(scope.clone(), value);
+    if let Some(r) = s.kernel.slots.untracked(&STATE).runs.get(&scope)
+        && r.worker.provider.id == plugin
+        && matches!(r.machine.phase, Phase::Ready)
+        && matches!(r.preparation, Preparation::Idle)
+        && r.machine.model != model
+    {
+        dispatch(s, &scope, Event::Model(model.into()));
+    }
     s.picker_changed(&scope);
     Some(true)
 }
@@ -191,8 +205,136 @@ pub(crate) fn closing(s: &mut App, key: &str) -> bool {
     close(s, &id);
     false
 }
+pub(crate) fn settings_button(s: &App, p: &Pal) -> Option<El> {
+    let plugin = engine(s)?;
+    if !local(s) {
+        return None;
+    }
+    let key = s.picker_scope();
+    let state = s.kernel.slots.get(&STATE);
+    let run = state.runs.get(&key);
+    let provider = provider(s, &plugin)?;
+    let account = provider.account.borrow();
+    let controls = run.map_or(&account.controls, |r| &r.machine.controls);
+    let mut names = Vec::new();
+    if run.is_some_and(|r| {
+        !matches!(r.machine.phase, Phase::Ready) || !matches!(r.preparation, Preparation::Idle)
+    }) {
+        names.push("…");
+    } else if run.is_some() {
+        for k in ["effort", "mode"] {
+            let c = &controls[k];
+            if let Some(name) = c["options"]
+                .as_array()
+                .and_then(|options| options.iter().find(|o| o[0] == c["value"]))
+                .and_then(|o| o[1].as_str())
+            {
+                names.push(name)
+            }
+        }
+    }
+    let title = if names.is_empty() {
+        label("Settings", "Настройки").to_owned()
+    } else {
+        names.join(" · ")
+    };
+    let help = run.and_then(|r| r.machine.context).map_or_else(
+        || title.clone(),
+        |(used, size)| format!("{}: {used} / {size}", label("Context", "Контекст")),
+    );
+    Some(
+        button(title, ButtonVariant::Ghost)
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                send::prepare(s, tx, Preparation::Settings);
+            })
+            .build(&kit(p))
+            .key("external-settings")
+            .help(help)
+            .shrink()
+            .min_w(0.0),
+    )
+}
+pub(super) fn confirm_compact(s: &mut App) {
+    let Some(id) = active(s).map(str::to_owned) else {
+        return;
+    };
+    let st = s.kernel.slots.get_mut(&STATE);
+    if let Some(r) = st.runs.get(&id)
+        && r.machine.controls["compact"] == true
+        && matches!(r.machine.phase, Phase::Ready)
+    {
+        st.panel = Panel::Compact(id, r.worker.token.clone());
+    } else {
+        say(
+            s,
+            "Open the agent settings to check compaction support",
+            "Откройте настройки агента для проверки сжатия контекста",
+        );
+    }
+}
+fn settings(s: &App, key: &str, actions: &mut Vec<(String, Action)>) -> String {
+    let Some(r) = s.kernel.slots.get(&STATE).runs.get(key) else {
+        return label("Session closed", "Сессия закрыта").into();
+    };
+    let m = &r.machine;
+    for (k, title) in [
+        ("effort", label("Thinking", "Мышление")),
+        ("mode", label("Mode", "Режим")),
+    ] {
+        let c = &m.controls[k];
+        for option in c["options"].as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (option[0].as_str(), option[1].as_str()) else {
+                continue;
+            };
+            let mark = if c["value"] == id { "✓ " } else { "" };
+            actions.push((
+                format!("{mark}{title} · {name}"),
+                Action::Configure(key.into(), r.worker.token.clone(), k.into(), id.into()),
+            ));
+        }
+    }
+    if native(key) && m.controls["compact"] == true {
+        actions.push((
+            label("Compact context…", "Сжать контекст…").into(),
+            Action::Compact,
+        ))
+    }
+    let mut message = m
+        .models
+        .iter()
+        .find(|(id, _)| id == &m.model)
+        .map_or_else(|| m.model.clone(), |(_, name)| name.clone());
+    if let Some((used, size)) = m.context {
+        message.push_str(&format!(
+            " · {} {used} / {size}",
+            label("Context", "Контекст")
+        ))
+    }
+    message
+}
+fn valid(s: &App, key: &str, token: &str) -> bool {
+    local(s)
+        && s.picker_scope() == key
+        && s.kernel
+            .slots
+            .untracked(&STATE)
+            .runs
+            .get(key)
+            .is_some_and(|r| {
+                r.worker.token == token
+                    && matches!(r.machine.phase, Phase::Ready)
+                    && matches!(r.preparation, Preparation::Idle)
+                    && r.worker.current(s)
+            })
+}
 #[derive(Clone)]
 enum Action {
+    Resume(String),
+    Compact,
+    DoCompact(String, String),
+    Configure(String, String, String, String),
+    Elevated(String, String),
+    Form(String, String, Value, usize, Option<String>),
     Dismiss,
     Retry,
     Login,
@@ -203,6 +345,36 @@ enum Action {
     Reply(String, String, Value, Option<String>),
 }
 fn act(s: &mut App, tx: &mut Tx, action: &Action) {
+    if let Action::Form(id, token, rpc, index, choice) = action {
+        if active(s) != Some(id.as_str()) {
+            return;
+        }
+        let Some(r) = s.kernel.slots.get_mut(&STATE).runs.get_mut(id) else {
+            return;
+        };
+        let Phase::Question(form) = &mut r.machine.phase else {
+            return;
+        };
+        if r.worker.token != *token || form.rpc["id"] != *rpc || form.index != *index {
+            return;
+        }
+        if let Some(v) = choice {
+            if form.selected.contains(v) {
+                form.selected.retain(|x| x != v);
+            } else {
+                if form.field()["multiple"] != true {
+                    form.selected.clear()
+                }
+                form.selected.push(v.clone());
+            }
+        } else if let Some(data) = form.advance() {
+            dispatch(s, id, Event::Reply(rpc.clone(), data));
+        } else if form.index == *index {
+            say(s, "Check your answer", "Проверьте ответ");
+        }
+        tx.instant();
+        return;
+    }
     if let Action::Reply(id, generation, rpc, option) = action {
         if active(s) == Some(id.as_str())
             && s.kernel
@@ -212,7 +384,14 @@ fn act(s: &mut App, tx: &mut Tx, action: &Action) {
                 .get(id)
                 .is_some_and(|r| &r.worker.token == generation)
         {
-            dispatch(s, id, Event::Answer(rpc.clone(), option.clone()));
+            if matches!(
+                s.kernel.slots.untracked(&STATE).runs[id].machine.phase,
+                Phase::Question(_)
+            ) {
+                dispatch(s, id, Event::Reply(rpc.clone(), Value::Null));
+            } else {
+                dispatch(s, id, Event::Answer(rpc.clone(), option.clone()));
+            }
         }
         return;
     }
@@ -220,6 +399,23 @@ fn act(s: &mut App, tx: &mut Tx, action: &Action) {
     st.panel = Panel::Hidden;
     close(s, "");
     match action {
+        Action::Resume(id) if active(s) == Some(id.as_str()) => {
+            send::start(s, tx, Preparation::Settings)
+        }
+        Action::Compact => confirm_compact(s),
+        Action::DoCompact(id, token) if valid(s, id, token) => send::compact(s, id, tx),
+        Action::Configure(id, token, key, value) if valid(s, id, token) => {
+            if key == "mode" && value == "accept-edits" {
+                s.kernel.slots.get_mut(&STATE).panel = Panel::Elevate(id.clone(), token.clone());
+            } else {
+                dispatch(s, id, Event::Configure(key.clone(), value.clone()))
+            }
+        }
+        Action::Elevated(id, token) if valid(s, id, token) => dispatch(
+            s,
+            id,
+            Event::Configure("mode".into(), "accept-edits".into()),
+        ),
         Action::Retry => check(s, tx, false),
         Action::Login => check(s, tx, true),
         Action::Install => {
@@ -253,6 +449,9 @@ fn request(s: &App) -> Option<(&str, &Run, &Value)> {
         return None;
     }
     let r = st.runs.get(id)?;
+    if let Phase::Question(q) = &r.machine.phase {
+        return Some((id, r, &q.rpc));
+    }
     if let Phase::Permission(p) = &r.machine.phase {
         Some((id, r, p))
     } else {
@@ -267,7 +466,10 @@ pub(crate) fn dismiss(s: &mut App, tx: &mut Tx) {
 }
 pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let state = s.kernel.slots.get(&STATE);
-    let plugin = if matches!(state.panel, Panel::Hidden) {
+    let plugin = if matches!(
+        state.panel,
+        Panel::Hidden | Panel::Settings(_) | Panel::Compact(..) | Panel::Elevate(..)
+    ) {
         engine(s).unwrap_or_default()
     } else {
         state.connecting.clone()
@@ -285,6 +487,7 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     } else {
         name(s, &plugin)
     };
+    let mut input = None;
     let mut actions = vec![];
     let mut cancel = Action::Dismiss;
     let message = match &s.kernel.slots.get(&STATE).panel {
@@ -294,18 +497,119 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
             };
             let reply = |v| Action::Reply(id.into(), r.worker.token.clone(), rpc["id"].clone(), v);
             cancel = reply(None);
-            let params = rpc;
-            for option in params["options"].as_array().into_iter().flatten() {
-                if let (Some(key), Some(name)) = (option["id"].as_str(), option["name"].as_str()) {
-                    actions.push((name.to_owned(), reply(Some(key.into()))));
+            if let Phase::Question(form) = &r.machine.phase {
+                let f = form.field();
+                let action = |choice| {
+                    Action::Form(
+                        id.into(),
+                        r.worker.token.clone(),
+                        rpc["id"].clone(),
+                        form.index,
+                        choice,
+                    )
+                };
+                let choices = f["choices"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if choices.is_empty() {
+                    let key = id.to_owned();
+                    let token = r.worker.token.clone();
+                    let request = rpc["id"].clone();
+                    let index = form.index;
+                    input = Some(
+                        rune_kit::TextInput::new(&form.input)
+                            .label(label("Answer", "Ответ"))
+                            .width(None)
+                            .on_edit(move |s: &mut App| {
+                                let st = s.kernel.slots.get_mut(&STATE);
+                                if let Some(run) = st.runs.get_mut(&key)
+                                    && run.worker.token == token
+                                    && let Phase::Question(q) = &mut run.machine.phase
+                                    && q.rpc["id"] == request
+                                    && q.index == index
+                                {
+                                    return &mut q.input;
+                                }
+                                &mut st.discard
+                            })
+                            .build(&kit(p))
+                            .key(format!("external-question-{index}")),
+                    );
                 }
+                for choice in choices {
+                    let Some(value) = choice["id"].as_str() else {
+                        continue;
+                    };
+                    let mark = if form.selected.iter().any(|x| x == value) {
+                        "✓ "
+                    } else {
+                        ""
+                    };
+                    actions.push((
+                        format!("{mark}{}", choice["name"].as_str().unwrap_or(value)),
+                        action(Some(value.into())),
+                    ));
+                }
+                let count = rpc["fields"].as_array().map_or(0, Vec::len);
+                actions.push((
+                    if form.index + 1 < count {
+                        label("Next", "Далее")
+                    } else {
+                        label("Answer", "Ответить")
+                    }
+                    .into(),
+                    action(None),
+                ));
+                format!(
+                    "{}\n{}/{} · {}",
+                    rpc["title"].as_str().unwrap_or(""),
+                    form.index + 1,
+                    count,
+                    f["title"].as_str().unwrap_or("")
+                )
+            } else {
+                let params = rpc;
+                for option in params["options"].as_array().into_iter().flatten() {
+                    if let (Some(key), Some(name)) =
+                        (option["id"].as_str(), option["name"].as_str())
+                    {
+                        actions.push((name.to_owned(), reply(Some(key.into()))));
+                    }
+                }
+                format!(
+                    "{}\n{}\n{}",
+                    r.machine.directory,
+                    params["title"].as_str().unwrap_or(""),
+                    params["target"]
+                )
             }
-            format!(
-                "{}\n{}\n{}",
-                r.machine.directory,
-                params["title"].as_str().unwrap_or(""),
-                params["target"]
+        }
+        Panel::Resume(id) => {
+            actions.push((
+                label("Restore context", "Восстановить контекст").into(),
+                Action::Resume(id.clone()),
+            ));
+            label("Restore this conversation using the current CLI account? Check the account first. Your draft will not be sent.","Восстановить этот разговор через текущий аккаунт CLI? Проверьте аккаунт. Черновик не будет отправлен.").into()
+        }
+        Panel::Settings(key) => settings(s, key, &mut actions),
+        Panel::Elevate(key, token) => {
+            actions.push((
+                label("Allow edits", "Разрешить правки").into(),
+                Action::Elevated(key.clone(), token.clone()),
+            ));
+            label(
+                "This agent may edit files without asking again in this session.",
+                "В этой сессии агент сможет изменять файлы без повторного подтверждения.",
             )
+            .into()
+        }
+        Panel::Compact(key, token) => {
+            actions.push((
+                label("Compact", "Сжать").into(),
+                Action::DoCompact(key.clone(), token.clone()),
+            ));
+            label("The agent will summarize earlier turns. This may use quota. Local history stays intact.","Агент сожмёт контекст. Это может расходовать квоту. Локальная история сохранится.").into()
         }
         Panel::Checking => label("Checking connection…", "Проверяю подключение…").into(),
         Panel::Install => {
@@ -401,6 +705,9 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
                 .wrap_anywhere()
                 .w_full(),
         );
+    if let Some(field) = input {
+        body = body.child(field);
+    }
     let cancel_btn = cancel.clone();
     body = body.child(
         button(
@@ -432,7 +739,11 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     sized_modal(
         "external-agent",
         p,
-        DialogSize::Normal,
+        if matches!(state.panel, Panel::Settings(_) | Panel::Hidden) {
+            DialogSize::Large
+        } else {
+            DialogSize::Normal
+        },
         Fit::Content,
         dialog_window(cx, s.effective_zoom()),
         card,

@@ -16,6 +16,8 @@ struct Header {
     created: i64,
     updated: i64,
     remote: Option<String>,
+    #[serde(default)]
+    settings: Value,
     count: usize,
 }
 #[derive(Serialize, Deserialize)]
@@ -27,6 +29,7 @@ struct Entry {
 enum Task {
     Save(Header, Entry),
     Read(Header),
+    Metadata(Header),
 }
 enum Reply {
     Index(Vec<Header>),
@@ -89,6 +92,7 @@ fn disk(dir: &Path, rx: Receiver<Task>, out: Sender<Reply>) -> io::Result<()> {
                 save(dir, &format!("{}.{}", h.id, h.count), &t)?;
                 save(dir, &format!("{}.meta", h.id), &h)?;
             }
+            Task::Metadata(h) => save(dir, &format!("{}.meta", h.id), &h)?,
             Task::Read(h) => {
                 let mut turns = vec![];
                 for n in 1..=h.count {
@@ -117,9 +121,18 @@ impl Store {
             .remote
             .clone()
     }
-    pub(super) fn bind(&mut self, id: &str, remote: Option<String>) {
+    pub(super) fn settings(&self, id: &str) -> Value {
+        self.entries
+            .get(id)
+            .map(|h| h.settings.clone())
+            .unwrap_or_default()
+    }
+    pub(super) fn bind(&mut self, id: &str, m: &Machine) {
         if let Some(h) = self.entries.get_mut(id) {
-            h.remote = remote
+            h.remote.clone_from(&m.session);
+            h.settings = json!({"model":m.model,"effort":m.controls["effort"]["value"],"mode":m.controls["mode"]["value"],"context":m.context});
+            let header = h.clone();
+            self.send(Task::Metadata(header));
         }
     }
     pub(super) fn begin(&mut self, id: &str, dir: &str, text: &str, now: i64) {
@@ -130,6 +143,7 @@ impl Store {
             created: now,
             updated: now,
             remote: None,
+            settings: Value::Null,
             count: 0,
         });
         h.count += 1;
@@ -279,7 +293,15 @@ pub(super) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     text.push_str("\n\n")
                 }
                 text.push_str(&t.answer);
-                end_reply(s, &id, &reply, &text);
+                s.apply_event(
+                    "session.text.started",
+                    &json!({"sessionID":id,"assistantMessageID":reply,"ordinal":0}),
+                );
+                s.apply_event(
+                    "session.text.ended",
+                    &json!({"sessionID":id,"assistantMessageID":reply,"ordinal":0,"text":text}),
+                );
+                end_reply(s, &id, &reply);
             }
         }
     }

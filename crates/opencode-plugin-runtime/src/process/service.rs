@@ -321,6 +321,7 @@ fn spawn(
 ) -> JsResult<Val> {
     let spec = spec_from_contract(raw_spec, false);
     let detached = spec.detached;
+    let queued = spec.keep_stdin && spec.env.iter().any(|(k,v)| k == "OPENCODE_PROCESS_MINIMAL_ENV" && v == "1");
     let sig_fn = script_signal.val(ctx);
     let output_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
     let exited_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
@@ -399,9 +400,27 @@ fn spawn(
     let c = control.clone();
     method(ctx, h, handle_keys::KEY_RUNNING.as_str(), move |_, _| Ok(Val::bool(c.running())));
     let c = control.clone();
+    // A large protocol frame can fill the pipe. Keep cancellation available on the UI thread.
+    let writer = queued.then(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(String, bool)>(2);
+        let worker = c.clone();
+        std::thread::spawn(move || {
+            while let Ok((text, close)) = rx.recv() {
+                if !worker.write(text.as_bytes(), close) {
+                    worker.kill();
+                    break;
+                }
+                if close { break; }
+            }
+        });
+        tx
+    });
     method(ctx, h, handle_keys::KEY_WRITE.as_str(), move |ctx, args| {
         let text = arg_str(ctx, args, 0)?;
         let close = arg_opt_bool(args, 1)?.unwrap_or(false);
+        if let Some(tx) = &writer {
+            return Ok(Val::bool(text.len() <= 16 * 1024 * 1024 && tx.try_send((text, close)).is_ok()));
+        }
         Ok(Val::bool(c.write(text.as_bytes(), close)))
     });
     let c = control;
