@@ -236,6 +236,20 @@ function collect(messages, start, state, pending) {
             const nested = part.name === "execute" && Array.isArray(metadata?.toolCalls) ? metadata.toolCalls : [];
             const text = content?.filter(item => item.type === "text").map(item => item.text).join("\n") || error?.message || "";
             const item = result(part.name, text, status, metadata, `${message.id}:${part.callID}`);
+            // Core tool/plugin/cancel.ts returns one line per distinct input ID. Only quiet
+            // cancellation suppresses the notice; an already finished job still reports.
+            if (part.name === "cancel" && status === "completed" && Array.isArray(part.state.input?.ids)) {
+                item.current = false;
+                const ids = [...new Set(part.state.input.ids)];
+                const lines = text.trim().split(/\r?\n/);
+                for (const [index, id] of ids.entries()) {
+                    const key = jobID({ jobID: id });
+                    if (!launched.get(key) || deliveries.has(key)) continue;
+                    if (lines.length !== ids.length) return { stop: { type: "unidentified" } };
+                    if (lines[index] === `Cancelled ${id}.`) return { stop: { type: "stop", reason: "cancelled" } };
+                    if (lines[index] !== `${id} had already finished.`) return { stop: { type: "unidentified" } };
+                }
+            }
             for (const call of [{ tool: part.name, status, metadata }, ...nested]) {
                 if (call?.status !== "completed") continue;
                 const missing = track(call.tool, call.metadata, item);
