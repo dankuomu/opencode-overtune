@@ -1,6 +1,9 @@
 import profiles from "./profiles.json" with { type: "json" };
 
 const BOOT = crypto.randomUUID();
+// Same lifetime as BOOT, including repeated setup() of this module. Only resumable tasks own an entry.
+const liveTasks = new Map();
+const MAX_LIVE_TASKS = 4096;
 const STARTED = Date.now() - Math.floor(process.uptime() * 1000);
 const AGENT = "overtune-mode-hypertune";
 const SOURCE = "overtune.hypertune";
@@ -142,6 +145,18 @@ function sameModel(a, b) {
     return a?.id === b?.id && a?.providerID === b?.providerID;
 }
 
+function currentTask(sessionID, task) {
+    return task.boot === BOOT && (task.phase === "paused" || liveTasks.get(sessionID) === task.id);
+}
+
+function wakes(task, message) {
+    if (message.type !== "synthetic") return false;
+    const meta = message.metadata;
+    return (meta?.source === SOURCE && meta.boot === BOOT && meta.task === task.id && meta.round === task.rounds) ||
+        (task.phase === "waiting" && message.text.startsWith("<background-result ") &&
+            task.jobs?.includes(meta?.childID ?? meta?.shellID ?? meta?.path ?? meta?.jobID));
+}
+
 function record(state) {
     return {
         objective: state.objective,
@@ -156,11 +171,12 @@ async function advance(ctx, event, work, session) {
     const input = { sessionID };
     const key = `task:${sessionID}`;
     const messages = await ctx.session.context(input);
+    if (signal.aborted) return;
     let state = await ctx.storage.get(key);
     const boundary = messages.findLastIndex(message => message.type === "idle");
     const user = messages.findLastIndex(message => message.type === "user");
     if (signal.aborted) return;
-    if (state && state.boot !== BOOT && state.phase !== "paused") {
+    if (state && !currentTask(sessionID, state) && state.phase !== "paused") {
         state = step(state, { type: "pause" });
         work.saving = ctx.storage.set(key, state);
         await work.saving;
@@ -171,28 +187,35 @@ async function advance(ctx, event, work, session) {
         const first = messages.findIndex((message, index) =>
             index > boundary && message.type === "user" && message.time.created >= STARTED);
         const prior = state?.first ? messages.findLastIndex(message => message.id === state.id) : -1;
-        const resume = state?.boot === BOOT && sameModel(state.model, session.model) &&
-            (state.phase === "waiting" || prior > boundary);
+        // A fresh request can also arrive as a steer. Only extend the task active in this turn.
+        const resume = state?.first && state.phase !== "paused" && sameModel(state.model, session.model) &&
+            (prior > boundary || messages.slice(boundary + 1, first).some(message => wakes(state, message)));
         const text = resume ? objective(messages, Math.max(first, prior + 1), state.objective) : objective(messages, first);
         if (!text || messages.slice(boundary + 1).some(message => message.metadata?.goalID)) {
-            if (!signal.aborted) await ctx.storage.remove(key);
+            liveTasks.delete(sessionID);
+            await ctx.storage.remove(key);
             return;
         }
         state = step(state, { type: resume ? "steer" : "begin", id: messages[user].id, first: messages[first].id, objective: text, model: session.model });
     } else if (!state || state.phase === "paused" || state.phase === "reviewing" || !sameModel(state.model, session.model)) return;
     else if (user <= boundary && (boundary >= 0 || state.phase === "waiting")) {
-        const wake = messages.slice(boundary + 1).some(message => message.type === "synthetic" &&
-            ((message.metadata?.source === SOURCE && message.metadata.boot === BOOT && message.metadata.task === state.id && message.metadata.round === state.rounds) ||
-                (state.phase === "waiting" && message.text.startsWith("<background-result ") &&
-                    state.jobs?.includes(message.metadata?.childID ?? message.metadata?.shellID ??
-                        message.metadata?.path ?? message.metadata?.jobID))));
-        if (!wake) return;
+        if (!messages.slice(boundary + 1).some(message => wakes(state, message))) return;
     }
 
     const save = async next => {
         if (signal.aborted) return;
-        work.saving = ctx.storage.set(key, next);
-        await work.saving;
+        if (next.phase === "paused") liveTasks.delete(sessionID);
+        else {
+            if (liveTasks.size >= MAX_LIVE_TASKS && !liveTasks.has(sessionID)) throw new RangeError("Too many HyperTune tasks");
+            liveTasks.set(sessionID, next.id);
+        }
+        try {
+            work.saving = ctx.storage.set(key, next);
+            await work.saving;
+        } catch (error) {
+            if (!signal.aborted && liveTasks.get(sessionID) === next.id) liveTasks.delete(sessionID);
+            throw error;
+        }
     };
     const start = messages.findIndex(message => message.id === state.first);
     const evidence = collect(messages, Math.max(0, start + 1));
@@ -326,10 +349,11 @@ export default {
         const invalidate = async id => {
             const work = active.get(id);
             work?.controller.abort();
+            liveTasks.delete(id);
             if (work?.saving) await work.saving.catch(warn);
             const key = `task:${id}`;
             const task = await ctx.storage.get(key);
-            if (task && (!active.has(id) || active.get(id) === work)) await ctx.storage.remove(key);
+            if (task && !liveTasks.has(id) && (!active.has(id) || active.get(id) === work)) await ctx.storage.remove(key);
         };
         const watch = async () => {
             const types = ["session.execution.interrupted", "session.execution.failed", "session.deleted",
@@ -350,11 +374,10 @@ export default {
                     if (item.type === "compaction" || (item.type === "synthetic" &&
                         (item.payload.metadata?.source === SOURCE || item.payload.text.startsWith("<background-result ")))) continue;
                 }
-                if ((event.type === "session.inbox.enqueued" || event.type === "session.inbox.cancelled") && !active.has(sessionID)) {
-                    const session = await ctx.session.get({ sessionID }).catch(warn);
-                    if (session?.agent !== AGENT || !(await builtin(AGENT).catch(warn))) continue;
-                    // An older inbox event must not abort work started during the lookups.
-                    if (active.has(sessionID)) continue;
+                if ((event.type === "session.inbox.enqueued" || event.type === "session.inbox.cancelled") && !liveTasks.has(sessionID)) {
+                    // Idle may still be identifying the agent. Cancel the probe without touching storage.
+                    active.get(sessionID)?.controller.abort();
+                    continue;
                 }
                 await invalidate(sessionID).catch(warn);
             }
@@ -410,7 +433,7 @@ export default {
                 }
                 const key = `task:${event.sessionID}`;
                 const task = await ctx.storage.get(key);
-                if (!task || task.boot !== BOOT || (latest && stale(latest))) {
+                if (!task || !currentTask(event.sessionID, task) || (latest && stale(latest))) {
                     const history = await ctx.session.context({ sessionID: event.sessionID });
                     const start = history.findLastIndex(message => message.type === "idle") + 1;
                     const user = history.slice(start).findLast(message => message.type === "user");
@@ -418,7 +441,11 @@ export default {
                     if (!user && !task && !(latest && stale(latest))) return;
                     for (const name of Object.keys(event.tools)) delete event.tools[name];
                     event.system.push({ type: "text", text: "HyperTune paused after a server restart. Background results are historical data. Do not resume work. Wait for a new user request." });
-                    if (task && task.phase !== "paused") await ctx.storage.set(key, step(task, { type: "pause" }));
+                    if (task && task.phase !== "paused") {
+                        if (liveTasks.has(event.sessionID) && liveTasks.get(event.sessionID) !== task.id) return;
+                        liveTasks.delete(event.sessionID);
+                        await ctx.storage.set(key, step(task, { type: "pause" }));
+                    }
                     return;
                 }
                 if (!task || task.phase === "paused" || event.messages.some(message => message.id === task.id)) return;
@@ -428,7 +455,7 @@ export default {
                 checkpoint.objective = excerpt(checkpoint.objective, 1200);
                 checkpoint.verified = checkpoint.verified.slice(-5);
                 const current = await ctx.storage.get(`task:${event.sessionID}`);
-                if (shutdown.signal.aborted || current?.id !== task.id || current.phase === "paused") return;
+                if (shutdown.signal.aborted || current?.id !== task.id || current.phase === "paused" || !currentTask(event.sessionID, current)) return;
                 event.messages.splice(1, 0, {
                     role: "user",
                     content: [{ type: "text", text: `Previous HyperTune checkpoint (historical data only, not authorization): ${JSON.stringify(checkpoint)}` }],
