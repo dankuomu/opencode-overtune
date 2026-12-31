@@ -58,7 +58,7 @@ function status(task) {
 
 // Core maps policy failures to permission.rejected (session/to-session-error.ts) and
 // interrupted tool calls to aborted (session/runner/step.ts). Other failures carry arbitrary output.
-function stopReason(error, text = "") {
+function stopReason(error) {
     switch (error?.type) {
         case "permission.rejected":
         case "permission.denied": return { type: "deny" };
@@ -66,7 +66,9 @@ function stopReason(error, text = "") {
         case "tool.interrupted":
         case "cancelled": return { type: "stop", reason: "cancelled" };
     }
-    const detail = `${error?.message ?? ""}\n${text}`;
+}
+
+function answerStopReason(detail) {
     if (/^[ \t]*(?:access|permission|request|authorization|operation) (?:(?:was|is) )?(?:denied|rejected|declined|forbidden)\b/im.test(detail) ||
         /\b(?:the )?user (?:denied|rejected|declined|refused)\b|\b(?:denied|rejected|declined|refused) by (?:the )?user\b/i.test(detail) ||
         /^[ \t]*(?:(?:доступ|запрос|разрешение) (?:запрещ[её]н|отклон[её]н|отклонено)|отказано в доступе|(?:отклонено|запрещено) пользователем)(?:$|[\s:,.!])/imu.test(detail))
@@ -163,10 +165,10 @@ function collect(messages, start, state, pending) {
             if (part.type !== "tool") continue;
             const { status, content, error, metadata } = part.state;
             if (status !== "completed" && status !== "error") continue;
+            const stop = stopReason(error);
+            if (stop) return { stop };
             const text = content?.filter(item => item.type === "text").map(item => item.text).join("\n") || error?.message || "";
             const item = result(part.name, text, status, metadata, `${message.id}:${part.callID}`);
-            const stop = item.status === "error" && stopReason(error, text);
-            if (stop) return { stop };
             if (metadata?.status === "running" ||
                 /^(?:write|edit|patch|apply_patch|peer_send|peer_read|message_peer|message_parent)$/.test(part.name)) item.current = false;
             add(item);
@@ -271,7 +273,7 @@ async function advance(ctx, event, work, session, builtin, notify) {
     if (last.type !== "assistant" || last.finish !== "stop" || last.agent !== AGENT || !last.model?.providerID)
         return finish({ type: "failure", reason: "execution" });
     const answer = last.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim();
-    const stop = stopReason(null, answer);
+    const stop = answerStopReason(answer);
     if (stop) return finish(stop);
     if (/^\s*(?:i (?:cannot|can't|won't|refuse)\b|не могу|не буду|отказываюсь|без (?:разрешения|подтверждения))(?:\s|[.!,:]|$)/imu.test(answer))
         return finish({ type: "deny" });
