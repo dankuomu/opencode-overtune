@@ -7,6 +7,7 @@ const BOOT = crypto.randomUUID();
 // never write observation text to plugin storage or expose it via RPC.
 const liveTasks = new Map();
 const MAX_LIVE_TASKS = 4096;
+const MAX_JOBS = 128;
 const STARTED = Date.now() - Math.floor(process.uptime() * 1000);
 const AGENT = "overtune-mode-hypertune";
 const SOURCE = "overtune.hypertune";
@@ -140,6 +141,21 @@ function result(name, text, status, metadata, id) {
 
 function collect(messages, start, state, pending) {
     const results = (pending?.results ?? []).map(item => ({ ...item }));
+    // experimental.idle lists the entire session. Only trust launches from this generation,
+    // including nested calls recorded by packages/core/src/codemode/tool.ts.
+    const launched = new Set(pending?.launched ?? state.jobs);
+    const launch = job => {
+        const id = jobID(job);
+        if (id && launched.size <= MAX_JOBS) launched.add(id);
+    };
+    const track = (name, metadata) => {
+        if (!metadata) return;
+        if (name === "subagent_batch" && Array.isArray(metadata.sessionIDs)) {
+            for (const childID of metadata.sessionIDs) launch({ childID });
+        } else if (name === "subagent" || name === "subagent_message") launch({ childID: metadata.sessionID });
+        else if (name === "shell" || name === "execute" || name === "generate_image" || name === "generate_video")
+            launch(metadata);
+    };
     let dropped = 0;
     const add = item => {
         if (results.some(previous => previous.id === item.id)) return;
@@ -187,6 +203,11 @@ function collect(messages, start, state, pending) {
             if (status !== "completed" && status !== "error") continue;
             const stop = stopReason(error);
             if (stop) return { stop };
+            if (status === "completed") {
+                track(part.name, metadata);
+                if (part.name === "execute" && Array.isArray(metadata?.toolCalls))
+                    for (const call of metadata.toolCalls) if (call?.status === "completed") track(call.tool, call.metadata);
+            }
             const text = content?.filter(item => item.type === "text").map(item => item.text).join("\n") || error?.message || "";
             const item = result(part.name, text, status, metadata, `${message.id}:${part.callID}`);
             if (metadata?.status === "running" ||
@@ -194,7 +215,8 @@ function collect(messages, start, state, pending) {
             add(item);
         }
     }
-    return { results, received: [...deliveries], dropped };
+    for (const id of deliveries) launched.delete(id);
+    return { results, received: [...deliveries], dropped, launched };
 }
 
 function inputRequired(text) {
@@ -205,14 +227,16 @@ function answerOnly(text) {
     return /\b(?:plan only|only (?:explain|plan)|no edits)\b|\bdo not (?:edit|implement|change)(?: anything)?[.!;\s]*$|только (?:объясни|план|расскажи)|ничего не меняй|без (?:правок|изменений|реализации)/iu.test(text);
 }
 
-async function advance(ctx, event, work, session, builtin, notify) {
+async function advance(ctx, event, work, session, builtin, notify, queued) {
     const { signal } = work.controller;
     const { sessionID } = event;
     const input = { sessionID };
     const key = `task:${sessionID}`;
     const messages = await ctx.session.context(input);
     const last = messages.at(-1);
-    const boundary = messages.findLastIndex(message => message.type === "idle");
+    // packages/core/src/session/runner/llm.ts promotes queued users before writing idle.
+    const queue = messages.findLastIndex(m => m.type === "user" && queued.has(m.id));
+    const boundary = Math.max(messages.findLastIndex(m => m.type === "idle"), queue - 1);
     const user = messages.findLastIndex(message => message.type === "user");
     const stored = await ctx.storage.get(key);
     if (signal.aborted || !last?.id) return;
@@ -284,7 +308,8 @@ async function advance(ctx, event, work, session, builtin, notify) {
     const observed = collect(messages, since, state, pending);
     if (observed.stop) return finish(observed.stop);
     if (observed.dropped) state = step(state, { type: "overflow" }).state;
-    pending = { through: last.id, revision: state.id, results: observed.results };
+    if (observed.launched.size > MAX_JOBS) return finish({ type: "failure", reason: "execution" });
+    pending = { through: last.id, revision: state.id, results: observed.results, launched: observed.launched };
     if (event.kind === "compaction") {
         if (state.phase === "continuing" || observed.received.length)
             state = step(state, { type: "wake", received: observed.received }).state;
@@ -302,7 +327,7 @@ async function advance(ctx, event, work, session, builtin, notify) {
     if (observed.received.length || state.phase === "continuing")
         state = step(state, { type: "wake", received: observed.received }).state;
     const jobs = [...new Set(event.background.filter(job => job.sessionID === sessionID)
-        .map(jobID).filter(id => id && !state.received.includes(id)))];
+        .map(jobID).filter(id => observed.launched.has(id) && !state.received.includes(id)))];
     const { results } = observed;
     const simple = answer && start >= 0 && !state.rounds && !results.some(item => item.status === "error") &&
         !requests.some(m => m.files?.length) &&
@@ -444,6 +469,15 @@ export default {
                 rule.resource === "*" || rule.resource === resource))) event.effect = "deny";
         });
         const active = new Map();
+        const queued = new Set();
+        const delivery = (id, mode) => {
+            if (mode !== "queue") return queued.delete(id);
+            queued.add(id);
+            if (queued.size > MAX_LIVE_TASKS) queued.delete(queued.values().next().value);
+        };
+        const prompt = await ctx.session.hook("prompt", event => {
+            delivery(event.messageID, event.delivery);
+        });
         const shutdown = new AbortController();
         const warn = error => console.warn("HyperTune: проверка завершения недоступна", error?.name);
         let registration;
@@ -490,13 +524,18 @@ export default {
         const watch = async () => {
             const types = ["permission.replied", "session.execution.interrupted", "session.execution.failed", "session.deleted",
                 "session.archived", "session.revert.staged", "session.agent.selected", "session.model.selected",
-                "session.moved", "session.inbox.enqueued", "session.inbox.cancelled"];
+                "session.moved", "session.inbox.enqueued", "session.inbox.cancelled", "session.inbox.delivery.changed"];
             for await (const event of ctx.event.subscribe({ types, signal: shutdown.signal })) {
                 const { sessionID, item } = event.data;
                 if (event.type === "permission.replied" && event.data.reply !== "reject") continue;
                 if (event.type === "session.agent.selected" && event.data.previous !== AGENT && event.data.agent !== AGENT) continue;
+                if (event.type === "session.inbox.delivery.changed") {
+                    delivery(event.data.inboxID, event.data.delivery);
+                    continue;
+                }
                 if (event.type === "session.inbox.enqueued") {
-                    if (item.type === "user" && item.delivery === "steer") {
+                    if (item.type === "user") {
+                        delivery(event.data.inboxID, item.delivery);
                         active.get(sessionID)?.controller.abort("steer");
                         continue;
                     }
@@ -530,7 +569,7 @@ export default {
         const runHyperTune = async (event, work) => {
             const session = await ctx.session.get({ sessionID: event.sessionID });
             if (!eligible(session) || !(await builtin(AGENT)) || work.controller.signal.aborted) return;
-            return advance(ctx, event, work, session, builtin, notify);
+            return advance(ctx, event, work, session, builtin, notify, queued);
         };
         const handle = async event => {
             const id = event.sessionID;
@@ -613,7 +652,7 @@ export default {
             shutdown.abort();
             for (const work of active.values()) work.controller.abort();
             await Promise.all([events, registration?.dispose(), modes.dispose(), permissions.dispose(),
-                before?.dispose(), after?.dispose(), idle.dispose(), compaction.dispose(), context.dispose()]);
+                before?.dispose(), after?.dispose(), prompt.dispose(), idle.dispose(), compaction.dispose(), context.dispose()]);
         };
     },
 };
