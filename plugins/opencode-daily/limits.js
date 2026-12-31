@@ -6,6 +6,9 @@ module.exports = ctx => {
     const reset_icon = Store.Value("quotaResetIcon", "none");
     const changed = ctx.CreateSignal();
     const entries = new Map();
+    const planner = require("./planner")(ctx, changed);
+    const planKey = (server, account) => JSON.stringify([server, "codex", account, 10080]);
+    const isCli = result => result.groups.some(group => group.origin === "codex-cli");
     let version = 0;
     const nativeId = "overtune-antigravity-native";
     let external;
@@ -128,11 +131,19 @@ module.exports = ctx => {
             ? output.groups.filter(g => Array.isArray(g?.windows) && (!g.name || typeof g.name === "string"))
             : [];
         const retry = !output || output.state === "unavailable";
-        const result = groups.length ? { kind: "fresh", groups }
+        const result = groups.length ? { kind: output.state === "stale" ? "stale" : "fresh", groups,
+            at: output.account === account ? output.at : null }
             : retry && account && request.result.groups.length
                 ? { kind: "stale", groups: request.result.groups }
                 : { kind: "empty", groups: [] };
-        schedule(key, result, Date.now() + (groups.length ? 300000 : 60000));
+        const fresh = result.kind === "fresh";
+        const sync = fresh && Number.isFinite(result.at) ? Math.max(Date.now() + 60000, result.at + 300000)
+            : Date.now() + (fresh ? 300000 : 60000);
+        schedule(key, result, sync);
+        if (source === "codex" && fresh && result.at) {
+            const weekly = model_windows(groups, "").find(w => w.minutes === 10080);
+            if (weekly) planner.observe(planKey(server, account), weekly, result.at, isCli(result));
+        }
         changed.Fire();
     }
 
@@ -217,10 +228,11 @@ module.exports = ctx => {
         ]);
     }
 
-    function trigger(view, source, windows, model, active, header, compact, stale) {
+    function trigger(view, source, windows, model, active, header, compact, result, plan) {
+        const stale = result.kind === "stale";
         const name = source === "codex" ? "OpenAI" : source === "claude" ? "Claude" : "Antigravity";
         const ru = I18n.Locale().id === "ru";
-        const title = (active && model ? name + " · " + model : name) + (stale ? staleLabel() : "");
+        const title = (isCli(result) ? "OpenAI · Codex CLI" : active && model ? name + " · " + model : name) + (stale ? staleLabel() : "");
         const items = [];
         if (header || !compact) {
             const color = active ? "icon-base" : "icon-weak";
@@ -238,7 +250,7 @@ module.exports = ctx => {
                     { size: 11, w: 26, tabular: true, color: "text-weak" }));
             }
         }
-        const hint = ru ? "Открыть все лимиты" : "View all limits";
+        const hint = source === "codex" ? "Open Quota Planner" : ru ? "Открыть все лимиты" : "View all limits";
         const selected = active;
         const button = ui.row({ key: "quota-" + source, h: 26, px: 6, gap: 5, align: "center", radius: 6,
             fill: selected ? "surface-hover" : undefined,
@@ -253,6 +265,8 @@ module.exports = ctx => {
             ui.col({ w: 256, gap: 9 }, [
                 ui.text(title, { size: 13, weight: "semibold", fadeOut: true }),
                 ...windows.map(meter),
+                isCli(result) ? ui.text("Workspace not verified", { size: 11, color: "text-weak" }) : null,
+                plan,
                 ui.text(hint, { size: 11, color: "text-weak" }),
             ]),
         ]);
@@ -283,7 +297,8 @@ module.exports = ctx => {
             const result = read(server, directory, source, account);
             const windows = model_windows(result.groups, model);
             if (toolbar && props.width < 54 && windows.length > 1) continue;
-            buttons.push(trigger(view, source, windows, model, source === active, header, toolbar || props.compact, result.kind === "stale"));
+            const plan = source === "codex" ? planner.summary(planKey(server, account), result) : null;
+            buttons.push(trigger(view, source, windows, model, source === active, header, toolbar || props.compact, result, plan));
         }
         if (snapshot && !toolbar) buttons.push(nativeBadge(view, snapshot, active === "antigravity"));
         if (!buttons.length) return null;
@@ -351,9 +366,11 @@ module.exports = ctx => {
         const sources = subscriptions(server, directory, active, snapshot);
         const ru = I18n.Locale().id === "ru";
         const cards = [];
+        let plan;
         for (const [source, account] of sources) {
             const result = read(server, directory, source, account);
-            const name = source === "codex" ? "OpenAI" : source === "claude" ? "Claude" : "Antigravity";
+            if (source === "codex") plan = planner.panel(planKey(server, account), result, isCli(result));
+            const name = source === "codex" ? (isCli(result) ? "OpenAI · Codex CLI" : "OpenAI") : source === "claude" ? "Claude" : "Antigravity";
             const before = cards.length;
             for (const group of result.groups) {
                 const windows = group.windows.filter(w => w.reset > Date.now() && Number.isFinite(w.left));
@@ -394,6 +411,7 @@ module.exports = ctx => {
             ui.text(ru ? "Лимиты подписок" : "Subscription limits", { size: 13, weight: "semibold" }),
             ...cards,
             cards.length ? null : ui.text(empty, { size: 11, color: "text-weak" }),
+            plan,
         ]);
     }
 

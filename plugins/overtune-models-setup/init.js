@@ -29,7 +29,7 @@ module.exports = plugin.defineWindow(ctx => {
     async function refresh(server, sources) {
         const request = { kind: "loading", server, sources };
         quotas = request;
-        const windows = {};
+        const groups = {};
         for (const source of sources) {
             try {
                 let res = await Server.RpcAsync("overtune-quotas", "quotas", { source }, { server });
@@ -38,29 +38,31 @@ module.exports = plugin.defineWindow(ctx => {
                     res = await Server.RpcAsync("opencode-daily", "quotas", { source }, { server });
                 }
                 if (quotas !== request) return;
-                windows[source] = res.json?.output?.groups?.[0]?.windows || [];
+                const output = res.json?.output;
+                groups[source] = output?.state === "stale" ? null : output?.groups?.[0];
             } catch {
-                windows[source] = [];
+                groups[source] = null;
             }
         }
         if (quotas !== request) return;
-        quotas = { kind: "ready", server, sources, windows, timer: task.delay(60, invalidate) };
+        quotas = { kind: "ready", server, sources, groups, timer: task.delay(60, invalidate) };
         changed.Fire();
     }
 
     function rings(source) {
-        const data = quotas.kind === "ready" ? quotas.windows[source] : null;
+        const data = quotas.kind === "ready" ? quotas.groups[source] : null;
         const now = Date.now();
-        const windows = (data || []).filter(item => item.reset > now && Number.isFinite(item.left))
+        const windows = (data?.windows || []).filter(item => item.reset > now && Number.isFinite(item.left))
             .sort((a, b) => a.minutes - b.minutes);
         if (!windows.length) return ui.text(t("connected"), { size: 12, color: "text-weak" });
         return ui.row({ gap: 5, align: "center", wrap: true }, [
-            ui.text(t("used"), { size: 11, color: "text-weak" }),
+            ui.text(data.origin === "codex-cli" ? "Codex CLI" : t("used"), { size: 11, color: "text-weak" }),
             ...windows.map(({ minutes, left }) => {
                 const used = Math.round((100 - left) * 10) / 10;
                 const period = minutes === 300 ? t("hours") : minutes === 10080 ? t("week") :
                     minutes >= 40320 ? t("month") : I18n.Number(minutes) + " min";
-                const hint = period + " · " + t("used") + " " + I18n.Number(used) + "%";
+                const hint = period + " · " + t("used") + " " + I18n.Number(used) + "%"
+                    + (data.origin === "codex-cli" ? " · Workspace not verified" : "");
                 return ui.row({ gap: 3, align: "center", label: hint, help: hint }, [
                     ui.progressCircle({ size: 16, percentage: used, progress: "text-strong" }),
                     ui.text(period, { size: 11 }),
