@@ -199,60 +199,70 @@ module.exports = (ctx, changed) => {
 
     function chart(w, m) {
         const days = m.days;
-        const scale = 48 / Math.max(1, ...days.map(d => Math.max(d.target, d.used || 0)));
-        const index = selected?.at === w.reset ? selected.index : w.index;
-        const chosen = days[index];
-        return ui.col({ w: "full", gap: 8 }, [
-            ui.row(row, [title("Your week"), note("Blue: used · Line: target")]),
-            ui.row({ w: "full", gap: 2 }, days.map((d, i) => {
-                const label = d.name + " · Target " + pct(d.target) + " · Used " + pct(d.used);
-                return ui.col({ key: "plan-day-" + i, grow: 1, w: 0, minW: 0, gap: 4, py: 5, align: "center",
-                    fill: i === index ? "surface-3" : undefined, radius: 5, hover: "surface-hover", role: "button", label,
-                    onPress: () => { selected = { at: w.reset, index: i }; changed.Fire(); } }, [
-                    ui.text(pct(d.used), { size: 10, tabular: true, noWrap: true }),
-                    ui.box({ w: 18, h: 52 }, [
+        const scale = 34 / Math.max(1, ...days.map(d => Math.max(d.target, d.used || 0)));
+        const index = selected?.at === w.reset ? selected.index : null;
+        const details = (d, i) => d.name + " · Target " + pct(d.target) + (i > w.index ? " · Upcoming" :
+            " · Used " + pct(d.used) + (d.partial ? " (partial)" : ""));
+        return ui.col({ w: "full", gap: 4 }, [
+            ui.row(row, [
+                ui.row({ key: "plan-collapse", role: "button", hover: "surface-hover", radius: 4, gap: 5,
+                    label: collapsed ? "Show weekly plan" : "Hide weekly plan",
+                    onPress: () => { collapsed = !collapsed; changed.Fire(); } },
+                    [title("Your week"), note(collapsed ? "▸" : "▾")]),
+                collapsed ? null : ui.row({ gap: 5, align: "center" }, [
+                    ui.box({ w: 8, h: 8, radius: 2, fill: "text-interactive" }), note("Used"),
+                    ui.box({ w: 12, h: 2, ml: 5, fill: "text-strong" }), note("Target"),
+                ]),
+            ]),
+            collapsed ? null : ui.row({ w: "full", gap: 2 }, days.map((d, i) => {
+                const label = details(d, i);
+                return ui.col({ key: "plan-day-" + i, grow: 1, w: 0, minW: 0, gap: 3, py: 3, align: "center",
+                    fill: i === (index ?? w.index) ? "surface-3" : undefined, radius: 5, hover: "surface-hover",
+                    role: "button", label, help: label,
+                    onPress: () => { selected = i === index ? null : { at: w.reset, index: i }; changed.Fire(); } }, [
+                    ui.box({ w: 18, h: 36 }, [
                         ui.box({ pin: { left: 1, bottom: 0 }, w: 16, h: d.target * scale, fill: "surface-4", radius: 2 }),
                         d.used > 0 ? ui.box({ pin: { left: 1, bottom: 0 }, w: 16, h: d.used * scale, fill: "text-interactive", radius: 2 }) : null,
                         ui.box({ pin: { left: 0, bottom: d.target * scale }, w: 18, h: 2, fill: "text-strong" }),
+                        i <= w.index && d.used == null ? ui.text("—", { size: 10, pin: { bottom: 1, left: 4 }, color: "text-weak" }) : null,
                     ]),
                     ui.text(d.name, { size: 11, color: i === w.index ? "text-interactive" : "text-weak" }),
                 ]);
             })),
-            note(chosen.name + " · Target " + pct(chosen.target) + (index > w.index ? " · Upcoming" :
-                " · Used " + pct(chosen.used) + (chosen.partial ? " (partial)" : ""))),
-            note("Daily targets restart at " + I18n.Date(w.reset - (7 - w.index) * day, "time") + " local time."),
+            !collapsed && index != null ? note(details(days[index], index)) : null,
         ]);
     }
 
     function overview(w, plan) {
         const m = metrics(w, plan);
         const slot = w.slots[w.index];
-        const reserve = plan.reserve > 0 && m.remaining <= plan.reserve;
-        const danger = reserve || m.left < 0 || m.risk;
-        const metric = (label, value, color) => ui.col({ gap: 2, grow: 1 }, [
-            note(label), ui.text(pct(value), { size: 20, weight: "semibold", color, tabular: true }),
+        const warning = plan.reserve > 0 && m.remaining <= plan.reserve ? "Using reserve" :
+            m.risk ? "At risk" : m.left < 0 ? "Over target" : null;
+        const metric = (label, value, help, color) => ui.col({ gap: 1, grow: 1, help }, [
+            note(label), ui.text(pct(value), { size: 19, weight: "semibold", color, tabular: true }),
         ]);
-        const status = reserve ? "Using reserve" : m.used == null ? "Collecting data" : m.left < 0 ? "Over target" :
-            m.risk ? "At risk" : m.left === 0 ? "Target reached" : "On track";
-        return ui.col({ w: "full", gap: 9 }, [
-            ui.row(row, [title("Today’s plan"), ui.text(status, { size: 11, color: danger ? "status-warning" :
-                m.used == null ? "text-weak" : "status-success" })]),
-            ui.row(row, [metric("Your target", m.target), metric(slot.partial ? "Tracked today" : "Used today", m.used),
-                metric(m.left < 0 ? "Over target" : "Left in plan", m.used == null && m.allowance > 0 ? null : Math.abs(m.left),
-                    danger ? "status-warning" : "text-interactive")]),
-            ui.row(row, [note("% of weekly quota"), note("Your reserve: " + pct(plan.reserve))]),
-            Math.abs(m.allowance - m.target) > 0.01 ? note("After prior usage and rollover: " + pct(m.allowance) + " available at the start of tracking.") : null,
-            slot.partial ? note("Partial day · tracking from " + I18n.Date(slot.from, "time") + ".") : null,
-            divider(),
-            m.rate == null ? note("Forecast needs at least one hour of readings.") : ui.col({ w: "full", gap: 4 }, [
-                ui.row(row, [note("Pace over " + duration(m.elapsed)), title(pct(m.rate) + " / day")]),
-                ui.row(row, [note("Sustainable until reset"), title(pct(m.sustainable) + " / day")]),
-                ui.text(m.risk ? "At this pace, quota runs out in " + duration(m.exhaustion) :
-                    "At this pace, " + pct(m.projected) + " left at reset", { size: 12, color: danger ? "status-warning" : "text-strong" }),
+        const rollover = "Unused quota rolls over; overspending reduces it. Available: " + pct(m.allowance) + " at the start of tracking.";
+        const tracking = slot.partial ? "Partial day · tracking since " + I18n.Date(slot.from, "time") : "Usage since the start of this quota day.";
+        const forecast = m.rate == null ? "Forecast needs at least one hour of readings." :
+            "Pace over " + duration(m.elapsed) + ": " + pct(m.rate) + " / day. Sustainable until reset: " + pct(m.sustainable) + " / day.";
+        return ui.col({ w: "full", gap: 6 }, [
+            warning ? ui.row({ gap: 5, align: "center", help: "Your agents keep running. Defer background tasks or choose a lighter model to slow down." }, [
+                ui.box({ w: 6, h: 6, radius: 3, fill: "status-warning" }),
+                ui.text(warning, { size: 11, color: "status-warning" }),
+            ]) : null,
+            ui.row(row, [
+                metric("Your target", m.target, "Your daily target as a share of weekly quota."),
+                metric("Used today" + (slot.partial ? "*" : ""), m.used, tracking + (m.used == null ? " Waiting for another reading." : "")),
+                metric(m.left < 0 ? "Over by" : "Left in plan", m.used == null && m.allowance > 0 ? null : Math.abs(m.left),
+                    rollover, warning ? "status-warning" : "text-interactive"),
             ]),
-            danger ? note("You can keep working. To slow down, defer background tasks or choose a lighter model.") : null,
-            divider(), collapsed ? null : chart(w, m),
-            button("collapse", collapsed ? "Show weekly plan" : "Hide weekly plan", () => { collapsed = !collapsed; changed.Fire(); }),
+            ui.row({ ...row, help: "Part of your weekly quota set aside for unexpected use." },
+                [note("Weekly reserve"), title(pct(plan.reserve))]),
+            ui.row({ ...row, help: forecast }, [
+                note(m.risk || m.rate == null ? "Estimated exhaustion" : "Estimated left at reset"),
+                title(m.rate == null ? "—" : m.risk ? duration(m.exhaustion) : pct(m.projected)),
+            ]),
+            divider(), chart(w, m),
         ]);
     }
 
@@ -260,13 +270,21 @@ module.exports = (ctx, changed) => {
         const plan = config(key);
         const w = current(key, result);
         const editing = draft?.key === key;
-        return ui.col({ w: "full", pad: 12, gap: 9, radius: 10, fill: "surface-1", border: "border-base", borderWidth: 1 }, [
-            ui.row(row, [ui.text("Quota Planner", { size: 16, weight: "semibold", color: "text-interactive" }),
+        const heading = ui.tooltip({ key: "plan-info", side: "bottom" }, [
+            ui.text("Quota Planner ⓘ", { size: 15, weight: "semibold", color: "text-interactive" }),
+            ui.col({ w: 240, gap: 5 }, [
+                title("Your personal plan"),
+                note("Your daily target isn’t an OpenAI limit."),
+                w ? note("Quota days start at " + I18n.Date(w.reset - (7 - w.index) * day, "time") + " local time.") : null,
+                cli ? note("Codex CLI · Email matched") : null,
+                cli ? note("Workspace not verified.") : null,
+            ]),
+        ]);
+        return ui.col({ w: "full", pad: 10, gap: 5, radius: 10, fill: "surface-1", border: "border-base", borderWidth: 1 }, [
+            ui.row(row, [heading,
                 editing ? null : button("edit", "Edit plan", () => { draft = { ...plan, key }; changed.Fire(); })]),
-            note("You set daily targets for your weekly Codex quota. OpenAI doesn’t enforce these targets."),
-            cli ? note("Codex CLI · Email matched. Workspace not verified.") : null,
             editing ? editor(key) : !plan.enabled ? note("Personal plan is off.") : !w ?
-                note("Waiting for fresh weekly usage. Your targets are saved separately.") : overview(w, plan),
+                note("Waiting for fresh weekly usage.") : overview(w, plan),
         ]);
     }
     return { observe, summary, panel };
