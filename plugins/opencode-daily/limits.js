@@ -5,7 +5,7 @@ module.exports = ctx => {
     const enabled = Store.Value("showQuotaRings", true);
     const reset_icon = Store.Value("quotaResetIcon", "none");
     const changed = ctx.CreateSignal();
-    let state = { kind: "idle" };
+    const entries = new Map();
     let version = 0;
     const nativeId = "overtune-antigravity-native";
     let external;
@@ -25,8 +25,10 @@ module.exports = ctx => {
     });
     ctx.Disposing.Connect(() => { if (afterTurn) task.cancel(afterTurn); });
     function native(force = false) {
-        const snapshot = external?.Snapshot?.(nativeId, force);
-        if (snapshot && !wake) wake = task.delay(60, () => {
+        if (!external?.Snapshot) return;
+        const snapshot = external.Snapshot(nativeId, force);
+        if (!snapshot && !wake && !force) external.Snapshot(nativeId, true);
+        if (!wake) wake = task.delay(60, () => {
             wake = null;
             changed.Fire();
         });
@@ -34,9 +36,20 @@ module.exports = ctx => {
     }
     ctx.Disposing.Connect(() => { if (wake) task.cancel(wake); });
 
+    function refresh() {
+        for (const [key, entry] of entries) {
+            if (entry.kind !== "scheduled") continue;
+            task.cancel(entry.timer);
+            entries.set(key, { kind: "due", result: entry.result });
+        }
+        changed.Fire();
+    }
+
     function clear() {
-        if (state.kind === "ready") task.cancel(state.timer);
-        state = { kind: "idle" };
+        for (const entry of entries.values()) {
+            if (entry.kind === "scheduled") task.cancel(entry.timer);
+        }
+        entries.clear();
     }
 
     function invalidate() {
@@ -49,60 +62,77 @@ module.exports = ctx => {
         Server.OnEvent(event).Connect(invalidate);
     }
 
-    ctx.Disposing.Connect(clear);
-    Server.OnEvent("session.execution.succeeded").Connect(event => {
-        if (state.kind !== "ready") return;
-        const id = event.data?.sessionID || event.data?.data?.sessionID;
-        if (id && id === ctx.services.Sessions.Routed()?.id) {
-            task.cancel(state.timer);
-            expire();
+    // The sidecar can answer before integrations and RPC handlers are registered.
+    let startup;
+    function recheck() {
+        startup = null;
+        version++;
+        for (const [key, entry] of entries) {
+            if (entry.kind !== "scheduled" || entry.result.groups.length) continue;
+            task.cancel(entry.timer);
+            entries.set(key, { kind: "due", result: entry.result });
         }
-    });
-
-    function expire() {
-        state = { kind: "stale", server: state.server, key: state.key, data: state.data };
         changed.Fire();
     }
+    function connected() {
+        invalidate();
+        if (startup) task.cancel(startup);
+        startup = task.delay(3, recheck);
+    }
+    Server.Connected.Connect(connected);
+    startup = task.delay(3, recheck);
+    ctx.Disposing.Connect(() => { if (startup) task.cancel(startup); });
+    ctx.Disposing.Connect(clear);
+    Server.OnEvent("session.execution.succeeded").Connect(event => {
+        const id = event.data?.sessionID || event.data?.data?.sessionID;
+        if (id && id === ctx.services.Sessions.Routed()?.id) refresh();
+    });
 
-    function schedule(snapshot) {
+    function schedule(key, result, sync) {
         const now = Date.now();
-        let sync = snapshot.sync;
-        let wake = sync;
-        for (const groups of Object.values(snapshot.data)) {
-            for (const group of groups) {
-                for (const w of group.windows) {
-                    if (w.reset <= now) continue;
-                    sync = Math.min(sync, w.reset);
-                    wake = Math.min(wake, sync);
-                    if (w.minutes === 300) wake = Math.min(wake, now + ((w.reset - now) % 60000 || 60000));
-                }
+        let next = sync;
+        for (const group of result.groups) {
+            for (const w of group.windows) {
+                if (w.reset <= now) continue;
+                sync = Math.min(sync, w.reset);
+                next = Math.min(next, sync);
+                if (w.minutes === 300) next = Math.min(next, now + ((w.reset - now) % 60000 || 60000));
             }
         }
-        state = { ...snapshot, kind: "ready", timer: task.delay(Math.max(0.1, (wake - now) / 1000), () => {
-            if (state.kind !== "ready" || state.data !== snapshot.data) return;
-            if (Date.now() >= sync) return expire();
-            schedule(snapshot);
+        const timer = task.delay(Math.max(0.1, (next - now) / 1000), () => {
+            if (entries.get(key) !== entry) return;
+            if (Date.now() >= sync) entries.set(key, { kind: "due", result });
+            else schedule(key, result, sync);
             changed.Fire();
-        }) };
+        });
+        const entry = { kind: "scheduled", result, timer };
+        entries.set(key, entry);
     }
 
-    async function load(request, sources) {
-        const data = {};
-        for (const source of sources) {
-            try {
-                let res = await Server.RpcAsync("overtune-quotas", "quotas", { source }, { server: request.server });
-                // A server started by an older Desktop may still own the previous RPC.
-                if (res.json?.type === "rpc.unavailable" && state === request) {
-                    res = await Server.RpcAsync("opencode-daily", "quotas", { source }, { server: request.server });
-                }
-                if (state !== request) return;
-                if (res.ok) data[source] = res.json?.output?.groups || [];
-            } catch (err) {
-                if (state !== request) return;
-                console.warn("Не удалось обновить лимиты " + source + ": " + String(err));
+    async function load(key, request, server, directory, source, account) {
+        const options = { server, directory, timeout: 15 };
+        let output;
+        try {
+            let res = await Server.RpcAsync("overtune-quotas", "quotas", { source }, options);
+            if (entries.get(key) !== request) return;
+            if (res.json?.type === "rpc.unavailable") {
+                res = await Server.RpcAsync("opencode-daily", "quotas", { source }, options);
             }
+            if (res.ok) output = res.json?.output;
+        } catch {
+            // Transport failures must not erase another subscription's measurements.
         }
-        schedule({ server: request.server, key: request.key, data, sync: Date.now() + 300000 });
+        if (entries.get(key) !== request) return;
+        const mismatch = output?.account && output.account !== account;
+        const groups = !mismatch && Array.isArray(output?.groups)
+            ? output.groups.filter(g => Array.isArray(g?.windows) && (!g.name || typeof g.name === "string"))
+            : [];
+        const retry = !output || output.state === "unavailable";
+        const result = groups.length ? { kind: "fresh", groups }
+            : retry && account && request.result.groups.length
+                ? { kind: "stale", groups: request.result.groups }
+                : { kind: "empty", groups: [] };
+        schedule(key, result, Date.now() + (groups.length ? 300000 : 60000));
         changed.Fire();
     }
 
@@ -124,18 +154,24 @@ module.exports = ctx => {
         return null;
     }
 
-    function subscriptions(server, directory, active) {
+    function subscriptions(server, directory, active, snapshot) {
         const query = directory ? "?location%5Bdirectory%5D=" + Server.EncodeUri(directory) : "";
         function connected(id, method) {
             const info = Server.Resource("/api/integration/" + id + query, version, false, { server }).json?.data;
             const account = info?.connections?.find(c => c.type === "credential");
-            return account?.method === method && !account.status;
+            return account?.method === method && !account.status ? account : null;
         }
         const sources = [];
-        if (connected("openai", "oauth")) sources.push("codex");
-        if (connected("anthropic", "oauth") || connected("claude-agent", "external")) sources.push("claude");
-        if (active === "antigravity") sources.push(active);
+        const codex = connected("openai", "oauth");
+        const claude = connected("anthropic", "oauth") || connected("claude-agent", "external");
+        if (codex?.id) sources.push(["codex", codex.id]);
+        if (claude) sources.push(["claude", claude.id]);
+        if (!snapshot && active === "antigravity") sources.push([active, null]);
         return sources;
+    }
+
+    function staleLabel() {
+        return I18n.Locale().id === "ru" ? " · Устарело" : " · Stale";
     }
 
     function available(w) {
@@ -144,6 +180,8 @@ module.exports = ctx => {
 
     function nativeBadge(view, snapshot, active) {
         const items = [ui.icon("overtune-models-setup:antigravity", { size: 15, color: "icon-base" })];
+        if (snapshot.stale) items.push(ui.text("~", { size: 12, color: "text-weak" }));
+        if (!snapshot.groups?.length) items.push(ui.text("—", { size: 11, color: "text-weak" }));
         for (const group of snapshot.groups || []) {
             const gemini = group.id === "gemini";
             if (!gemini) items.push(ui.box({ w: 1, h: 14, fill: "border-base" }));
@@ -155,7 +193,7 @@ module.exports = ctx => {
             ]);
             items.push(ui.tooltip({ key: "native-" + group.id, side: "bottom" }, [pair,
                 ui.col({ w: 244, gap: 8 }, [
-                    ui.text("Antigravity · " + group.name, { size: 13, weight: "medium" }),
+                    ui.text("Antigravity · " + group.name + (snapshot.stale ? staleLabel() : ""), { size: 13, weight: "medium" }),
                     ...group.windows.map(meter),
                 ]),
             ]));
@@ -179,15 +217,16 @@ module.exports = ctx => {
         ]);
     }
 
-    function trigger(view, source, windows, model, active, header, compact) {
+    function trigger(view, source, windows, model, active, header, compact, stale) {
         const name = source === "codex" ? "OpenAI" : source === "claude" ? "Claude" : "Antigravity";
         const ru = I18n.Locale().id === "ru";
-        const title = active && model ? name + " · " + model : name;
+        const title = (active && model ? name + " · " + model : name) + (stale ? staleLabel() : "");
         const items = [];
-        if (header) {
+        if (header || !compact) {
             const color = active ? "icon-base" : "icon-weak";
             items.push(ui.icon("overtune-models-setup:" + name.toLowerCase(), { size: 16, color, opacity: active ? 1 : 0.65 }));
         }
+        if (!windows.length || stale) items.push(ui.text(windows.length ? "~" : "—", { size: 12, color: "text-weak" }));
         for (const w of windows) {
             items.push(ring(w, active, windows.length > 1));
             if (header && active && !compact && w.minutes === 300) {
@@ -200,7 +239,7 @@ module.exports = ctx => {
             }
         }
         const hint = ru ? "Открыть все лимиты" : "View all limits";
-        const selected = header && active;
+        const selected = active;
         const button = ui.row({ key: "quota-" + source, h: 26, px: 6, gap: 5, align: "center", radius: 6,
             fill: selected ? "surface-hover" : undefined,
             border: selected ? "border-base" : undefined, borderWidth: 0.5,
@@ -221,34 +260,39 @@ module.exports = ctx => {
 
     function render(view, props) {
         const header = !!props.sessionId;
-        if (header ? !props.overtune : props.overtuneHeader) return null;
+        if (header && !props.overtune) return null;
+        const toolbar = props.width != null && !header;
+        if (toolbar && (props.overtuneHeader || !ctx.services.Sessions.Routed())) return null;
         changed.Version();
         const server = Servers.Current();
         if (!server || !Server.IsLive()) {
             clear();
             return null;
         }
-        const snapshot = native();
         if (!enabled.Get()) return null;
-        const picked = header ? Composer.Model() : null;
+        const picked = Composer.Model();
         const model = picked?.modelId || props.model || "";
-        const active = source_of(picked?.providerId || props.provider, model);
+        const provider = picked?.providerId || props.provider;
+        const active = provider === nativeId ? "antigravity" : source_of(provider, model);
+        const snapshot = !header || active === "antigravity" ? native() : null;
         const directory = props.directory || Composer.Directory();
-        const sources = subscriptions(server, directory, active);
-        const data = read(server, directory, sources);
+        const sources = subscriptions(server, directory, active, snapshot);
         const buttons = [];
-        for (const source of sources) {
-            if (!header && source !== active) continue;
-            const windows = model_windows(data?.[source] || [], model);
-            if (!windows.length || (!header && props.width < 54 && windows.length > 1)) continue;
-            buttons.push(trigger(view, source, windows, model, source === active, header, props.compact));
+        for (const [source, account] of sources) {
+            if ((header || toolbar) && source !== active) continue;
+            const result = read(server, directory, source, account);
+            const windows = model_windows(result.groups, model);
+            if (toolbar && props.width < 54 && windows.length > 1) continue;
+            buttons.push(trigger(view, source, windows, model, source === active, header, toolbar || props.compact, result.kind === "stale"));
         }
-        if (snapshot && (header || props.width >= 160)) buttons.push(nativeBadge(view, snapshot, picked?.providerId === nativeId));
+        if (snapshot && !toolbar) buttons.push(nativeBadge(view, snapshot, active === "antigravity"));
         if (!buttons.length) return null;
-        return ui.row({ key: "quota-rings", gap: 4, align: "center" }, buttons);
+        return ui.row({ key: "quota-rings", gap: 4, align: "center", wrap: !header }, buttons);
     }
 
     ctx.AddSlot({ id: "limits", at: "composer.toolbar", render });
+    ctx.AddSlot({ id: "home-limits", at: "home.main", order: -5, render });
+    ctx.AddSlot({ id: "draft-limits", at: "new-session.composer.after", render });
     ctx.AddSlot({ id: "session-limits", at: "session.header", order: 5, render });
 
     function spent(window) {
@@ -279,15 +323,21 @@ module.exports = ctx => {
         ]);
     }
 
-    function read(server, directory, sources) {
-        const key = JSON.stringify([directory, sources]);
-        if (state.server !== server || state.key !== key) clear();
-        if (!sources.length) return null;
-        if (state.kind === "idle" || state.kind === "stale") {
-            state = { kind: "loading", server, key, data: state.data };
-            void load(state, sources);
+    function read(server, directory, source, account) {
+        const key = JSON.stringify([server, directory, source, account]);
+        const entry = entries.get(key);
+        if (entry && entry.kind !== "due") return entry.result;
+        // Separate the two visible surfaces, but never accumulate a project's history.
+        if (!entry && entries.size >= 9) {
+            const oldest = entries.keys().next().value;
+            const evicted = entries.get(oldest);
+            if (evicted.kind === "scheduled") task.cancel(evicted.timer);
+            entries.delete(oldest);
         }
-        return state.data;
+        const request = { kind: "loading", result: entry?.result || { kind: "loading", groups: [] } };
+        entries.set(key, request);
+        void load(key, request, server, directory, source, account);
+        return request.result;
     }
 
     function panel(props) {
@@ -296,29 +346,35 @@ module.exports = ctx => {
         if (!server || !Server.IsLive()) return null;
         const picked = Composer.Model();
         const active = source_of(picked?.providerId, picked?.modelId || "");
-        const sources = subscriptions(server, props.directory, active);
-        const data = read(server, props.directory, sources);
+        const directory = props.directory || Composer.Directory();
+        const snapshot = native();
+        const sources = subscriptions(server, directory, active, snapshot);
         const ru = I18n.Locale().id === "ru";
         const cards = [];
-        for (const source of sources) {
-            for (const group of data?.[source] || []) {
+        for (const [source, account] of sources) {
+            const result = read(server, directory, source, account);
+            const name = source === "codex" ? "OpenAI" : source === "claude" ? "Claude" : "Antigravity";
+            const before = cards.length;
+            for (const group of result.groups) {
                 const windows = group.windows.filter(w => w.reset > Date.now() && Number.isFinite(w.left));
                 if (!windows.length) continue;
-                const name = source === "codex" ? "OpenAI" : source === "claude" ? "Claude" : "Antigravity";
                 const meters = windows.map(meter);
                 cards.push(ui.col({ w: "full", pad: 10, gap: 7, fill: "surface-1", radius: 10 }, [
-                    ui.text(group.name ? name + " · " + group.name : name, { size: 13, weight: "medium" }),
+                    ui.text((group.name ? name + " · " + group.name : name) + (result.kind === "stale" ? staleLabel() : ""), { size: 13, weight: "medium" }),
                     props.width < 380 || windows.length > 2
                         ? ui.col({ w: "full", gap: 8 }, meters)
                         : ui.row({ w: "full", gap: 16 }, meters),
                 ]));
             }
+            if (cards.length === before) {
+                const label = result.kind === "loading" ? (ru ? "Загрузка…" : "Loading…") : (ru ? "Нет данных" : "No data");
+                cards.push(ui.text(name + " · " + label, { size: 12, color: "text-weak" }));
+            }
         }
-        const snapshot = native();
         if (snapshot) {
             const content = [ui.row({ gap: 7, align: "center" }, [
                 ui.icon("overtune-models-setup:antigravity", { size: 17, color: "icon-base" }),
-                ui.text("Antigravity", { size: 15, weight: "semibold" }),
+                ui.text("Antigravity" + (snapshot.stale ? staleLabel() : snapshot.groups?.length ? "" : " · —"), { size: 15, weight: "semibold" }),
             ])];
             for (const group of snapshot.groups || []) {
                 if (content.length > 1) content.push(ui.box({ w: "full", h: 1, fill: "border-base" }));
@@ -333,8 +389,7 @@ module.exports = ctx => {
             cards.push(ui.col({ w: "full", pad: 14, gap: 10, fill: "surface-1", radius: 10,
                 border: "border-base", borderWidth: 1 }, content));
         }
-        const empty = state.kind === "loading" ? (ru ? "Загрузка…" : "Loading…") :
-            (ru ? "Нет данных о лимитах" : "No quota data");
+        const empty = ru ? "Нет данных о лимитах" : "No quota data";
         return ui.col({ w: "full", gap: 8 }, [
             ui.text(ru ? "Лимиты подписок" : "Subscription limits", { size: 13, weight: "semibold" }),
             ...cards,
@@ -342,5 +397,5 @@ module.exports = ctx => {
         ]);
     }
 
-    return { panel, invalidate: () => { native(true); invalidate(); } };
+    return { panel, invalidate: () => { native(true); refresh(); } };
 };
