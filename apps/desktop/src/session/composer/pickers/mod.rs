@@ -19,6 +19,22 @@ pub use session_view::pickers::*;
 mod agents;
 pub(crate) use agents::label as agent_label;
 
+// packages/desktop/crates/session-view/src/pickers/host.rs: a pick is local until the
+// server confirms it. The bundled tree can offer a switch, never infer a grant from it.
+pub(crate) fn team_mode(app: &App) -> &'static str {
+    let Some(id) = app.active_session_id() else { return "" };
+    let Some(info) = app.session_untracked(id) else { return "" };
+    let pickers = &app.composer_ext.pickers;
+    let current = info.agent.as_str() == agents::TEAM;
+    let selected = pickers.selections.get(id).map_or(current, |p| p.agent == agents::TEAM);
+    if !current && !selected { return ""; }
+    let catalog = &pickers.catalog_untracked().agents;
+    if !catalog.iter().any(|agent| agent == agents::TEAM) { return "missing"; }
+    if !agents::builtin(catalog, agents::TEAM) { return ""; }
+    if !selected { return "leaving"; }
+    if current { "confirmed" } else { "pending" }
+}
+
 /// Background staleness threshold for refreshing provider/model catalogs on picker open or when
 /// viewing a synced session whose model is absent from the currently loaded catalog.
 const CATALOG_STALE_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
@@ -91,6 +107,9 @@ impl PickerHost for App {
     }
     fn picker_pins_draft_agent(&self) -> bool {
         agents::Source::current(self) == agents::Source::Builtin
+    }
+    fn picker_keeps_model(&self, agent: &str) -> bool {
+        agent == agents::TEAM && agents::builtin(&self.composer_ext.pickers.catalog.agents, agent)
     }
     fn picker_agents(&self) -> PickerItems {
         let items = agents::Source::current(self).items(self);
@@ -400,7 +419,12 @@ impl App {
         let visible = matches!(&*self.route, Route::Session { id, .. } if id == sid)
             || self.subagent_page().is_some_and(|i| i.id == sid);
         let durable_agent = self.composer_ext.pickers.effective_agent(&event.durable.agent, agent_enabled).to_owned();
-        if self.composer_ext.pickers.reconcile_selection(sid, event, &durable_agent, visible) {
+        // A TeamTune switch made before submit only changes the agent. Preserve an unsent
+        // choice of lead (including effort) until the ordinary model commit lands.
+        let keep_lead = event.kind == SelectedKind::Agent && self.picker_keeps_model(&durable_agent)
+            && self.composer_ext.pickers.selections.get(sid).is_some_and(|pick|
+                pick.agent == durable_agent && !same_model(&pick.model, &event.durable.model));
+        if !keep_lead && self.composer_ext.pickers.reconcile_selection(sid, event, &durable_agent, visible) {
             saved::save(self, sid);
         }
         if visible && event.kind == SelectedKind::Model && event.has_durable {

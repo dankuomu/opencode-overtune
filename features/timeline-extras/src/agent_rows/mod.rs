@@ -341,7 +341,7 @@ fn first_line(text: &str) -> Option<String> {
 pub fn note_agent(host: &mut dyn AgentRowsHost, ty: &str, data: &Value, sid: &str) -> bool {
     let now_ms = host.now_ms();
     if ty == "session.tool.called"
-        && matches!(data["name"].as_str(), Some("subagent" | "task"))
+        && matches!(data["name"].as_str(), Some("subagent" | "task" | "teamtune_delegate"))
         && let Some(id) = data["id"].as_str()
         && !host.agent_rows().called.contains_key(id)
     {

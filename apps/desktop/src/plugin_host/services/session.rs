@@ -151,6 +151,11 @@ impl sessions_binding::Service for SessionsHost {
 fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     let window = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
     sessions_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(SessionsHost { window }))?;
+    if window && vmx.half.is_builtin("overtune-sessions-tree") {
+        method(ctx, obj, "TeamTuneMode", |ctx, _| {
+            with_app("Sessions.TeamTuneMode", |app| Ok(ctx.new_str(crate::pickers::team_mode(app))))
+        })?;
+    }
     lazy_signals(ctx, vmx, obj, sessions_binding::SERVICE, sessions_binding::SIGNALS)
 }
 

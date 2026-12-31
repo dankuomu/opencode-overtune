@@ -177,6 +177,13 @@ fn observe_version(app: &App, plugin: &str, name: &str) -> Option<u64> {
     match name {
         // The routed session, whether its data has loaded, and its directory (so `session.moved`
         // notifies plugins without subscribing to bulk `Sessions.Changed` sweeps).
+        // Same route, new server or confirmed agent: refresh mode controls without
+        // following message/usage versions or changing other plugins' subscriptions.
+        "Sessions.RoutedChanged" if plugin == "overtune-sessions-tree" => {
+            let info = app.active_session_id().and_then(|id| app.session_untracked(id));
+            Some(hash((routed_changed_version(app), crate::servers::runtime::active(app),
+                info.map(|s| (s.agent.as_str(), s.is_archived(), s.parent.is_some())), crate::pickers::team_mode(app))))
+        }
         "Sessions.RoutedChanged" => Some(routed_changed_version(app)),
         "Models.Changed" => Some(super::session::models_version(app)),
         "Composer.PickerChanged" => Some(hash(app.composer_ext.pickers.open().map(crate::pickers::Kind::key))),

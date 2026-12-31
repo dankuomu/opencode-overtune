@@ -153,7 +153,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function composer_task({ sessionId, directory }) {
         const serverId = Servers.Current();
-        if (!serverId || !sessionId || !directory) return;
+        if (!serverId || !sessionId || !directory || Sessions.TeamTuneMode?.() === "pending") return;
         const key = session_key({ id: sessionId, serverId });
         const task = hyper.get(key);
         if (task?.phase !== "ready" || task.directory !== directory) return;
@@ -189,7 +189,8 @@ module.exports = plugin.defineWindow((ctx) => {
     for (const name of ["rpc.overtune.hypertune.changed", "session.prompted", "session.user.message", "session.inbox.enqueued",
         "session.archived", "session.deleted", "session.revert.staged", "session.agent.selected",
         "session.model.selected", "session.moved"]) Server.OnEvent(name, { server: "*" }).Connect(hyper_event);
-    Sessions.RoutedChanged.Connect(hyper_read);
+    Sessions.RoutedChanged.Connect(() => hyper_read(Sessions.Routed()));
+    require("./teamtune")(ctx);
     if (Server.Connected) Server.Connected.Connect(up => {
         for (const key of Array.from(hyper.keys())) hyper_change(key, { type: "clear" });
         if (up) hyper_read(Sessions.Routed());

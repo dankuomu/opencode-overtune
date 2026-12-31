@@ -64,6 +64,8 @@ pub trait PickerHost: ComposerHost {
     fn external_pick(&mut self, _kind: Kind, _key: &str) -> Option<bool> { None }
     fn picker_pins_draft_agent(&self) -> bool { false }
     fn picker_draft_agent(&self, requested: &str) -> String { requested.to_owned() }
+    /// A host may offer an agent that always uses the current chat model.
+    fn picker_keeps_model(&self, _agent: &str) -> bool { false }
     fn picker_agents(&self) -> PickerItems {
         PickerItems::from_vec(self.pickers().catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect())
     }

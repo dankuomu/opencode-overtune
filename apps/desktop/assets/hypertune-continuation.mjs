@@ -21,6 +21,26 @@ const sessionKey = {
     type: "object", properties: { sessionID: { type: "string", minLength: 1, maxLength: 200 } },
     required: ["sessionID"], additionalProperties: false,
 };
+const TEAM = "overtune-mode-teamtune";
+const DELEGATE = "teamtune_delegate";
+const alternatives = new Set(["subagent", "subagent_batch", "subagent_message", "task", "message_peer",
+    "peer_send", "peer_spawn", "peer_broadcast", "session_groups_create", "opencode_session_create",
+    "opencode_session_prompt", "automation_create", "automation_update", "automation_resume"]);
+const teamApi = {
+    id: "overtune.team", events: {},
+    methods: { get: { input: sessionKey, output: { type: "object", additionalProperties: true } } },
+};
+const callKey = (sessionID, source) => JSON.stringify([sessionID, source.messageID, source.id]);
+
+// Probe only outside permission evaluation: the native admission path owns the session lock.
+async function teamStatus(ctx, sessionID) {
+    try {
+        const state = await ctx.rpc(teamApi).get({ sessionID });
+        if (state.version === 1 && typeof state.enabled === "boolean" &&
+            Number.isInteger(state.limit) && state.limit >= 1 && state.limit <= 4) return state;
+    } catch { /* No native TeamTune policy on this server. */ }
+}
+
 const rpc = {
     id: SOURCE, events: { changed: { schema: sessionKey } },
     methods: { status: { input: sessionKey, output: { type: "object", additionalProperties: true } } },
@@ -356,7 +376,7 @@ export default {
     async setup(ctx) {
         const modes = await ctx.agent.transform(editor => {
             for (const [id, profile] of Object.entries(profiles)) {
-                if (editor.get(id)) continue;
+                if (editor.get(id) || (id === TEAM && !ctx.tool?.hook)) continue;
                 editor.update(id, agent => Object.assign(agent, structuredClone(profile)));
             }
             // Sessions created before 0.7.1 retain this ID. Keep it out of the picker.
@@ -365,11 +385,42 @@ export default {
                 editor.update("overtune", agent => Object.assign(agent, profile, { hidden: true }));
             }
         });
-        const builtin = async id => (await ctx.agent.get({ agentID: id })).data.system === profiles[id].system;
+        const builtin = async id => {
+            const agent = (await ctx.agent.get({ agentID: id })).data;
+            return (id !== TEAM || agent.mode === "primary") && agent.system === profiles[id].system;
+        };
+        const direct = new Set();
+        const before = await ctx.tool?.hook?.("execute.before", async event => {
+            if (event.agent !== TEAM) return;
+            const tool = event.info?.name ?? event.tool;
+            if (tool !== DELEGATE && tool !== "execute" && !alternatives.has(tool)) return;
+            if (!await builtin(TEAM)) return;
+            if (alternatives.has(tool)) throw new Error("TeamTune requires teamtune_delegate");
+            const state = await teamStatus(ctx, event.sessionID);
+            // Old Code Mode exposes agent(), agent.start() and llm() inside execute.
+            if (!state) throw new Error("TeamTune requires native server support");
+            if (tool === "execute") return;
+            if (event.codemode || event.tool !== DELEGATE || event.info?.name !== DELEGATE ||
+                !state.enabled || !state.worker || !event.messageID || !event.id)
+                throw new Error("TeamTune delegation unavailable");
+            const key = callKey(event.sessionID, event);
+            if (direct.has(key)) throw new Error("Duplicate TeamTune call");
+            if (direct.size >= 1024) direct.delete(direct.values().next().value);
+            direct.add(key);
+        });
+        const after = await ctx.tool?.hook?.("execute.after", event => {
+            if (event.agent === TEAM && event.tool === DELEGATE) direct.delete(callKey(event.sessionID, event));
+        });
         const permissions = await ctx.permission.hook("evaluate", async event => {
             if (event.effect === "deny") return;
             const session = !event.agent || event.action === "browser" ? await ctx.session.get({ sessionID: event.sessionID }) : null;
             const id = event.agent ?? session?.agent;
+            if (id === TEAM && event.action === "subagent" && await builtin(TEAM)) {
+                // Leave the existing allow/ask/deny result intact for this exact native invocation.
+                if (event.source?.type !== "tool" || !direct.has(callKey(event.sessionID, event.source)))
+                    event.effect = "deny";
+                return;
+            }
             const rules = profiles[id]?.permissions;
             if (!rules && event.action !== "browser") return;
             const agent = id ? (await ctx.agent.get({ agentID: id })).data :
@@ -511,6 +562,15 @@ export default {
             await handle({ sessionID: event.sessionID, kind: "compaction" });
         });
         const context = await ctx.session.hook("context", async event => {
+            if (event.agent === TEAM && await builtin(TEAM)) {
+                const state = await teamStatus(ctx, event.sessionID);
+                for (const name of alternatives) delete event.tools[name];
+                if (!state) delete event.tools.execute;
+                if (!state?.enabled || !state.worker) delete event.tools[DELEGATE];
+                if (!event.tools[DELEGATE]) event.system.push({ type: "text", text:
+                    "TeamTune delegation unavailable. Work yourself. If delegation matters, explain that it requires native support, permission, an available worker and a new user task." });
+                return;
+            }
             if (event.agent !== AGENT || !(await builtin(AGENT))) return;
             const { sessionID } = event;
             try {
@@ -553,7 +613,7 @@ export default {
             shutdown.abort();
             for (const work of active.values()) work.controller.abort();
             await Promise.all([events, registration?.dispose(), modes.dispose(), permissions.dispose(),
-                idle.dispose(), compaction.dispose(), context.dispose()]);
+                before?.dispose(), after?.dispose(), idle.dispose(), compaction.dispose(), context.dispose()]);
         };
     },
 };

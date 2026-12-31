@@ -8,7 +8,7 @@ module.exports = function (ctx, grouping, fork_markers, archive_children) {
     const reset_icon = Store.Value("quotaResetIcon", "none");
     const source = Store.Value("agentSource", "overtune");
     const options = [
-        { key: "agents", store: source, choices: ["overtune", "user"], keywords: "OverTune HyperTune PlanTune ChatTune" },
+        { key: "agents", store: source, choices: ["overtune", "user"], keywords: "OverTune TeamTune HyperTune PlanTune ChatTune" },
         { key: "grouping", store: grouping, choices: ["projects", "tags", "both"], keywords: "Projects Tags" },
         { key: "forkMarkers", store: fork_markers, on: true, off: false, keywords: "Forks Tree" },
         { key: "archiveChildren", store: archive_children, on: true, off: false, keywords: "Archive Tree" },

@@ -3,17 +3,19 @@ use opencode_kit::model::capitalize;
 use super::{Item, PickerItems, SharedAgents};
 use crate::App;
 
-const MODES: [(&str, &str, &str, &str); 4] = [
+pub(super) const TEAM: &str = "overtune-mode-teamtune";
+const MODES: [(&str, &str, &str, &str); 5] = [
     ("overtune-mode-overtune", "OverTune", "Код и проверка", "Code and verify"),
+    (TEAM, "TeamTune", "Подзадачи по согласию в открытом чате", "Opt in to delegation in an open chat"),
     ("overtune-mode-hypertune", "HyperTune", "Задача под ключ", "End-to-end execution"),
     ("overtune-mode-plantune", "PlanTune", "План без правок", "Plan without edits"),
     ("overtune-mode-chattune", "ChatTune", "Чат с браузером", "Chat with browser"),
 ];
 
-fn builtin(agents: &SharedAgents, id: &str) -> bool {
+pub(super) fn builtin(agents: &SharedAgents, id: &str) -> bool {
     static HASHES: std::sync::OnceLock<[u64; MODES.len()]> = std::sync::OnceLock::new();
     let Some(index) = MODES.iter().position(|mode| mode.0 == id) else { return false };
-    let Some(hash) = agents.system_hash_for(id) else { return agents.iter().any(|name| name == id) };
+    let Some(hash) = agents.system_hash_for(id) else { return id != TEAM && agents.iter().any(|name| name == id) };
     let hashes = HASHES.get_or_init(|| {
         let data: serde_json::Value = serde_json::from_str(include_str!("../../../../assets/overtune-agents.json"))
             .expect("Неверный формат встроенных агентов Overtune");
@@ -74,7 +76,7 @@ impl Source {
                 if builtin(agents, requested) {
                     return requested.to_owned();
                 }
-                MODES.iter().find(|mode| builtin(agents, mode.0)).map_or_else(String::new, |mode| mode.0.to_owned())
+                MODES.iter().find(|mode| mode.0 != TEAM && builtin(agents, mode.0)).map_or_else(String::new, |mode| mode.0.to_owned())
             }
             Self::User => {
                 if self.visible(agents).any(|id| id == requested) {
@@ -93,7 +95,9 @@ impl Source {
                 .filter(|mode| builtin(agents, mode.0))
                 .map(|&(id, name, russian, english)| {
                     let mut item = Item::new(id, name);
-                    item.note = if ru { russian } else { english }.to_owned();
+                    item.note = if id == TEAM && super::PickerHost::picker_draft(app) {
+                        if ru { "Первое сообщение без подзадач" } else { "First message runs without workers" }
+                    } else if ru { russian } else { english }.to_owned();
                     item
                 }).collect());
         }

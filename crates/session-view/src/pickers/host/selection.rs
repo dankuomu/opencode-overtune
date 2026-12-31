@@ -12,7 +12,8 @@ pub(super) fn apply(host: &mut impl PickerHost, kind: Kind, key: &str) -> bool {
     // chosen (`composer/selection.ts` `set`).
     if !draft { selected.effort = Effort::Chosen; }
     // What an agent that names no model runs with (`composer/selection.ts` `key`).
-    let fallback = (kind == Kind::Agent).then(|| host.picker_fallback_model()).flatten();
+    let keep_model = kind == Kind::Agent && host.picker_keeps_model(key);
+    let fallback = (kind == Kind::Agent && !keep_model).then(|| host.picker_fallback_model()).flatten();
     let pk = host.pickers_mut();
     match kind {
         Kind::Model => {
@@ -50,6 +51,7 @@ pub(super) fn apply(host: &mut impl PickerHost, kind: Kind, key: &str) -> bool {
                 pk.choices.entry(session.clone()).or_default().insert(selected.agent.clone(), left);
             }
             match pk.choices.get(&session).and_then(|c| c.get(key)).cloned() {
+                _ if keep_model => {}
                 // The model the agent last had here comes back as it was. One a draft
                 // remembered has no effort of its own, also in the session the draft
                 // started (`composer/selection.ts` `remembered`).

@@ -70,7 +70,7 @@ pub(crate) fn tool_title_from_scan(name: &str, scan: &InputScanResult) -> String
         "shell" | "bash" => scan.description().or_else(|| scan.command()).map(Cow::Borrowed),
         "read" | "write" | "edit" => scan.raw_file_or_path().map(|p| Cow::Owned(short(p))),
         "grep" | "glob" => scan.pattern().map(Cow::Borrowed),
-        "task" | "subagent" => {
+        "task" | "subagent" | "teamtune_delegate" => {
             scan.description().or_else(|| scan.prompt_title_line()).map(Cow::Borrowed)
         }
         "webfetch" => scan.url().map(Cow::Borrowed),

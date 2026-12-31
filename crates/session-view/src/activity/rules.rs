@@ -45,7 +45,7 @@ pub struct Rule {
 pub fn current_name(name: &str) -> &str {
     match name {
         "bash" => "shell",
-        "task" => "subagent",
+        "task" | "teamtune_delegate" => "subagent",
         "apply_patch" | "multiedit" => "patch",
         other => other,
     }

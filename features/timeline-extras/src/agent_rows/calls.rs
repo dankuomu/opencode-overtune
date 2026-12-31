@@ -25,7 +25,7 @@ pub fn calls_to<'a>(host: &'a dyn AgentRowsHost, parent: &str, child: &str) -> V
         let Message::Assistant(a) = m else { continue };
         for p in &a.parts {
             if let Part::Tool(t) = p
-                && matches!(t.name.as_str(), "task" | "subagent")
+                && matches!(t.name.as_str(), "task" | "subagent" | "teamtune_delegate")
                 && !(t.status == ToolStatus::Error && t.payload.summary().meta_session_id().is_none())
                 && t.payload.summary().subagent_session() == Some(child)
             {
