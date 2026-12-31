@@ -26,10 +26,13 @@ const rpc = {
     methods: { status: { input: sessionKey, output: { type: "object", additionalProperties: true } } },
 };
 // Only short display labels may cross RPC. Never expose tool observations, identifiers, or the review record.
-function hint(value) {
+function hint(value, question = false) {
     if (typeof value !== "string" || value.length > 120 ||
         !/^[\p{L}\p{M}\p{N} ,.!?()<>+=:–—-]+$/u.test(value) ||
-        /[\p{L}\p{N}]{24,}|\b(?:token|password|secret|key|bearer|auth|sudo|npm|git|curl|ssh|bash|python|node)\b|парол|секрет|токен|ключ|https?:|--/iu.test(value)) return;
+        /[\p{L}\p{N}]{24,}|\b(?:token|password|secret|key|bearer|auth|sudo|npm|git|curl|ssh|bash|node)\b|парол|секрет|токен|ключ|https?:|--/iu.test(value)) return;
+    // A language choice may name Python. Keep interpreter invocations out of every display field.
+    const other = question ? value.replace(/\bpython(?= (?:or|или) \p{L}+\?$)|(?<= (?:or|или) )python(?=\?$)/iu, "") : value;
+    if (/\bpython(?:[23](?:\.\d+)?)?\b/i.test(other)) return;
     return value.trim();
 }
 
@@ -46,7 +49,7 @@ function status(task) {
         const goal = hint(task.goal?.criteria?.[0]);
         if (goal) data.goal = goal;
     }
-    const question = phase === "needs_input" ? hint(task.question) : undefined;
+    const question = phase === "needs_input" ? hint(task.question, true) : undefined;
     if (question?.endsWith("?")) data.question = question;
     const next = phase === "continuing" && hint(task.pending?.method);
     if (next) data.next = next;
@@ -54,6 +57,10 @@ function status(task) {
 }
 
 const DENIED = /declin|denied|rejected|permission|отказ|запрещ|доступ отклон/i;
+function denied(detail) {
+    // Exclude only the validation finding, preserving explicit rejections on this or other lines.
+    return DENIED.test(detail.replace(/\bvalidation failed:\s*(?:candidate|hypothesis) (?:was )?rejected[.!]?\s*$/gim, ""));
+}
 const CANCELLED = /abort|cancel|interrupted|отмен|прерван/i;
 const sameModel = (a, b) => a?.id === b?.id && a?.providerID === b?.providerID && a?.variant === b?.variant;
 const eligible = session => session.agent === AGENT && !session.parentID && !session.revert && !session.time.archived;
@@ -141,12 +148,13 @@ function collect(messages, start, state, pending) {
             if (part.type !== "tool") continue;
             const { status, content, error, metadata } = part.state;
             const detail = `${error?.type} ${error?.message}`;
-            if (status === "error" && DENIED.test(detail)) return { stop: { type: "deny" } };
+            if (status === "error" && denied(detail)) return { stop: { type: "deny" } };
             if (status === "error" && CANCELLED.test(detail)) return { stop: { type: "stop", reason: "cancelled" } };
             if (status !== "completed" && status !== "error") continue;
             const text = content?.filter(item => item.type === "text").map(item => item.text).join("\n") || error?.message || "";
             const item = result(part.name, text, status, metadata, `${message.id}:${part.callID}`);
-            if (item.status === "error" && DENIED.test(text)) return { stop: { type: "deny" } };
+            if (item.status === "error" && denied(text)) return { stop: { type: "deny" } };
+            if (item.status === "error" && CANCELLED.test(text)) return { stop: { type: "stop", reason: "cancelled" } };
             if (metadata?.status === "running" ||
                 /^(?:write|edit|patch|apply_patch|peer_send|peer_read|message_peer|message_parent)$/.test(part.name)) item.current = false;
             add(item);
