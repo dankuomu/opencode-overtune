@@ -59,6 +59,8 @@ Connect the subscriptions and API keys your OpenCode server supports. The option
 
 To build Overtune yourself, use this repository. Downloads from the upstream Rune project do not include the Overtune layout.
 
+For TeamTune delegation and HyperTune media receipts, follow the [patched CLI build instructions](server-plugins/teamtune.md). The standard npm CLI does not include the server changes.
+
 Install Git and use rustup to install Rust. Use Xcode Command Line Tools on macOS or the MSVC C++ build tools and Windows SDK on Windows. The repository pins Rust in [rust-toolchain.toml](rust-toolchain.toml). For a local session, make sure the OpenCode CLI is available on your `PATH`.
 
 ```sh

@@ -1,0 +1,3250 @@
+diff --git a/packages/core/src/codemode/job.ts b/packages/core/src/codemode/job.ts
+index fbb351e439c26484fbd4fcef486d083c86953656..d6fb105f5aa7f9a5b4d47d2d62275e188e733d3e 100644
+--- a/packages/core/src/codemode/job.ts
++++ b/packages/core/src/codemode/job.ts
+@@ -176,6 +176,7 @@ const deliver = (input: {
+     yield* input
+       .synthetic({
+         id: input.notificationID,
++        jobID: input.id,
+         sessionID: input.sessionID,
+         ...message,
+         ...(input.worker ? { resume: false } : {}),
+diff --git a/packages/core/src/config/plugin/command.ts b/packages/core/src/config/plugin/command.ts
+index 04014515ee1da8aab48ee04848d90bd2f7cd7c5c..56a4d6e8172201e2b3c3570226a9b39d89e5c287 100644
+--- a/packages/core/src/config/plugin/command.ts
++++ b/packages/core/src/config/plugin/command.ts
+@@ -67,13 +67,16 @@ export const Plugin = define({
+                         providerID: command.model.providerID,
+                         ...(command.model.variant === undefined ? {} : { variant: command.model.variant }),
+                       }
++                const parent =
++                  (subagent ?? commandAgent?.mode === "subagent") ? yield* sessions.get(input.sessionID) : undefined
++                if (parent && (yield* sessions.supervised(parent)))
++                  return yield* Effect.fail(new Error("Subagent commands are disabled for TeamTune"))
+                 const text = yield* evaluateTemplate(command.template, input.prompt.text, {
+                   location,
+                   processes,
+                   shell,
+                 })
+-                if (subagent ?? commandAgent?.mode === "subagent") {
+-                  const parent = yield* sessions.get(input.sessionID)
++                if (parent) {
+                   const selected = yield* agents.select(agent ?? parent.agent)
+                   const child = yield* sessions.create({
+                     parentID: parent.id,
+diff --git a/packages/core/src/job.ts b/packages/core/src/job.ts
+index dea9536920b4aa205349f5d31a6abdcc57249355..7824407fdea374651b072fb757152da1718919a5 100644
+--- a/packages/core/src/job.ts
++++ b/packages/core/src/job.ts
+@@ -734,11 +734,13 @@ export const make = Effect.gen(function* () {
+
+   const runningBackground: Interface["runningBackground"] = SynchronizedRef.get(state.jobs).pipe(
+     Effect.map((jobs) =>
+-      [...jobs.values()].flatMap((job) =>
+-        job.isBackgrounded && job.info.status === "running" && !job.settling && !job.consumed && job.recovery
+-          ? [job.recovery]
+-          : [],
+-      ),
++      [...jobs.values()].flatMap((job): Recovery[] => {
++        const recovery = job.recovery
++        if (!job.isBackgrounded || job.info.status !== "running" || job.settling || job.consumed || !recovery) return []
++        // The job record owns the ID, including for media recovered from older rows.
++        if (recovery.kind === "image" || recovery.kind === "video") return [{ ...recovery, jobID: job.info.id }]
++        return [recovery]
++      }),
+     ),
+     Effect.withSpan("Job.runningBackground"),
+   )
+diff --git a/packages/core/src/job/recovery.ts b/packages/core/src/job/recovery.ts
+index cffc5aac1654359cd7c962cf817bf838be65aafa..4931ab0bbfc2f8efc723ff828b8ecc31fdf741af 100644
+--- a/packages/core/src/job/recovery.ts
++++ b/packages/core/src/job/recovery.ts
+@@ -14,12 +14,14 @@ const Shell = Schema.Struct({
+ })
+ const Image = Schema.Struct({
+   kind: Schema.Literal("image"),
++  jobID: Schema.optionalKey(Schema.String),
+   sessionID: SessionSchema.ID,
+   path: Schema.String,
+   model: Schema.String,
+ })
+ const Video = Schema.Struct({
+   kind: Schema.Literal("video"),
++  jobID: Schema.optionalKey(Schema.String),
+   sessionID: SessionSchema.ID,
+   path: Schema.String,
+ })
+diff --git a/packages/core/src/plugin/internal.ts b/packages/core/src/plugin/internal.ts
+index 0f9fc7ddf102c81abcf65992656aa7676add1e18..277ce464f1b7571b8b6fcbe0f8a514ea7126dc8c 100644
+--- a/packages/core/src/plugin/internal.ts
++++ b/packages/core/src/plugin/internal.ts
+@@ -119,6 +119,8 @@ import { IdentityPlugin } from "./identity.js"
+ import { ForkNoticePlugin } from "./fork-notice.js"
+ import { HomeMemoryPlugin } from "./home-memory.js"
+ import { PlanPlugin } from "./plan.js"
++import { TeamTunePlugin } from "./teamtune.js"
++import { TeamTune } from "../session/teamtune.js"
+ import { GoalPlugin } from "./goal.js"
+ import { ModelsDevPlugin } from "./models-dev.js"
+ import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
+@@ -193,6 +195,7 @@ const nodes = [
+   SessionSearch.node,
+   SessionSearchBuild.node,
+   SubagentJob.node,
++  TeamTune.node,
+   SharedCache.node,
+   Shell.node,
+   ShellSelect.node,
+@@ -228,6 +231,7 @@ const pre = [
+   PlanPlugin.Plugin,
+   CommandPlugin.Plugin,
+   GoalPlugin.Plugin,
++  TeamTunePlugin.Plugin,
+   SkillPlugin.Plugin,
+   VcsHgPlugin.Plugin,
+   ModelsDevPlugin,
+diff --git a/packages/core/src/plugin/teamtune.ts b/packages/core/src/plugin/teamtune.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..457dd5cfc6ee161ee975f14a08bfc238a2559352
+--- /dev/null
++++ b/packages/core/src/plugin/teamtune.ts
+@@ -0,0 +1,264 @@
++export * as TeamTunePlugin from "./teamtune.js"
++
++import { Message, ToolFailure } from "@opencode/ai/effect"
++import { SubagentTool } from "../tool/plugin/subagent.js"
++import { SubagentJob } from "../session/subagent-job.js"
++import { define } from "@opencode/plugin/effect/plugin"
++import { Effect, Schema } from "effect"
++import { Config } from "../config.js"
++import { SubagentDepth } from "../session/subagent-depth.js"
++import { Agent } from "../agent.js"
++import { Location } from "../location.js"
++import { Model } from "../model.js"
++import { Rpc } from "../rpc.js"
++import { Session } from "../session.js"
++import { SessionMessage } from "../session/message.js"
++import { TeamTune } from "../session/teamtune.js"
++
++const target = Schema.Struct({ sessionID: Session.ID })
++const output = Schema.Struct({
++  version: Schema.Literal(1),
++  enabled: Schema.Boolean,
++  allowed: Schema.optionalKey(Schema.Boolean),
++  worker: Schema.optionalKey(Model.Ref),
++  limit: Schema.Int,
++  active: Schema.Int,
++})
++const errors = { unavailable: Schema.Undefined }
++const Definition = Rpc.define({
++  id: "overtune.team",
++  methods: {
++    get: { input: target, output, errors },
++    configure: { input: Schema.Struct({ ...target.fields, ...TeamTune.Settings.fields }), output, errors },
++    disable: { input: target, output, errors },
++  },
++  events: {},
++})
++
++export const Plugin = define({
++  id: "overtune.team",
++  effect: Effect.fn(function* (ctx) {
++    const agents = yield* Agent.Service
++    const config = yield* Config.Service
++    const sessions = yield* Session.Service
++    const models = yield* Model.Service
++    const location = yield* Location.Service
++    const team = yield* TeamTune.Service
++    const authorize = yield* SubagentTool.authorize
++    const subagents = yield* SubagentJob.Service
++    yield* ctx.session.hook("context", (event) =>
++      Effect.gen(function* () {
++        if (event.agent !== TeamTune.id || !event.tools[TeamTune.tool]) return
++        const selection = team.selection(event.sessionID)
++        const task = selection?.task
++        if (!selection || !task) return
++        // Anchor to the granting task or report, so tool steps retain the previous request's cache point.
++        const index = event.messages.findLastIndex(
++          (m) =>
++            m.role === "user" &&
++            (m.id === task || (Schema.is(SessionMessage.ID)(m.id) && selection.receipts.has(m.id))),
++        )
++        const anchor = event.messages[index]?.id
++        if (!anchor) return
++        const parent = yield* sessions.get(event.sessionID)
++        const profile = yield* agents.get(event.agent)
++        if (
++          !profile ||
++          !TeamTune.marked(profile) ||
++          parent.agent !== event.agent ||
++          parent.parentID ||
++          !TeamTune.allowed(parent, profile) ||
++          parent.location.directory !== location.directory ||
++          parent.location.workspaceID !== location.workspaceID ||
++          !(yield* TeamTune.available(models, selection.worker))
++        )
++          return
++        const hints = yield* team.advice(parent, profile, agents, selection, anchor, event.messages.length - index)
++        if (selection !== team.selection(parent.id) || task !== selection.task) return
++        // Replay in reverse so offsets refer to the original messages, not earlier insertions.
++        for (const { offset, text } of hints.toReversed()) event.messages.splice(index + offset, 0, Message.user(text))
++      }).pipe(Effect.catch(() => Effect.void)),
++    )
++    yield* ctx.tool
++      .transform((editor) =>
++        editor.add({
++          name: TeamTune.tool,
++          options: { codemode: false, permission: "subagent" },
++          input: Schema.Struct({
++            agent: SubagentTool.Input.fields.agent,
++            description: Schema.NonEmptyString,
++            prompt: Schema.NonEmptyString,
++            sessionID: Schema.optionalKey(Session.ID),
++          }),
++          output: SubagentTool.Output,
++          description:
++            "Delegate one background task with goal, revision, scope and verification. Omit sessionID for fresh context. An idle worker with the same agent and compatible revision can continue if its history helps. Reports arrive automatically.",
++          execute: (input, context) =>
++            Effect.gen(function* () {
++              const parentID = context.sessionID
++              const grant = yield* TeamTune.Grant
++              if (context.agent !== TeamTune.id || !grant || context.codemode || context.automation)
++                return yield* new ToolFailure({ message: "TeamTune requires a new user task" })
++              if (grant.selection !== team.selection(parentID) || grant.selection.task !== grant.task)
++                return yield* new ToolFailure({ message: "TeamTune selection changed" })
++              const { agent } = yield* authorize(input.agent, context)
++              const selection = grant.selection
++              const call = JSON.stringify([context.messageID, context.id])
++              const childID = input.sessionID ?? Session.ID.create()
++              const validate = Effect.gen(function* () {
++                const parent = yield* sessions.get(parentID)
++                const profile = parent.agent && (yield* agents.get(parent.agent))
++                if (
++                  parent.agent !== TeamTune.id ||
++                  parent.parentID ||
++                  !TeamTune.marked(profile) ||
++                  !TeamTune.allowed(parent, profile) ||
++                  selection !== team.selection(parentID) ||
++                  grant.task !== selection.task ||
++                  parent.location.directory !== location.directory ||
++                  parent.location.workspaceID !== location.workspaceID
++                )
++                  return yield* new ToolFailure({ message: "TeamTune selection changed" })
++                if (!(yield* TeamTune.available(models, selection.worker)))
++                  return yield* new ToolFailure({ message: "TeamTune worker is unavailable" })
++              })
++              const validateChild = Effect.gen(function* () {
++                const child = yield* sessions.get(childID)
++                const bound = yield* team.worker(childID)
++                if (
++                  child.parentID !== parentID ||
++                  child.agent !== agent.id ||
++                  !TeamTune.same(child.model, selection.worker) ||
++                  bound?.agent !== agent.id ||
++                  !TeamTune.same(bound, selection.worker) ||
++                  child.location.directory !== location.directory ||
++                  child.location.workspaceID !== location.workspaceID
++                )
++                  return yield* new ToolFailure({ message: "Incompatible TeamTune child" })
++              })
++              // Hold the mutex only through reservation and handoff. Prompt hooks, permission
++              // questions and progress callbacks can call back into the server.
++              yield* Effect.uninterruptibleMask((restore) =>
++                Effect.gen(function* () {
++                  yield* Effect.gen(function* () {
++                    yield* validate
++                    if (selection.calls.has(call)) return yield* new ToolFailure({ message: "Duplicate TeamTune call" })
++                    const active = yield* team.active(parentID, sessions.active)
++                    if (active.has(childID) || active.size >= selection.limit)
++                      return yield* new ToolFailure({
++                        message: "TeamTune busy. Wait for a report before the next wave.",
++                      })
++                    if (input.sessionID) yield* validateChild
++                    selection.calls.add(call)
++                    team.reserve(parentID, childID)
++                  }).pipe(team.lock(parentID))
++                  yield* Effect.gen(function* () {
++                    if (!input.sessionID) {
++                      yield* team.bind(childID, selection.worker, agent.id)
++                      yield* sessions
++                        .create({
++                          id: childID,
++                          parentID,
++                          title: input.description,
++                          agent: agent.id,
++                          model: selection.worker,
++                        })
++                        .pipe(Effect.provideService(TeamTune.Admission, childID))
++                    }
++                    yield* restore(context.progress({ sessionID: childID, status: "running" }))
++                    yield* validate
++                    yield* validateChild
++                    const prompt = yield* sessions
++                      .prompt({
++                        sessionID: childID,
++                        resume: false,
++                        text: input.sessionID
++                          ? input.prompt
++                          : "You are a subagent spawned by another session. Do not delegate.\n" + input.prompt,
++                      })
++                      .pipe(Effect.provideService(TeamTune.Admission, childID))
++                    yield* Effect.gen(function* () {
++                      yield* validate
++                      yield* validateChild
++                      selection.children.set(childID, { task: grant.task, notices: new Set() })
++                      yield* subagents
++                        .start({
++                          kind: "subagent",
++                          parentSessionID: parentID,
++                          childSessionID: childID,
++                          agent: agent.name,
++                          description: input.description,
++                        })
++                        .pipe(
++                          Effect.onError(() =>
++                            Effect.sync(() => {
++                              selection.children.delete(childID)
++                            }),
++                          ),
++                        )
++                    }).pipe(
++                      team.lock(parentID),
++                      Effect.onError(() =>
++                        sessions.cancelInbox({ sessionID: childID, inboxID: prompt.id }).pipe(Effect.ignore),
++                      ),
++                    )
++                  }).pipe(Effect.ensuring(Effect.sync(() => team.release(parentID, childID))))
++                }),
++              )
++              const output = SubagentTool.backgroundResult(
++                childID,
++                false,
++                "After the report, this sessionID is optional for related work needing the same history. Omit it for a fresh start.",
++              )
++              return { output, content: output.output, metadata: { sessionID: childID, status: output.status } }
++            }).pipe(
++              Effect.mapError((error) =>
++                error instanceof ToolFailure ? error : new ToolFailure({ message: error.message, error }),
++              ),
++            ),
++        }),
++      )
++      .pipe(Effect.orDie)
++    const update = (sessionID: Session.ID, change?: typeof TeamTune.Settings.Type | "disable") =>
++      Effect.gen(function* () {
++        const session = yield* sessions.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
++        if (
++          !session ||
++          session.location.directory !== location.directory ||
++          session.location.workspaceID !== location.workspaceID
++        )
++          return yield* Effect.fail("Session unavailable at this location")
++        const agent = (yield* agents.select(session.agent)).info
++        const lead = !session.parentID && session.agent === TeamTune.id && TeamTune.marked(agent)
++        const allowed =
++          TeamTune.allowed(session, agent) &&
++          (yield* SubagentDepth.reached(session, sessions, config).pipe(Effect.orElseSucceed(() => 0))) === undefined
++        if (!lead || !allowed || change === "disable") yield* team.disable(sessionID)
++        if (change && change !== "disable") {
++          if (!lead) return yield* Effect.fail("Select the TeamTune primary profile first")
++          if (allowed && !(yield* TeamTune.available(models, change.worker)))
++            return yield* Effect.fail("Worker model or variant unavailable")
++          if (allowed) yield* team.configure(sessionID, change)
++        }
++        const settings = yield* team.settings(sessionID)
++        return {
++          version: 1 as const,
++          enabled: !!team.selection(sessionID),
++          allowed,
++          ...(settings ?? { limit: 2 }),
++          active: (yield* team.active(sessionID, sessions.active)).size,
++        }
++      }).pipe(team.lock(sessionID))
++    yield* ctx.rpc
++      .register(Definition, {
++        get: (input, call) => update(input.sessionID).pipe(Effect.mapError((e) => call.error("unavailable", e))),
++        configure: (input, call) =>
++          update(input.sessionID, { worker: input.worker, limit: input.limit }).pipe(
++            Effect.mapError((e) => call.error("unavailable", e)),
++          ),
++        disable: (input, call) =>
++          update(input.sessionID, "disable").pipe(Effect.mapError((e) => call.error("unavailable", e))),
++      })
++      .pipe(Effect.orDie)
++  }),
++})
+diff --git a/packages/core/src/session.ts b/packages/core/src/session.ts
+index 64f9b5288f06107e7f06c0f6eb052510a496afb1..9b1bd088f9e1504b4a32604bb2f799c8039221c4 100644
+--- a/packages/core/src/session.ts
++++ b/packages/core/src/session.ts
+@@ -27,6 +27,7 @@ import { App } from "./app.js"
+ import { Slug } from "./util/slug.js"
+ import path from "path"
+ import { SessionRunner } from "./session/runner/index.js"
++import { TeamTune } from "./session/teamtune.js"
+ import { SessionStore } from "./session/store.js"
+ import { SessionExecution } from "./session/execution.js"
+ import {
+@@ -144,6 +145,7 @@ export interface Interface {
+     },
+     InvalidListCursorError
+   >
++  readonly supervised: (session: SessionSchema.Info) => Effect.Effect<boolean>
+   readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError | FolderNotFoundError>
+   readonly fork: (
+     input: ForkInput,
+@@ -305,6 +307,7 @@ const layer = Layer.effect(
+     const environments = yield* SessionEnvironment.Service
+     const locations = yield* LocationServiceMap.Service
+     const environmentLookup = yield* Environments.Service
++    const team = yield* TeamTune.Service
+     const sessions = yield* Session.make()
+     const mediaBlob = (session: SessionSchema.Info) => SessionBlob.enabledFor(instances, session)
+     // An unreachable environment, such as an offline machine or a cold sandbox, doesn't count as missing.
+@@ -319,12 +322,16 @@ const layer = Layer.effect(
+       Object.hasOwn(SessionEvent.Durable.cases, item.type)
+
+     const result = Service.of({
++      supervised: sessions.supervised,
+       create: Effect.fn("Session.create")(function* (input) {
+         const sessionID = input.id ?? SessionSchema.ID.create()
+         const recorded = yield* store.get(sessionID)
+         if (recorded) return recorded
+         const parent = input.parentID ? yield* store.get(input.parentID) : undefined
+         if (input.parentID && parent === undefined) return yield* new NotFoundError({ sessionID: input.parentID })
++        // This parent isn't available for unsupervised child creation.
++        if (parent && (yield* TeamTune.Admission) !== sessionID && (yield* sessions.supervised(parent)))
++          return yield* new NotFoundError({ sessionID: parent.id })
+         if (parent && (yield* folderMissing(parent.location)))
+           return yield* new FolderNotFoundError({ directory: parent.location.directory })
+         const location = parent?.location ?? (input.location && LocationServiceMap.canonical(input.location))
+@@ -447,7 +454,9 @@ const layer = Layer.effect(
+         // path, and a report admitted just before the parent's deletion wakes an execution whose
+         // lifecycle write then fails on the deleted row.
+         yield* environments.clear(sessionID)
+-        yield* bus.publish(SessionEvent.Deleted, { sessionID })
++        yield* bus
++          .publish(SessionEvent.Deleted, { sessionID })
++          .pipe(Effect.andThen(team.remove(sessionID)), team.lock(sessionID))
+         yield* bus.remove(sessionID)
+         yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
+       }),
+@@ -634,6 +643,7 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.gl
+     SessionModelTransport.node,
+     aiClient,
+     SessionStore.node,
++    TeamTune.node,
+     Instance.node,
+     SessionInbox.node,
+     SessionMove.node,
+diff --git a/packages/core/src/session/background.ts b/packages/core/src/session/background.ts
+index 966b5e9930505fba326225cde9638602494ed6b1..841b28043dc56640c8667cd6b8e09115b2cbfad4 100644
+--- a/packages/core/src/session/background.ts
++++ b/packages/core/src/session/background.ts
+@@ -43,7 +43,7 @@ export const outstanding = Effect.fnUntraced(function* (
+     descends(store, parents, recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID, sessionID),
+   )
+   const items: OutstandingItem[] = owned.map((recovery) => {
+-    if (recovery.kind === "codemode") return recovery
++    if (recovery.kind === "codemode" || recovery.kind === "image") return recovery
+     if (recovery.kind === "shell")
+       return {
+         kind: "shell" as const,
+@@ -51,9 +51,13 @@ export const outstanding = Effect.fnUntraced(function* (
+         shellID: recovery.shellID,
+         command: recovery.command,
+       }
+-    if (recovery.kind === "image")
+-      return { kind: "image" as const, sessionID: recovery.sessionID, path: recovery.path, model: recovery.model }
+-    if (recovery.kind === "video") return { kind: "video" as const, sessionID: recovery.sessionID, path: recovery.path }
++    if (recovery.kind === "video")
++      return {
++        kind: "video" as const,
++        sessionID: recovery.sessionID,
++        path: recovery.path,
++        jobID: recovery.jobID ?? recovery.videoID,
++      }
+     return {
+       kind: "subagent" as const,
+       sessionID: recovery.parentSessionID,
+diff --git a/packages/core/src/session/compaction.ts b/packages/core/src/session/compaction.ts
+index a9cbcdb81d215a19de311ef0540d64bd51872dc8..2acb3ac8f1fdd16e6e893cfc1ff49c8fbf3e06d2 100644
+--- a/packages/core/src/session/compaction.ts
++++ b/packages/core/src/session/compaction.ts
+@@ -34,6 +34,7 @@ import { SessionRunnerModel } from "./runner/model.js"
+ import { SessionRunnerRetry } from "./runner/retry.js"
+ import { toLLMMessages } from "./runner/to-llm-message.js"
+ import { SessionRecentText } from "./recent-text.js"
++import { TeamTune } from "./teamtune.js"
+ import { SessionStore } from "./store.js"
+ import { contentFilterError, toSessionError } from "./to-session-error.js"
+ import { SessionUsage } from "./usage.js"
+@@ -266,6 +267,7 @@ export const layer = Layer.effect(
+     const db = (yield* Database.Service).db
+     const requests = yield* SessionModelRequest.Service
+     const store = yield* SessionStore.Service
++    const team = yield* TeamTune.Service
+
+     const scope = yield* Scope.Scope
+     const precomputed = new Map<SessionContext.Loaded["session"]["id"], Precomputed>()
+@@ -286,7 +288,8 @@ export const layer = Layer.effect(
+       buffer: Settings["buffer"],
+       native: boolean,
+     ) {
+-      const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
++      const pinned = context.session.parentID && (yield* team.worker(context.session.id))
++      const agent = native || pinned ? undefined : yield* agents.get(Agent.ID.make("compaction"))
+       const model =
+         (agent?.model &&
+           (yield* models
+@@ -621,14 +624,18 @@ export const layer = Layer.effect(
+             const retained = recentUserMessages(history, context.model, keep)
+             const response = yield* llm
+               .compact(request, { ...prepared.options, mechanism: "trigger" })
+-              .pipe(Effect.provideContext(prepared.context ?? Context.empty()))
++              .pipe(
++                SessionModelRequest.guard(context.model),
++                Effect.provideContext(prepared.context ?? Context.empty()),
++              )
+             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
+           })
+         }
+         if (ai.canCompact(request)) {
+-          return llm
+-            .compact(request, { mechanism: "endpoint", http: prepared.options.http })
+-            .pipe(Effect.flatMap((response) => toResult(response.replacement, response.usage)))
++          return llm.compact(request, { mechanism: "endpoint", http: prepared.options.http }).pipe(
++            SessionModelRequest.guard(context.model),
++            Effect.flatMap((response) => toResult(response.replacement, response.usage)),
++          )
+         }
+         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.api.name}`)
+       }
+@@ -834,7 +841,7 @@ export const layer = Layer.effect(
+       const sessionID = context.session.id
+       const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
+
+-      return llm.stream(request, prepared.options).pipe(
++      return SessionModelRequest.stream(llm, context.model, request, prepared.options).pipe(
+         Stream.provideContext(prepared.context ?? Context.empty()),
+         Stream.runFoldEffect(
+           (): Streamed => ({ text: "" }),
+@@ -1022,6 +1029,7 @@ export const node = makeLocationNode({
+     SessionModelRequest.node,
+     SessionRunnerModel.node,
+     SessionStore.node,
++    TeamTune.node,
+   ],
+ })
+
+diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/context.ts
+index 7208fb270c19a9dd61ed213d73704f3673601118..8d906db24f6cc08b3dc4f3a1635afc8ab2f9e6df 100644
+--- a/packages/core/src/session/context.ts
++++ b/packages/core/src/session/context.ts
+@@ -47,6 +47,7 @@ import { SessionStore } from "./store.js"
+ import { ThinkingSignature } from "./thinking-signature.js"
+ import { SessionBlob } from "./blob.js"
+ import type { AttachmentPaths } from "./runner/to-llm-message.js"
++import { TeamTune } from "./teamtune.js"
+ import { SubagentDepth } from "./subagent-depth.js"
+
+ export interface Selection {
+@@ -106,6 +107,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Se
+ const layer = Layer.effect(
+   Service,
+   Effect.gen(function* () {
++    const team = yield* TeamTune.Service
+     const agents = yield* Agent.Service
+     const builtins = yield* InstructionBuiltIns.Service
+     const model = yield* Model.Service
+@@ -138,7 +140,56 @@ const layer = Layer.effect(
+     const resolveModel = (
+       session: SessionSchema.Info,
+       request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
+-    ) => models.resolve(session, model.available, request).pipe(Effect.map(signatures.apply))
++    ) =>
++      Effect.gen(function* () {
++        const worker = session.parentID && (yield* team.worker(session.id))
++        const assignment = team.assignment(session)
++        if (session.parentID && !worker) {
++          const parent = yield* store.get(session.parentID)
++          if (
++            parent?.agent === TeamTune.id &&
++            (team.selection(parent.id) || TeamTune.marked(yield* agents.get(parent.agent)))
++          )
++            return yield* new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })
++        }
++        if (
++          worker &&
++          (!assignment ||
++            ((yield* TeamTune.Continuation) !== assignment && !(yield* team.running(session.id))) ||
++            worker.agent !== session.agent ||
++            (request.kind === "primary" && request.agent !== worker.agent) ||
++            !TeamTune.same(session.model, worker) ||
++            !(yield* TeamTune.available(model, worker)))
++        )
++          return yield* new SessionRunnerModel.ModelUnavailableError({
++            providerID: worker.providerID,
++            modelID: worker.id,
++          })
++        const result = yield* models.resolve(session, model.available, request)
++        if (worker && session.parentID) {
++          const parent = yield* store.get(session.parentID)
++          const lead = parent?.agent === TeamTune.id ? yield* agents.get(parent.agent) : undefined
++          if (
++            !parent ||
++            !TeamTune.marked(lead) ||
++            !TeamTune.allowed(parent, lead) ||
++            team.assignment(session) !== assignment
++          )
++            return yield* new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })
++        }
++        // Router hooks may substitute a hidden same-provider model after selection.
++        if (worker && !TeamTune.same(result.ref, worker))
++          return yield* new SessionRunnerModel.ModelUnavailableError({
++            providerID: worker.providerID,
++            modelID: worker.id,
++          })
++        const resolved = signatures.apply(result)
++        if (!worker || !assignment) return resolved
++        return {
++          ...resolved,
++          beforeSend: Effect.suspend(() => (team.assignment(session) === assignment ? Effect.void : Effect.interrupt)),
++        }
++      })
+
+     const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (session: SessionSchema.Info) {
+       const agent = yield* agents.get(Agent.ID.make("title"))
+@@ -207,7 +258,9 @@ const layer = Layer.effect(
+           { concurrency: "unbounded" },
+         )
+       // The flag alone isn't enough: the plugin that runs agent() and llm() registers only if it was on at startup.
+-      const codeModeAgents = agentsFlag && agentsImplementation !== undefined
++      const lead = TeamTune.marked(agent.info)
++      const supervised = lead || !!(session.parentID && (yield* team.worker(sessionID)))
++      const codeModeAgents = !supervised && agentsFlag && agentsImplementation !== undefined
+       const fallbackRef = session.model ?? agent.info.model
+       const policyModel = selected?.info ?? (fallbackRef && Model.Info.default(fallbackRef.providerID, fallbackRef.id))
+       const full = fullCodeMode && Tool.codeModeAvailable(policy)
+@@ -220,14 +273,21 @@ const layer = Layer.effect(
+       const delegate =
+         !Permission.Policy.isActionDenied(policy, "subagent") &&
+         (yield* SubagentDepth.reached(session, store, config)) === undefined
++      if ((!lead || !delegate) && team.selection(sessionID)) yield* team.disable(sessionID).pipe(team.lock(sessionID))
+       if (!delegate) available.hidden.add("subagent")
++      if (!lead || !delegate || !team.selection(sessionID)) available.hidden.add(TeamTune.tool)
++      if (supervised) for (const name of TeamTune.alternatives) available.hidden.add(name)
+       const tools = yield* registry.snapshot(policy, {
+         mode,
+         services,
+         // `opencode://` reaches this server's own API, which a confined workspace environment must not.
+         api: Context.make(
+           CodeModeApi.Service,
+-          environment.id === Environment.localID ? (opencodeApi ? api : CodeModeApi.disabled) : CodeModeApi.unavailable,
++          environment.id === Environment.localID
++            ? opencodeApi && !supervised
++              ? api
++              : CodeModeApi.disabled
++            : CodeModeApi.unavailable,
+         ).pipe(Context.add(Location.Service, location)),
+         agents: agentRunner,
+         // An agent that can't run `execute` keeps every tool direct, so give it the flag-off policy.
+@@ -285,13 +345,43 @@ const layer = Layer.effect(
+       const model = yield* resolveModel(selection.session, { kind: "primary", agent: selection.agent.id })
+       const history = yield* SessionHistory.entriesForRunner(db, selection.session.id, selection.instructions, model)
+       const messages = history.entries.map((entry) => entry.message)
++      const supervised = team.selection(selection.session.id)
++      const task = supervised?.task
++      const latest = task && messages.findLast((message) => message.type === "user" || message.type === "synthetic")
++      const grant =
++        TeamTune.marked(selection.agent.info) &&
++        supervised &&
++        task &&
++        latest &&
++        (latest.id === task || supervised.receipts.has(latest.id))
++          ? { selection: supervised, task }
++          : undefined
++      const tools: Tool.Snapshot = !grant
++        ? selection.tools
++        : {
++            ...selection.tools,
++            execute: (input) => selection.tools.execute(input).pipe(Effect.provideService(TeamTune.Grant, grant)),
++          }
++      const worker = grant?.selection.worker
++      const initial = worker
++        ? [
++            ...history.initial,
++            {
++              key: Instructions.Key.make("overtune/teamtune"),
++              text: `TeamTune: worker ${worker.providerID}/${worker.id}${worker.variant ? "#" + worker.variant : ""}, at most ${grant.selection.limit} concurrent workers. Use only teamtune_delegate. Respect user restrictions and verify reports.`,
++            },
++          ]
++        : history.initial
+       return {
+         session: selection.session,
+         agent: selection.agent,
+         model,
+-        initial: history.initial,
++        initial,
+         messages,
+-        tools: selection.tools,
++        tools:
++          grant || !supervised
++            ? tools
++            : { ...tools, definitions: tools.definitions.filter((tool) => tool.name !== TeamTune.tool) },
+         attachmentPaths: yield* attachmentPaths(messages),
+       }
+     })
+@@ -320,6 +410,7 @@ export const node = makeLocationNode({
+   layer,
+   deps: [
+     Agent.node,
++    TeamTune.node,
+     BlobStore.node,
+     CodeModeAgents.node,
+     CodeModeApi.node,
+diff --git a/packages/core/src/session/execution.ts b/packages/core/src/session/execution.ts
+index bfc33ea6d524dc2cc6a7d16e3c0d93931e548879..25cc85afe87a73071984b5ac547cc84c77e2eca0 100644
+--- a/packages/core/src/session/execution.ts
++++ b/packages/core/src/session/execution.ts
+@@ -13,6 +13,7 @@ import { SubagentReport } from "./execution/subagent-report.js"
+ import { SessionRunCoordinator } from "./run-coordinator.js"
+ import { SessionRunner } from "./runner/index.js"
+ import { SessionSchema } from "./schema.js"
++import { TeamTune } from "./teamtune.js"
+ import { SessionStore } from "./store.js"
+ import { SessionSynthetic } from "./synthetic.js"
+ import { toSessionError } from "./to-session-error.js"
+@@ -97,7 +98,9 @@ export const layer = Layer.effect(
+     const wake = (sessionID: SessionSchema.ID) =>
+       Effect.suspend(() => (holder.coordinator ? holder.coordinator.wake(sessionID) : Effect.void))
+     const background = CodeModeJob.make(jobs, yield* SessionSynthetic.make(wake), scope)
++    const team = yield* TeamTune.Service
+     const subagentReport = SubagentReport.make({
++      team,
+       store,
+       jobs,
+       inbox,
+@@ -126,6 +129,12 @@ export const layer = Layer.effect(
+     ): Effect.fn.Return<void, SessionRunner.RunError> {
+       const session = yield* store.get(sessionID)
+       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
++      // A native notice may wake a worker after its subagent job has settled. Only this
++      // drain can use the handoff; a later load of an idle worker is still denied.
++      const assignment = team.assignment(session)
++      const continuation =
++        assignment?.notices.size &&
++        (yield* inbox.list(sessionID)).some((item) => item.type === "synthetic" && assignment.notices.delete(item.id))
+       const result = yield* SessionRunner.Service.use((runner) =>
+         runner.drain({
+           sessionID,
+@@ -135,8 +144,15 @@ export const layer = Layer.effect(
+           stopReason: (reason) => stop(sessionID, reason),
+         }),
+       ).pipe(
++        Effect.provideService(TeamTune.Continuation, continuation ? assignment : undefined),
+         Effect.provideServiceEffect(CodeModeJob.Current, background),
+         instances.provide(session),
++        // A revoked send is a user stop. An unclassified interruption would preserve the claim for restart.
++        Effect.onInterrupt(() =>
++          assignment && team.assignment(session) !== assignment
++            ? stop(sessionID, "user").pipe(Effect.asVoid)
++            : Effect.void,
++        ),
+         Effect.tapCause((cause) =>
+           Cause.hasInterruptsOnly(cause)
+             ? Effect.void
+@@ -239,7 +255,7 @@ function publishTerminal(
+ export const node = makeGlobalNode({
+   service: Service,
+   layer,
+-  deps: [SessionStore.node, Instance.node, Bus.node, Database.node, Job.node, SessionInbox.node],
++  deps: [TeamTune.node, SessionStore.node, Instance.node, Bus.node, Database.node, Job.node, SessionInbox.node],
+ })
+
+ /** Low-level compatibility layer for callers that only need durable Session recording. */
+diff --git a/packages/core/src/session/execution/restart.ts b/packages/core/src/session/execution/restart.ts
+index ce49c84e01e4ab9687a258c766de5d8743964477..cde914c467bc98eda16900b5b444ddea3dc7d0fd 100644
+--- a/packages/core/src/session/execution/restart.ts
++++ b/packages/core/src/session/execution/restart.ts
+@@ -34,6 +34,7 @@ import { SessionExecution } from "../execution.js"
+ import { SessionHistory } from "../history.js"
+ import { SessionMessage } from "../message.js"
+ import { SessionSchema } from "../schema.js"
++import { TeamTune } from "../teamtune.js"
+ import { SessionStore } from "../store.js"
+ import { SessionInboxTable, SessionPartTable } from "../sql.js"
+ import { ShellResult } from "../../shell/result.js"
+@@ -117,6 +118,7 @@ export const layer = (options?: Options) =>
+       const execution = yield* SessionExecution.Service
+       const bus = yield* Bus.Service
+       const jobs = yield* Job.Service
++      const team = yield* TeamTune.Service
+       const sessions = yield* Session.Service
+       const instances = yield* Instance.Service
+       const snapshots = yield* CodeModeSnapshots.Service
+@@ -947,6 +949,7 @@ export const layer = (options?: Options) =>
+           recovery,
+           notificationID,
+         }).pipe(
++          team.report({ notificationID, recovery }),
+           // A deleted parent owes nothing to the report; clear its row.
+           Effect.catchTag("Session.NotFoundError", () => jobs.completeBackground(notificationID)),
+           // Retain the outbox row for the next boot: the notification ID is
+@@ -1419,6 +1422,7 @@ export const node = makeGlobalNode({
+   service: Service,
+   layer: layer(),
+   deps: [
++    TeamTune.node,
+     SessionStore.node,
+     SessionExecution.node,
+     Bus.node,
+diff --git a/packages/core/src/session/execution/subagent-report.ts b/packages/core/src/session/execution/subagent-report.ts
+index de1725a8881362847b543a5c4ca38d2be09fe684..63a42a809d56cd7b884d6ccb4a4e58a0d08c2e67 100644
+--- a/packages/core/src/session/execution/subagent-report.ts
++++ b/packages/core/src/session/execution/subagent-report.ts
+@@ -8,6 +8,7 @@ import { SessionBackground } from "../background.js"
+ import { SessionInbox } from "../inbox.js"
+ import { SessionMessage } from "../message.js"
+ import type { SessionSchema } from "../schema.js"
++import type { TeamTune } from "../teamtune.js"
+ import type { SessionStore } from "../store.js"
+ import { SubagentCompletion } from "../subagent-completion.js"
+
+@@ -22,6 +23,7 @@ export type Period = {
+ }
+
+ export type Deps = {
++  readonly team: Pick<TeamTune.Service["Service"], "report">
+   readonly store: Pick<SessionStore.Interface, "get" | "lastAssistantAfter" | "release">
+   readonly jobs: Job.Interface
+   readonly inbox: Inbox
+@@ -221,7 +223,7 @@ export const make = (deps: Deps) => {
+         const current = box.postCommit
+         if (current.type === "none") return Effect.void
+         if (current.type === "cleanup") return deps.jobs.completeBackground(current.notificationID)
+-        return deliverReport(current.report)
++        return deliverReport(current.report).pipe(deps.team.report(current.report))
+       }),
+     )
+
+diff --git a/packages/core/src/session/generate.ts b/packages/core/src/session/generate.ts
+index 616e588f92892df7a7a84eb1a5c94c0937004aa0..9256be5b16ab7d37389107f6477d8e18324cdc35 100644
+--- a/packages/core/src/session/generate.ts
++++ b/packages/core/src/session/generate.ts
+@@ -123,7 +123,9 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input:
+       providerID: prepared.model.ref.providerID,
+       modelID: prepared.model.ref.id,
+     })
+-    const send = llm.generate(prepared.prepared.request, prepared.prepared.options).pipe(ModelRetry.retry)
++    const send = llm
++      .generate(prepared.prepared.request, prepared.prepared.options)
++      .pipe(SessionModelRequest.guard(prepared.model), ModelRetry.retry)
+     // Providers or gateways that only accept tool_choice: "auto" reject named toolChoice (#45953). Fall back once to
+     // "auto" with only the output tool offered, nudging the model to call it.
+     const response = yield* input.output === undefined
+@@ -142,7 +144,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input:
+                 },
+                 prepared.prepared.options,
+               )
+-              .pipe(ModelRetry.retry),
++              .pipe(SessionModelRequest.guard(prepared.model), ModelRetry.retry),
+           ),
+         )
+     const usage = SessionUsage.record(response.usage, prepared.model.cost)
+diff --git a/packages/core/src/session/inbox.ts b/packages/core/src/session/inbox.ts
+index b7c15ee04402bb19be8b4c2f6e16e30d4420bf32..0951b75bd20de597f9038d69fc6e23a934829ae5 100644
+--- a/packages/core/src/session/inbox.ts
++++ b/packages/core/src/session/inbox.ts
+@@ -306,6 +306,16 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
+
+   return {
+     list: (sessionID: SessionSchema.ID) => list(db, sessionID),
++    cancelSynthetic: (sessionID: SessionSchema.ID, matches: (metadata: SyntheticPayload["metadata"]) => boolean) =>
++      serialized(
++        sessionID,
++        Effect.gen(function* () {
++          for (const row of yield* listRows(db, sessionID)) {
++            if (row.type === "synthetic" && matches(decodeSynthetic(row.payload).metadata))
++              yield* bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: row.id })
++          }
++        }),
++      ),
+     serialized,
+     promote,
+     reconcile,
+diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
+index ecfaafc98650ef46dd0b100fff0098fa867ad714..5f827fd23ce11933b7ef569cb7a2d0fe1b625273 100644
+--- a/packages/core/src/session/model-request.ts
++++ b/packages/core/src/session/model-request.ts
+@@ -2,6 +2,7 @@ export * as SessionModelRequest from "./model-request.js"
+
+ import {
+   ai,
++  type AI,
+   AssistantMessage,
+   GenerationOptions,
+   type GenerationOptionsFields,
+@@ -74,6 +75,23 @@ const OUTPUT_TOKEN_MIN = 1_024
+ /** Tool errors, plus the user declining a permission or dismissing a question. */
+ export type ExecuteError = Tool.Error | Permission.DeclinedError | QuestionTool.CancelledError
+
++// The AI client may start work as soon as stream() is called. Keep that call behind
++// the check, and do not interrupt a stream that has already been opened.
++export const stream = (
++  llm: AI.Interface,
++  model: SessionRunnerModel.Resolved,
++  request: LLMRequest,
++  options: StreamOptions,
++) => {
++  const open = () => llm.stream(request, options)
++  return model.beforeSend ? Stream.unwrap(Effect.map(model.beforeSend, open)) : open()
++}
++
++export const guard =
++  (model: SessionRunnerModel.Resolved) =>
++  <A, E, R>(send: Effect.Effect<A, E, R>) =>
++    model.beforeSend ? Effect.andThen(model.beforeSend, send) : send
++
+ export interface Prepared<Event = SessionRequest> {
+   readonly event: Event
+   readonly request: LLMRequest
+@@ -570,6 +588,7 @@ export const layer = Layer.effect(
+       const hasHttpHooks =
+         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
+         (yield* hooks.has("session", "http.response", model.ref.providerID))
++      const beforeSend = model.beforeSend
+       const http: StreamOptions["http"] = hasHttpHooks
+         ? (req, handler) =>
+             Effect.gen(function* () {
+@@ -592,6 +611,7 @@ export const layer = Layer.effect(
+                         before.request.headers.get("content-type") ?? undefined,
+                       )
+                     : HttpClientRequest.fromWeb(before.request)
++              if (beforeSend) yield* beforeSend
+               const res = yield* handler(sent)
+               const response = new Response(
+                 [204, 205, 304].includes(res.status) ? null : yield* Stream.toReadableStreamEffect(res.stream),
+@@ -599,7 +619,9 @@ export const layer = Layer.effect(
+               )
+               return yield* reply(sent, response)
+             })
+-        : undefined
++        : beforeSend
++          ? (req, handler) => Effect.andThen(beforeSend, () => handler(req))
++          : undefined
+       // HTTP hooks wrap every HTTP request, including the WebSocket fallback path. The route decides
+       // which transport actually carries the request, so both hook families are always offered.
+       const interceptor: SessionModelTransport.Interceptor | undefined =
+@@ -612,11 +634,15 @@ export const layer = Layer.effect(
+                     url: connect.url,
+                     headers: connect.headers,
+                   })
+-                  .pipe(Effect.map((event) => ({ url: event.url, headers: event.headers }))),
++                  .pipe(
++                    Effect.tap(() => beforeSend ?? Effect.void),
++                    Effect.map((event) => ({ url: event.url, headers: event.headers })),
++                  ),
+               send: (frame) =>
+-                hooks
+-                  .trigger("session", "experimental.ws.send", { ...scope, frame })
+-                  .pipe(Effect.map((event) => event.frame)),
++                hooks.trigger("session", "experimental.ws.send", { ...scope, frame }).pipe(
++                  Effect.tap(() => beforeSend ?? Effect.void),
++                  Effect.map((event) => event.frame),
++                ),
+               receive: (frame) =>
+                 hooks
+                   .trigger("session", "experimental.ws.receive", { ...scope, frame })
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index 0f36d98f1cb32a7d2d3bf4f0a011bbb8c9e4a7b4..e60ea167b4e06ba91e713a4b7603cad50b837610 100644
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -200,7 +200,8 @@ const layer = Layer.effect(
+                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
+                 continue
+               }
+-              if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
++              const needsInput = at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)
++              if (needsInput && pending._tag !== "Promote") {
+                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
+                 if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
+                 // The Session would go idle; a plugin may admit input to keep this execution working.
+@@ -224,6 +225,14 @@ const layer = Layer.effect(
+                   )
+                   // A control admitted during context preparation owns this boundary.
+                   if (promoted === undefined) return undefined
++                  // A revoked report cannot start a turn. Keep the normal cancelled-user boundary.
++                  if (
++                    needsInput &&
++                    promoted === 0 &&
++                    pending._tag === "Promote" &&
++                    pending.items.every((item) => item.type === "synthetic")
++                  )
++                    return undefined
+                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
+                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
+                       onlyIfMissing: true,
+diff --git a/packages/core/src/session/runner/model.ts b/packages/core/src/session/runner/model.ts
+index 723d9a9b2f26f73418f7a9061174e3a742b94ba7..45579d64258e17ff5f1e263ca5d4be5da639496b 100644
+--- a/packages/core/src/session/runner/model.ts
++++ b/packages/core/src/session/runner/model.ts
+@@ -36,7 +36,10 @@ export class ModelUnavailableError extends Schema.TaggedError<ModelUnavailableEr
+   }
+ }
+ export type Error = ModelNotSelectedError | ModelUnavailableError | ModelResolver.Error
+-export type Resolved = ModelResolver.Resolved
++export type Resolved = ModelResolver.Resolved & {
++  /** Recheck the original worker assignment at each send, including retries after a suspended hook. */
++  readonly beforeSend?: Effect.Effect<void>
++}
+
+ export interface Interface {
+   readonly select: (
+diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
+index 5864a4aacdde5e5983ce059fbc4c8ba45fc529c1..7850cbc341cf10b863395307be243ae81cc010e4 100644
+--- a/packages/core/src/session/runner/step.ts
++++ b/packages/core/src/session/runner/step.ts
+@@ -144,7 +144,12 @@ export const make = Effect.gen(function* () {
+     // A local execution starts only after its Tool.Called publication completes.
+     // Read to the end, not just the finish event, so the next request can reuse this response.
+     // The span covers only the provider stream, so model time separates from tools, which run in this consumer.
+-    const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe(
++    const providerStream = SessionModelRequest.stream(
++      llm,
++      input.model,
++      input.prepared.request,
++      input.prepared.options,
++    ).pipe(
+       Stream.provideContext(input.prepared.context ?? Context.empty()),
+       Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
+       Stream.runForEach((event) =>
+diff --git a/packages/core/src/session/session.ts b/packages/core/src/session/session.ts
+index 30171ddd408cbb8bcca80a6caf432701a693e012..54f0b9aff0de8ea1a5d56087fbd98bc4e22947a0 100644
+--- a/packages/core/src/session/session.ts
++++ b/packages/core/src/session/session.ts
+@@ -1,7 +1,7 @@
+ export * as Session from "./session.js"
+
+ import { DateTime, Effect, Fiber, Scope } from "effect"
+-import type { Agent } from "@opencode/schema/agent"
++import { Agent } from "../agent.js"
+ import type { Model } from "@opencode/schema/model"
+ import type { Permission } from "@opencode/schema/permission"
+ import { Event } from "@opencode/schema/event"
+@@ -31,12 +31,15 @@ import { SessionRevert } from "./revert.js"
+ import { SessionShell } from "./shell.js"
+ import { SessionSkill } from "./skill.js"
+ import { SessionSchema } from "./schema.js"
++import { TeamTune } from "./teamtune.js"
+ import { SessionStore } from "./store.js"
+ import { SessionSynthetic } from "./synthetic.js"
+
+ type PromptRequest = SessionPrompt.Input & {
+   id?: SessionMessage.ID
+   resume?: boolean
++  /** Only the server's user prompt handler may arm a TeamTune task. */
++  client?: true
+ }
+
+ /**
+@@ -48,6 +51,7 @@ export const make = Effect.fn("Session.make")(function* () {
+   const database = yield* Database.Service
+   const repl = yield* CodeModeRepl.Service
+   const store = yield* SessionStore.Service
++  const team = yield* TeamTune.Service
+   const instances = yield* Instance.Service
+   const execution = yield* SessionExecution.Service
+   const admission = yield* SessionInbox.Service
+@@ -59,10 +63,29 @@ export const make = Effect.fn("Session.make")(function* () {
+     if (!session) return yield* new NotFoundError({ sessionID })
+     return session
+   })
+-  const requireOpen = (session: SessionSchema.Info) =>
+-    CodeModeAgents.isClosedWorker(session.id, session.metadata) || CodeModeAgents.isStopping(session.id)
+-      ? Effect.fail(new ClosedError({ sessionID: session.id }))
+-      : Effect.void
++  const supervised = Effect.fnUntraced(function* (session: SessionSchema.Info) {
++    if (session.parentID && (yield* team.worker(session.id))) return true
++    if (session.agent !== TeamTune.id) return false
++    return yield* Agent.Service.use((agents) => agents.get(Agent.ID.make(TeamTune.id))).pipe(
++      instances.provide(session),
++      Effect.map(TeamTune.marked),
++      Effect.orElseSucceed(() => true),
++    )
++  })
++  const restricted = Effect.fnUntraced(function* (session: SessionSchema.Info) {
++    if (!session.parentID) return false
++    if (yield* team.worker(session.id)) return true
++    const parent = yield* store.get(session.parentID)
++    return parent ? yield* supervised(parent) : false
++  })
++  const requireOpen = Effect.fnUntraced(function* (session: SessionSchema.Info, admitted = false) {
++    if (
++      CodeModeAgents.isClosedWorker(session.id, session.metadata) ||
++      CodeModeAgents.isStopping(session.id) ||
++      (!admitted && (yield* restricted(session)))
++    )
++      return yield* new ClosedError({ sessionID: session.id })
++  })
+   const message = Effect.fn("Session.message")(function* (sessionID: SessionSchema.ID, messageID: SessionMessage.ID) {
+     const stored = yield* store.message(messageID)
+     return stored?.sessionID === sessionID ? stored.message : undefined
+@@ -103,7 +126,13 @@ export const make = Effect.fn("Session.make")(function* () {
+     input: { permissions: Permission.Ruleset },
+   ) {
+     yield* get(sessionID)
+-    yield* bus.publish(SessionEvent.Permissions, { sessionID, permissions: input.permissions })
++    const publish = bus.publish(SessionEvent.Permissions, { sessionID, permissions: input.permissions })
++    if (TeamTune.allowed(input)) yield* publish
++    else
++      yield* publish.pipe(
++        Effect.tap(() => team.disable(sessionID)),
++        team.lock(sessionID),
++      )
+   })
+   const switchAgent = Effect.fn("Session.switchAgent")(function* (
+     sessionID: SessionSchema.ID,
+@@ -115,7 +144,10 @@ export const make = Effect.fn("Session.make")(function* () {
+       session.agent ??
+       (yield* store.lastAssistantAfter({ sessionID }).pipe(Effect.orElseSucceed(() => undefined)))?.agent
+     if (current === input.agent) return
+-    yield* bus.publish(SessionEvent.AgentSelected, { sessionID, agent: input.agent, previous: session.agent })
++    yield* bus.publish(SessionEvent.AgentSelected, { sessionID, agent: input.agent, previous: session.agent }).pipe(
++      Effect.tap(() => team.disable(sessionID)),
++      team.lock(sessionID),
++    )
+   })
+   const switchModel = Effect.fn("Session.switchModel")(function* (
+     sessionID: SessionSchema.ID,
+@@ -159,6 +191,7 @@ export const make = Effect.fn("Session.make")(function* () {
+     sessionID: SessionSchema.ID,
+     inboxID: SessionMessage.ID,
+   ) {
++    if (yield* restricted(yield* get(sessionID))) return yield* new NotFoundError({ sessionID })
+     yield* mutatePending(sessionID, inboxID, admission.steer)
+     yield* execution.wake(sessionID)
+   }, Effect.uninterruptible)
+@@ -171,7 +204,8 @@ export const make = Effect.fn("Session.make")(function* () {
+       Effect.uninterruptibleMask((restore) =>
+         Effect.gen(function* () {
+           const session = yield* get(sessionID)
+-          yield* requireOpen(session)
++          yield* requireOpen(session, (yield* TeamTune.Admission) === sessionID)
++          const selection = session.agent === TeamTune.id ? team.selection(sessionID) : undefined
+           const messageID = input.id ?? SessionMessage.ID.create()
+           const admitted = yield* Effect.gen(function* () {
+             const existing = yield* admission.reconcile({
+@@ -187,11 +221,17 @@ export const make = Effect.fn("Session.make")(function* () {
+               const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
+               // Commit a staged revert only after preparation succeeds, before admitting new work.
+               if (session.revert) yield* SessionRevert.commit(bus, session)
+-              return yield* admission.admit({
++              const result = yield* admission.admit({
+                 id: messageID,
+                 sessionID: session.id,
+                 item,
+               })
++              if (selection && input.client && input.text.trim() && input.resume !== false) {
++                selection.task = messageID
++                selection.calls.clear()
++                selection.receipts.clear()
++              }
++              return result
+             }).pipe(
+               instances.provide(session),
+               Effect.provideService(Database.Service, database),
+@@ -309,8 +349,15 @@ export const make = Effect.fn("Session.make")(function* () {
+     yield* execution.resume(sessionID)
+   })
+   const admitSynthetic = yield* SessionSynthetic.make(execution.wake)
+-  const synthetic = (sessionID: SessionSchema.ID, input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">) =>
+-    admitSynthetic({ ...input, sessionID })
++  const synthetic = Effect.fnUntraced(function* (
++    sessionID: SessionSchema.ID,
++    input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">,
++  ) {
++    const session = yield* get(sessionID)
++    if ((yield* restricted(session)) && (!input.jobID || !(yield* team.worker(sessionID))))
++      return yield* new NotFoundError({ sessionID })
++    return yield* admitSynthetic({ ...input, sessionID })
++  })
+   const interrupt = Effect.fn("Session.interrupt")(
+     (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) =>
+       Effect.uninterruptible(execution.interrupt(sessionID, options)),
+@@ -430,7 +477,7 @@ export const make = Effect.fn("Session.make")(function* () {
+       revert,
+     }
+   }
+-  return { forSession, operations }
++  return { forSession, operations, supervised }
+ })
+
+ export type Handle = ReturnType<Effect.Success<ReturnType<typeof make>>["forSession"]>
+diff --git a/packages/core/src/session/synthetic.ts b/packages/core/src/session/synthetic.ts
+index 55b6ca40e0558628e09e3fec82244da1fc5a125f..c4bbbadb1b4f874d5450bcccc6010c2b63051e1c 100644
+--- a/packages/core/src/session/synthetic.ts
++++ b/packages/core/src/session/synthetic.ts
+@@ -8,15 +8,19 @@ import { SessionInbox } from "./inbox.js"
+ import { SessionMessage } from "./message.js"
+ import type { SessionSchema } from "./schema.js"
+ import { SessionInboxTable } from "./sql.js"
++import { TeamTune } from "./teamtune.js"
+ import { SessionStore } from "./store.js"
+
+ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) => Effect.Effect<void>) {
+   const db = (yield* Database.Service).db
+   const store = yield* SessionStore.Service
+   const inbox = yield* SessionInbox.Service
++  const team = yield* TeamTune.Service
+   return Effect.fn("Session.synthetic")(function* (input: {
+     sessionID: SessionSchema.ID
+     id?: SessionMessage.ID
++    /** Native background job delivering its own outbox item. Never taken from HTTP or metadata. */
++    jobID?: string
+     text: string
+     description?: string
+     metadata?: Record<string, unknown>
+@@ -27,7 +31,13 @@ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) =>
+     const get = store
+       .get(sessionID)
+       .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : new NotFoundError({ sessionID }))))
+-    yield* get
++    const session = yield* get
++    if (
++      session.parentID &&
++      (yield* team.worker(sessionID)) &&
++      (!input.jobID || !input.id || !(yield* team.notice(session, input.jobID, input.id)))
++    )
++      return yield* new NotFoundError({ sessionID })
+     const id = input.id ?? SessionMessage.ID.create()
+     const admitted = yield* inbox
+       .admit({
+diff --git a/packages/core/src/session/teamtune.ts b/packages/core/src/session/teamtune.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c7d1e1653cd3987ed8ad06ce87509031be3a7d1
+--- /dev/null
++++ b/packages/core/src/session/teamtune.ts
+@@ -0,0 +1,371 @@
++export * as TeamTune from "./teamtune.js"
++
++import { and, desc, eq, notExists, sql } from "drizzle-orm"
++import { Clock, Context, Effect, Layer, Option, Schema } from "effect"
++import { makeGlobalNode } from "@opencode/util/effect/app-node"
++import type { Agent } from "../agent.js"
++import { KeyedMutex } from "../effect/keyed-mutex.js"
++import { Database } from "../database/database.js"
++import { JobTable } from "../job/sql.js"
++import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
++import { Job } from "../job.js"
++import { KV } from "../kv.js"
++import { PermissionPolicy } from "../permission/policy.js"
++import { Model } from "../model.js"
++import { SessionInbox } from "./inbox.js"
++import type { SessionMessage } from "./message.js"
++import { SessionSchema } from "./schema.js"
++import { SessionStore } from "./store.js"
++
++export const id = "overtune-mode-teamtune"
++export const tool = "teamtune_delegate"
++export const alternatives = new Set([
++  "subagent",
++  "subagent_batch",
++  "subagent_message",
++  "message_peer",
++  "peer_send",
++  "peer_spawn",
++  "peer_broadcast",
++  "session_groups_create",
++  "opencode_session_create",
++  "opencode_session_prompt",
++  "automation_create",
++  "automation_update",
++  "automation_resume",
++])
++export const marked = (agent?: Agent.Info) =>
++  agent?.id === id && agent.mode === "primary" && agent.system?.includes("[overtune:teamtune:v1]") === true
++
++export const allowed = (session: Pick<SessionSchema.Info, "permissions">, agent?: Agent.Info) =>
++  !PermissionPolicy.isActionDenied(
++    PermissionPolicy.fromRules(agent?.permissions ?? [], session.permissions ?? []),
++    "subagent",
++  )
++
++export const Settings = Schema.Struct({
++  worker: Model.Ref,
++  limit: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4 })),
++})
++type Settings = typeof Settings.Type
++const Binding = Schema.Struct({ ...Model.Ref.fields, agent: Schema.optionalKey(Schema.String) })
++type Assignment = { task: SessionMessage.ID; notices: Set<SessionMessage.ID> }
++type Selection = Settings & {
++  children: Map<SessionSchema.ID, Assignment>
++  task?: SessionMessage.ID
++  decision?: { anchor: string; key: string; hints: { offset: number; text: string }[] }
++  calls: Set<string>
++  receipts: Set<SessionMessage.ID>
++}
++const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(Model.Ref))
++const band = (elapsed: number) =>
++  elapsed < 15 * 60_000 ? "prefer_continue" : elapsed < 30 * 60_000 ? "weigh_history" : "prefer_fresh_if_brief"
++
++export const same = (a: Model.Ref | undefined, b: Model.Ref) =>
++  a?.providerID === b.providerID && a.id === b.id && (a.variant ?? "default") === (b.variant ?? "default")
++
++export const available = Effect.fnUntraced(function* (models: Model.Interface, worker: Model.Ref) {
++  const model = (yield* models.available()).find(
++    (item) => item.id === worker.id && item.providerID === worker.providerID,
++  )
++  return (
++    !!model &&
++    (worker.variant === undefined ||
++      worker.variant === "default" ||
++      model.variants.some((v) => v.id === worker.variant))
++  )
++})
++
++// Bound to the loaded user message. Never serialized into prompts or session metadata.
++export const Grant = Context.Reference<{ selection: Selection; task: SessionMessage.ID } | undefined>(
++  "@opencode/TeamTune/Grant",
++  { defaultValue: () => undefined },
++)
++export const Continuation = Context.Reference<Assignment | undefined>("@opencode/TeamTune/Continuation", {
++  defaultValue: () => undefined,
++})
++export const Admission = Context.Reference<SessionSchema.ID | undefined>("@opencode/TeamTune/Admission", {
++  defaultValue: () => undefined,
++})
++
++const make = Effect.gen(function* () {
++  const db = (yield* Database.Service).db
++  const kv = yield* KV.Service
++  const inbox = yield* SessionInbox.Service
++  const jobs = yield* Job.Service
++  const store = yield* SessionStore.Service
++  const selections = new Map<SessionSchema.ID, Selection>()
++  const starting = new Map<SessionSchema.ID, Set<SessionSchema.ID>>()
++  const locks = yield* KeyedMutex.make<SessionSchema.ID>()
++  const key = (sessionID: SessionSchema.ID) => "teamtune:settings:" + sessionID
++  const binding = (childID: SessionSchema.ID) => "teamtune:child:" + childID
++
++  // Include jobs awaiting recovery and durable execution claims. A child only occupies one slot.
++  const active = Effect.fnUntraced(function* (
++    sessionID: SessionSchema.ID,
++    live: Effect.Effect<ReadonlySet<SessionSchema.ID>>,
++  ) {
++    const ids = new Set(starting.get(sessionID))
++    const executing = new Set<SessionSchema.ID>()
++    for (const entry of yield* jobs.pendingBackground) {
++      // A settled job still owns its slot until its notification has handed off to execution.
++      const job = entry.recovery
++      if (job.kind === "subagent") {
++        if (job.parentSessionID === sessionID) ids.add(job.childSessionID)
++      } else executing.add(job.sessionID)
++    }
++    for (const child of yield* store.listSuspended()) executing.add(child)
++    for (const child of yield* live) executing.add(child)
++    for (const child of executing) {
++      if (!ids.has(child) && child !== sessionID && (yield* store.get(child))?.parentID === sessionID) ids.add(child)
++    }
++    return ids
++  })
++
++  const worker = (childID: SessionSchema.ID) =>
++    kv.get(binding(childID)).pipe(Effect.map(Schema.decodeUnknownOption(Binding)), Effect.map(Option.getOrUndefined))
++
++  // Bound the parent-index lookup *before* filtering: even a parent with thousands of
++  // incompatible children only costs twelve candidates and at most four hints.
++  const advice = Effect.fnUntraced(function* (
++    parent: SessionSchema.Info,
++    profile: Agent.Info,
++    agents: Agent.Interface,
++    selection: Selection,
++    anchor: string,
++    offset: number,
++  ) {
++    const policy = PermissionPolicy.fromRules(profile.permissions, parent.permissions ?? [])
++    const recent = yield* db
++      .select({
++        id: SessionTable.id,
++        agent: SessionTable.agent,
++        model: SessionTable.model,
++        directory: SessionTable.directory,
++        workspace: SessionTable.workspace_id,
++        busy: SessionTable.time_busy,
++        idle: SessionTable.time_idle,
++        outcome: SessionTable.idle_outcome,
++        archived: SessionTable.time_archived,
++        claim: SessionTable.time_suspended,
++        compacting: SessionTable.time_compacting,
++      })
++      .from(SessionTable)
++      .where(eq(SessionTable.parent_id, parent.id))
++      .orderBy(desc(SessionTable.time_updated))
++      .limit(12)
++      .all()
++    const candidates = []
++    const now = yield* Clock.currentTimeMillis
++    for (const child of recent) {
++      const { id, agent } = child
++      if (
++        !agent ||
++        !/^[\p{L}\p{N}_.:/-]{1,80}$/u.test(agent) ||
++        !/^ses_[a-zA-Z0-9]{26}$/.test(id) ||
++        child.directory !== parent.location.directory ||
++        (child.workspace ?? undefined) !== parent.location.workspaceID ||
++        !Schema.is(Model.Ref)(child.model) ||
++        !same(child.model, selection.worker) ||
++        child.archived !== null ||
++        child.claim !== null ||
++        child.compacting !== null ||
++        child.idle === null ||
++        child.outcome !== "succeeded" ||
++        (child.busy !== null && child.busy > child.idle) ||
++        starting.get(parent.id)?.has(id) ||
++        PermissionPolicy.evaluate(policy, "subagent", agent).effect === "deny"
++      )
++        continue
++      const bound = yield* worker(id)
++      if (bound?.agent !== agent || !same(bound, selection.worker)) continue
++      const info = yield* agents.get(agent)
++      if (!info || info.hidden || info.mode === "primary") continue
++      // Only the step immediately before this idle marker is current. Never fall
++      // back across compaction, another turn, an error or missing usage.
++      const m = SessionMessageTable
++      const [terminal, step] = yield* db
++        .select({
++          type: m.type,
++          idle: and(
++            notExists(db.select({ id: JobTable.id }).from(JobTable).where(eq(JobTable.child_session_id, id))),
++            notExists(db.select({ id: JobTable.id }).from(JobTable).where(eq(JobTable.session_id, id))),
++            notExists(
++              db
++                .select({ id: SessionInboxTable.id })
++                .from(SessionInboxTable)
++                .where(eq(SessionInboxTable.session_id, id)),
++            ),
++          )!,
++          agent: sql<string>`json_extract(${m.data}, '$.agent')`,
++          model: sql<string | null>`json_extract(${m.data}, '$.model')`,
++          completed: sql<number | null>`json_extract(${m.data}, '$.time.completed')`,
++          finished: sql<number>`json_extract(${m.data}, '$.finish') is not null and json_extract(${m.data}, '$.error') is null`,
++          input: sql<number>`json_extract(${m.data}, '$.tokens.input')`,
++          read: sql<number>`json_extract(${m.data}, '$.tokens.cache.read')`,
++          output: sql<number>`json_extract(${m.data}, '$.tokens.output')`,
++          reasoning: sql<number>`json_extract(${m.data}, '$.tokens.reasoning')`,
++        })
++        .from(m)
++        .where(eq(m.session_id, id))
++        .orderBy(desc(m.seq))
++        .limit(2)
++        .all()
++      if (!terminal?.idle || terminal.type !== "idle" || starting.get(parent.id)?.has(id)) continue
++      const completed =
++        step?.type === "assistant" &&
++        step.finished &&
++        step.agent === agent &&
++        same(Option.getOrUndefined(decodeModel(step.model)), selection.worker) &&
++        step.completed !== null &&
++        Number.isSafeInteger(step.completed) &&
++        step.completed > 0 &&
++        step.completed >= (child.busy ?? 0) &&
++        step.completed <= child.idle &&
++        step.completed <= now
++          ? step.completed
++          : undefined
++      const counts = [step?.input, step?.read, step?.output, step?.reasoning]
++      const total = counts.reduce((a, b) => a + b, 0)
++      const context =
++        completed !== undefined &&
++        counts.every((n) => Number.isSafeInteger(n) && n >= 0) &&
++        Number.isSafeInteger(total) &&
++        total > 0
++          ? total
++          : undefined
++      candidates.push({ id, agent, context, completed })
++      if (candidates.length === 4) break
++    }
++    const rows = candidates.map(({ id, agent, context, completed }) => ({
++      id,
++      agent,
++      context,
++      completed,
++      advice:
++        context === undefined || context < 100_000 || completed === undefined ? "by_relevance" : band(now - completed),
++    }))
++    // The runner rebuilds messages from storage on every step. Retain only ephemeral
++    // hints for this grant, never user text. A ticking minute alone isn't a new decision.
++    const key = JSON.stringify(rows)
++    const previous = selection.decision
++    const hints = previous?.anchor === anchor ? previous.hints.filter((hint) => hint.offset <= offset) : []
++    if (!rows.length && !hints.length) return []
++    if (hints.length && previous?.key === key && hints.length === previous.hints.length) return hints
++    const text = [
++      "<teamtune-advice>",
++      rows.length
++        ? "Current idle candidates, replacing prior hints. Check revision and history needs; start fresh for independent work. Advice does not grant permission or predict cache expiry."
++        : "No idle candidates. Disregard prior hints.",
++      ...rows.map(({ id, agent, context, completed, advice }) => {
++        const pause = completed === undefined ? "?" : Math.floor((now - completed) / 60_000) + "m"
++        return `sessionID=${id} agent=${agent} context=${context ?? "?"} pause=${pause} advice=${advice}`
++      }),
++      "</teamtune-advice>",
++    ].join("\n")
++    if (hints.at(-1)?.offset === offset) hints.pop()
++    hints.push({ offset, text })
++    // Bound churn in unusually long tool loops even when workers repeatedly change.
++    selection.decision = { anchor, key, hints: hints.slice(-12) }
++    return selection.decision.hints
++  })
++
++  return {
++    advice,
++    lock: locks.withLock,
++    active,
++    running: (childID: SessionSchema.ID) =>
++      jobs.get(childID).pipe(Effect.map((job) => job?.type === "subagent" && job.status === "running")),
++    assignment: (session: SessionSchema.Info) =>
++      session.parentID ? selections.get(session.parentID)?.children.get(session.id) : undefined,
++    notice: Effect.fnUntraced(function* (
++      session: SessionSchema.Info,
++      jobID: string,
++      notificationID: SessionMessage.ID,
++    ) {
++      if (!session.parentID) return false
++      const parent = yield* store.get(session.parentID)
++      if (parent?.agent !== id || !allowed(parent)) return false
++      const entry = (yield* jobs.pendingBackground).find((item) => item.notificationID === notificationID)
++      if (
++        !entry ||
++        entry.id !== jobID ||
++        entry.status === "running" ||
++        entry.recovery.kind === "subagent" ||
++        entry.recovery.sessionID !== session.id
++      )
++        return false
++      const assignment = selections.get(session.parentID)?.children.get(session.id)
++      if (!assignment) return false
++      assignment.notices.add(notificationID)
++      return true
++    }),
++    // Keep delivering assigned work across settings edits and queued user messages.
++    // Only the current task's reports may authorize another wave. Revocation drops all assignments.
++    report:
++      (report: Pick<Job.SubagentOutboxReport, "notificationID" | "recovery">) =>
++      <E>(deliver: Effect.Effect<void, E>) =>
++        Effect.gen(function* () {
++          const { childSessionID, parentSessionID } = report.recovery
++          if (!(yield* worker(childSessionID))) return yield* deliver
++          yield* Effect.gen(function* () {
++            const selection = selections.get(parentSessionID)
++            const assignment = selection?.children.get(childSessionID)
++            if (!selection || !assignment || (yield* store.get(parentSessionID))?.agent !== id)
++              return yield* jobs.completeBackground(report.notificationID)
++            if (assignment.task === selection.task) selection.receipts.add(report.notificationID)
++            yield* deliver
++          }).pipe(locks.withLock(parentSessionID))
++        }),
++    reserve: (parent: SessionSchema.ID, child: SessionSchema.ID) =>
++      starting.set(parent, (starting.get(parent) ?? new Set()).add(child)),
++    release: (parent: SessionSchema.ID, child: SessionSchema.ID) => {
++      const children = starting.get(parent)
++      children?.delete(child)
++      if (!children?.size) starting.delete(parent)
++    },
++    remove: (sessionID: SessionSchema.ID) =>
++      Effect.gen(function* () {
++        selections.delete(sessionID)
++        yield* kv.remove(key(sessionID))
++        yield* kv.remove(binding(sessionID))
++      }),
++    selection: (sessionID: SessionSchema.ID) => selections.get(sessionID),
++    // Under the same parent lock as report admission. A report may already be a steer
++    // even though the parent is still answering. Leave user input and other agents alone.
++    disable: Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
++      const selection = selections.get(sessionID)
++      if (!selection) return
++      selections.delete(sessionID)
++      if (!selection.children.size) return
++      yield* inbox.cancelSynthetic(
++        sessionID,
++        (metadata) =>
++          metadata?.source === "subagent" &&
++          Schema.is(SessionSchema.ID)(metadata.childID) &&
++          selection.children.has(metadata.childID),
++      )
++    }, Effect.uninterruptible),
++    settings: (sessionID: SessionSchema.ID) =>
++      kv.get(key(sessionID)).pipe(Effect.map(Schema.decodeUnknownOption(Settings)), Effect.map(Option.getOrUndefined)),
++    configure: Effect.fnUntraced(function* (sessionID: SessionSchema.ID, settings: Settings) {
++      yield* kv.set(key(sessionID), settings)
++      selections.set(sessionID, {
++        ...settings,
++        children: selections.get(sessionID)?.children ?? new Map(),
++        calls: new Set(),
++        receipts: new Set(),
++      })
++    }),
++    bind: (childID: SessionSchema.ID, worker: Model.Ref, agent: Agent.ID) =>
++      kv.set(binding(childID), { ...worker, agent }),
++    worker,
++  }
++})
++
++export class Service extends Context.Service<Service, Effect.Success<typeof make>>()("@opencode/TeamTune") {}
++export const node = makeGlobalNode({
++  service: Service,
++  layer: Layer.effect(Service, make),
++  deps: [Database.node, KV.node, Job.node, SessionStore.node, SessionInbox.node],
++})
+diff --git a/packages/core/src/session/title.ts b/packages/core/src/session/title.ts
+index d720d1fc7b5dd344400ceac6cd86c6d5203e5050..f5a311e3c6e514d440ac2d845274dd65d9812814 100644
+--- a/packages/core/src/session/title.ts
++++ b/packages/core/src/session/title.ts
+@@ -12,6 +12,7 @@ import { TextBoundary } from "@opencode/util/text-boundary"
+ import { aiClient } from "../effect/app-node-platform.js"
+ import { SessionContext } from "./context.js"
+ import { SessionEvent } from "./event.js"
++import { SessionModelRequest } from "./model-request.js"
+ import { SessionHistory } from "./history.js"
+ import type { SessionRunnerModel } from "./runner/model.js"
+ import { SessionSchema } from "./schema.js"
+@@ -96,7 +97,7 @@ export const layer = Layer.effect(
+       })
+       if (prepared.event.result !== undefined) return prepared.event.result
+       const metadataKey = prepared.request.model.api.metadataKey ?? prepared.request.model.provider
+-      yield* llm.stream(prepared.request, prepared.options).pipe(
++      yield* SessionModelRequest.stream(llm, input.model, prepared.request, prepared.options).pipe(
+         Stream.runForEach((event) => {
+           // Responses can classify a text block only when it ends; filter after the stream completes.
+           if (event.type === "text-start" || event.type === "text-delta" || event.type === "text-end") {
+diff --git a/packages/core/src/tool/plugin/codemode-agents.ts b/packages/core/src/tool/plugin/codemode-agents.ts
+index 1bb126ef40118bfe641e387f41b4486010e34f28..741e69c8616b002d218ebec8fae6d3f8260cf176 100644
+--- a/packages/core/src/tool/plugin/codemode-agents.ts
++++ b/packages/core/src/tool/plugin/codemode-agents.ts
+@@ -178,6 +178,7 @@ export const Plugin = {
+     ) =>
+       Effect.gen(function* () {
+         const parent = yield* sessions.get(execution.sessionID)
++        if (yield* sessions.supervised(parent)) return yield* fail("Code Mode agents are disabled for TeamTune")
+         const depth = yield* SubagentDepth.reached(parent, sessions, config)
+         if (depth !== undefined)
+           return yield* fail(
+@@ -512,6 +513,7 @@ export const Plugin = {
+       execution: Parameters<CodeModeAgents.Implementation["llm"]>[1],
+     ): Effect.fn.Return<unknown, unknown> {
+       const parent = yield* sessions.get(execution.sessionID)
++      if (yield* sessions.supervised(parent)) return yield* fail("Code Mode llm() is disabled for TeamTune")
+       const model = yield* lowVariant(
+         models,
+         input.model === undefined ? parent.model : yield* resolveModelRef(models, input.model),
+diff --git a/packages/core/src/tool/plugin/image-generate.ts b/packages/core/src/tool/plugin/image-generate.ts
+index 577c4ee2a35f0faf952d5dab8993d10b65b2f072..cdff54dfc80a0b374abf838af9dc5e8d90e5d392 100644
+--- a/packages/core/src/tool/plugin/image-generate.ts
++++ b/packages/core/src/tool/plugin/image-generate.ts
+@@ -233,22 +233,25 @@ export const Plugin = {
+           yield* jobs.completeBackground(input.notificationID)
+           return
+         }
+-        yield* sessions.synthetic({
+-          id: input.notificationID,
+-          sessionID: input.sessionID,
+-          description: "Image generation",
+-          text: notice({
+-            id: input.id,
+-            state: info.status,
+-            body:
+-              info.status === "completed"
+-                ? (info.output ?? "")
+-                : info.status === "error"
+-                  ? (info.error ?? `Image request failed for ${input.file}.`)
+-                  : `Image request for ${input.file} was cancelled.`,
+-          }),
+-          metadata: { source: name, jobID: input.id, state: info.status, path: input.file },
+-        })
++        yield* sessions
++          .synthetic({
++            jobID: input.id,
++            id: input.notificationID,
++            sessionID: input.sessionID,
++            description: "Image generation",
++            text: notice({
++              id: input.id,
++              state: info.status,
++              body:
++                info.status === "completed"
++                  ? (info.output ?? "")
++                  : info.status === "error"
++                    ? (info.error ?? `Image request failed for ${input.file}.`)
++                    : `Image request for ${input.file} was cancelled.`,
++            }),
++            metadata: { source: name, jobID: input.id, state: info.status, path: input.file },
++          })
++          .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
+         yield* jobs.completeBackground(input.notificationID)
+       },
+       Effect.forkIn(scope, { startImmediately: true }),
+diff --git a/packages/core/src/tool/plugin/shell.ts b/packages/core/src/tool/plugin/shell.ts
+index dd02f279a7fcaf4e5a29841e3d3f95dfb6654e95..fa5240e790cd72b963c3a3839556220e320600cf 100644
+--- a/packages/core/src/tool/plugin/shell.ts
++++ b/packages/core/src/tool/plugin/shell.ts
+@@ -265,7 +265,7 @@ const notify = Effect.fnUntraced(function* (
+   // A session deleted while its command ran has no one left to tell.
+   yield* sessions
+     .synthetic({
+-      ...(info.notificationID ? { id: info.notificationID } : {}),
++      ...(info.notificationID ? { id: info.notificationID, jobID: input.id } : {}),
+       sessionID: input.sessionID,
+       description: input.command,
+       ...(input.worker ? { resume: false } : {}),
+diff --git a/packages/core/src/tool/plugin/subagent.ts b/packages/core/src/tool/plugin/subagent.ts
+index 638669ecf3b468bcc964cf4758403e93b31a7f65..d91ce786b83b5d388053b503f06545fb50e654a1 100644
+--- a/packages/core/src/tool/plugin/subagent.ts
++++ b/packages/core/src/tool/plugin/subagent.ts
+@@ -5,6 +5,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
+ import type { SessionHooks } from "@opencode/plugin/effect/session"
+ import { Effect, Predicate, Schema } from "effect"
+ import { Agent } from "../../agent.js"
++import type { Tool } from "../../tool.js"
+ import { Config } from "../../config.js"
+ import { Job } from "../../job.js"
+ import { Model } from "../../model.js"
+@@ -18,7 +19,11 @@ import { waitOffered } from "../wait-guidance.js"
+
+ export const name = "subagent"
+
+-export const backgroundResult = (sessionID: SessionSchema.ID, wait: boolean) => ({
++export const backgroundResult = (
++  sessionID: SessionSchema.ID,
++  wait: boolean,
++  followup = "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
++) => ({
+   sessionID,
+   status: "running" as const,
+   output: [
+@@ -27,7 +32,7 @@ export const backgroundResult = (sessionID: SessionSchema.ID, wait: boolean) =>
+     wait
+       ? "Keep working on other tasks, or call `wait` when you have nothing else to do."
+       : "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+-    "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
++    followup,
+   ].join("\n"),
+ })
+
+@@ -63,15 +68,51 @@ export const description = (wait: boolean) =>
+     "Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.",
+   ].join("\n")
+
++export const authorize = Effect.gen(function* () {
++  const sessions = yield* Session.Service
++  const agents = yield* Agent.Service
++  const config = yield* Config.Service
++  const permission = yield* Permission.Service
++  return Effect.fnUntraced(function* (agentID: string, context: Tool.Context) {
++    const parent = yield* sessions
++      .get(context.sessionID)
++      .pipe(
++        Effect.mapError(
++          (error) => new ToolFailure({ message: `Parent session not found: ${context.sessionID}`, error }),
++        ),
++      )
++    const limit = yield* SubagentDepth.reached(parent, sessions, config).pipe(
++      Effect.mapError((error) => new ToolFailure({ message: `Parent session not found: ${error.sessionID}`, error })),
++    )
++    if (limit !== undefined)
++      return yield* new ToolFailure({
++        message: `Subagent depth limit reached (${limit}). Increase "experimental.subagent_depth" to allow nested subagents.`,
++      })
++    const agent = yield* agents.resolve(agentID)
++    if (agent === undefined) return yield* new ToolFailure({ message: `Unknown agent: ${agentID}` })
++    if (agent.mode === "primary")
++      return yield* new ToolFailure({ message: `Agent ${agentID} cannot run as a subagent` })
++    yield* permission
++      .assert({
++        action: name,
++        resources: [agent.id],
++        save: [agent.id],
++        ...Permission.invocation(context),
++      })
++      .pipe(Effect.mapError((error) => new ToolFailure({ message: `Subagent denied: ${agent.id}`, error })))
++
++    return { parent, agent }
++  })
++})
++
+ export const Plugin = {
+   id: "opencode.tool.subagent",
+   effect: Effect.fn("SubagentTool.Plugin")(function* (ctx: Context) {
+     const sessions = yield* Session.Service
+     const jobs = yield* Job.Service
+     const agents = yield* Agent.Service
+-    const config = yield* Config.Service
++    const check = yield* authorize
+     const flags = yield* Flag.Service
+-    const permission = yield* Permission.Service
+     const models = yield* Model.Service
+     const subagents = yield* SubagentJob.Service
+
+@@ -87,35 +128,9 @@ export const Plugin = {
+           output: Output,
+           execute: (input, context) =>
+             Effect.gen(function* () {
+-              const parent = yield* sessions
+-                .get(context.sessionID)
+-                .pipe(
+-                  Effect.mapError(
+-                    (error) => new ToolFailure({ message: `Parent session not found: ${context.sessionID}`, error }),
+-                  ),
+-                )
+-              const limit = yield* SubagentDepth.reached(parent, sessions, config).pipe(
+-                Effect.mapError(
+-                  (error) => new ToolFailure({ message: `Parent session not found: ${error.sessionID}`, error }),
+-                ),
+-              )
+-              if (limit !== undefined)
+-                return yield* new ToolFailure({
+-                  message: `Subagent depth limit reached (${limit}). Increase "experimental.subagent_depth" to allow nested subagents.`,
+-                })
+-              const agent = yield* agents.resolve(input.agent)
+-              if (agent === undefined) return yield* new ToolFailure({ message: `Unknown agent: ${input.agent}` })
+-              if (agent.mode === "primary")
+-                return yield* new ToolFailure({ message: `Agent ${input.agent} cannot run as a subagent` })
+-              yield* permission
+-                .assert({
+-                  action: name,
+-                  resources: [agent.id],
+-                  save: [agent.id],
+-                  ...Permission.invocation(context),
+-                })
+-                .pipe(Effect.mapError((error) => new ToolFailure({ message: `Subagent denied: ${agent.id}`, error })))
+-
++              const { parent, agent } = yield* check(input.agent, context)
++              if (yield* sessions.supervised(parent))
++                return yield* new ToolFailure({ message: "Use teamtune_delegate for TeamTune tasks" })
+               const existing =
+                 input.sessionID === undefined
+                   ? undefined
+@@ -131,6 +146,8 @@ export const Plugin = {
+                 return yield* new ToolFailure({
+                   message: `Session ${existing.id} is not a child of the current session`,
+                 })
++              if (existing && (yield* sessions.supervised(existing)))
++                return yield* new ToolFailure({ message: "TeamTune workers require a supervised continuation" })
+               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
+               // Continuing with a different agent switches the child, mirroring create semantics
+               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
+@@ -230,7 +247,7 @@ export const Plugin = {
+
+     const hook = (event: SessionHooks["context"]) =>
+       Effect.gen(function* () {
+-        const tool = event.tools[name]
++        const tool = event.tools[name] ?? event.tools.teamtune_delegate
+         if (!tool) return
+         const selected = yield* agents.resolve(event.agent)
+         if (!selected) return
+diff --git a/packages/core/src/tool/plugin/video-generate.ts b/packages/core/src/tool/plugin/video-generate.ts
+index a53ecf6a5ecf99ceb45427960cc34e403c1b0c3a..af8418108d0436648eefc1c5e8940e33ba8ef05e 100644
+--- a/packages/core/src/tool/plugin/video-generate.ts
++++ b/packages/core/src/tool/plugin/video-generate.ts
+@@ -209,22 +209,25 @@ export const track = Effect.fnUntraced(function* (input: {
+       yield* input.jobs.completeBackground(input.notificationID)
+       return
+     }
+-    yield* input.sessions.synthetic({
+-      id: input.notificationID,
+-      sessionID: input.sessionID,
+-      description: "Video generation",
+-      text: notice({
+-        id: input.videoID,
+-        state: info.status,
+-        body:
+-          info.status === "completed"
+-            ? (info.output ?? "")
+-            : info.status === "error"
+-              ? (info.error ?? `Video request failed for ${input.path}.`)
+-              : `Video request for ${input.path} was cancelled.`,
+-      }),
+-      metadata: { source: name, jobID: input.videoID, state: info.status, path: input.path },
+-    })
++    yield* input.sessions
++      .synthetic({
++        jobID: input.videoID,
++        id: input.notificationID,
++        sessionID: input.sessionID,
++        description: "Video generation",
++        text: notice({
++          id: input.videoID,
++          state: info.status,
++          body:
++            info.status === "completed"
++              ? (info.output ?? "")
++              : info.status === "error"
++                ? (info.error ?? `Video request failed for ${input.path}.`)
++                : `Video request for ${input.path} was cancelled.`,
++        }),
++        metadata: { source: name, jobID: input.videoID, state: info.status, path: input.path },
++      })
++      .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
+     yield* input.jobs.completeBackground(input.notificationID)
+   }).pipe(Effect.forkIn(input.scope, { startImmediately: true }))
+ })
+diff --git a/packages/core/test/location-layer.test.ts b/packages/core/test/location-layer.test.ts
+index d6793d4faea98f0c853fccfef098d8d1dbccca4d..721c6d07b7bab3419f58545ca4060058106ee0a8 100644
+--- a/packages/core/test/location-layer.test.ts
++++ b/packages/core/test/location-layer.test.ts
+@@ -511,6 +511,7 @@ describe("LocationServiceMap", () => {
+             "shell",
+             "skill",
+             "subagent",
++            "teamtune_delegate",
+             "webfetch",
+             "websearch",
+             "write",
+@@ -531,6 +532,7 @@ describe("LocationServiceMap", () => {
+             "shell",
+             "skill",
+             "subagent",
++            "teamtune_delegate",
+             "webfetch",
+             "websearch",
+             "write",
+diff --git a/packages/core/test/session-execution.test.ts b/packages/core/test/session-execution.test.ts
+index f6f908a5c1aa6224542647340613a96e6888ebb3..3fb9794db1e7bd50d22405ab57b6f0717a11b9da 100644
+--- a/packages/core/test/session-execution.test.ts
++++ b/packages/core/test/session-execution.test.ts
+@@ -28,6 +28,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
+ import { SessionMessage } from "@opencode/core/session/message"
+ import { SessionRunner } from "@opencode/core/session/runner/index"
+ import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
++import { TeamTune } from "@opencode/core/session/teamtune"
+ import { SessionStore } from "@opencode/core/session/store"
+ import { SessionSynthetic } from "@opencode/core/session/synthetic"
+ import { Shell } from "@opencode/core/shell"
+@@ -74,6 +75,7 @@ const it = testEffect(
+     LayerNode.group([
+       Database.node,
+       Bus.node,
++      TeamTune.node,
+       SessionStore.node,
+       SessionInbox.node,
+       Job.node,
+@@ -2750,6 +2752,7 @@ function buildExecution(
+         Layer.provide(Layer.succeed(Bus.Service, bus)),
+         Layer.provide(Layer.succeed(SessionStore.Service, store)),
+         Layer.provide(Layer.succeed(Job.Service, jobs)),
++        Layer.provide(Layer.succeed(TeamTune.Service, yield* TeamTune.Service)),
+         Layer.provide(
+           Layer.succeed(
+             Shell.Daemon,
+diff --git a/packages/core/test/session-model-request-hooks.test.ts b/packages/core/test/session-model-request-hooks.test.ts
+index 28f6e756cb0f59204ff79ebf41b3eeab2dabec0f..9187aaf2cbbccb0e2e8691cdf1863a862cabca0f 100644
+--- a/packages/core/test/session-model-request-hooks.test.ts
++++ b/packages/core/test/session-model-request-hooks.test.ts
+@@ -336,6 +336,59 @@ describe("SessionModelRequest HTTP hooks", () => {
+     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+   )
+
++  it.effect("rechecks a worker grant after outbound HTTP and WebSocket hooks, never on receive", () =>
++    Effect.gen(function* () {
++      const hooks = yield* PluginHooks.Service
++      let valid = true
++      const revoke = () =>
++        Effect.sync(() => {
++          valid = false
++        })
++      yield* hooks.register("session", "http.request", revoke)
++      yield* hooks.register("session", "experimental.ws.handshake", revoke)
++      yield* hooks.register("session", "experimental.ws.send", revoke)
++      let taps: SessionModelTransport.Interceptor | undefined
++      const requests = yield* SessionModelRequest.Service.pipe(
++        Effect.provide(SessionModelRequest.layer),
++        Effect.provideService(SessionModelTransport.Service, {
++          ...transport,
++          context: (given) => {
++            taps = given
++            return Context.empty()
++          },
++        }),
++      )
++      const prepared = yield* requests.primary({
++        session,
++        agent: Agent.ID.make("build"),
++        model: {
++          ...model,
++          transport: "websocket",
++          beforeSend: Effect.suspend(() => (valid ? Effect.void : Effect.interrupt)),
++        },
++        system: [],
++        messages: [],
++        webSocket: "session",
++      })
++      const http = prepared.options.http
++      if (!http || !taps?.handshake || !taps.send || !taps.receive) throw new Error("missing transport interception")
++      let sent = false
++      const attempt = yield* http(HttpClientRequest.post("https://example.test/"), (req) =>
++        Effect.sync(() => {
++          sent = true
++          return HttpClientResponse.fromWeb(req, new Response("{}"))
++        }),
++      ).pipe(Effect.exit)
++      expect(attempt._tag).toBe("Failure")
++      expect(sent).toBe(false)
++      valid = true
++      expect((yield* taps.handshake({ url: "wss://example.test", headers: {} }).pipe(Effect.exit))._tag).toBe("Failure")
++      valid = true
++      expect((yield* taps.send("request").pipe(Effect.exit))._tag).toBe("Failure")
++      expect(yield* taps.receive("already sent")).toBe("already sent")
++    }),
++  )
++
+   it.effect("offers WebSocket alongside HTTP hooks and routes the WebSocket hooks", () =>
+     Effect.gen(function* () {
+       const hooks = yield* PluginHooks.Service
+diff --git a/packages/core/test/session-owned.test.ts b/packages/core/test/session-owned.test.ts
+index e050b3c27b621868198f2d0c1301af5292a5701c..ca06704849e350c0588305462c8726c5d64f3c11 100644
+--- a/packages/core/test/session-owned.test.ts
++++ b/packages/core/test/session-owned.test.ts
+@@ -34,6 +34,7 @@ import { SessionSchema } from "../src/session/schema.js"
+ import { Session } from "../src/session/session.js"
+ import { SessionTable } from "../src/session/sql.js"
+ import { CodeModeRepl } from "@opencode/core/codemode/repl"
++import { TeamTune } from "../src/session/teamtune.js"
+ import { SessionStore } from "../src/session/store.js"
+ import { Shell } from "../src/shell.js"
+ import { Skill } from "../src/skill.js"
+@@ -49,6 +50,7 @@ const it = testEffect(
+       Bus.node,
+       SessionProjector.node,
+       SessionStore.node,
++      TeamTune.node,
+       SessionInbox.node,
+       CodeModeRepl.node,
+       FSUtil.node,
+@@ -157,6 +159,7 @@ const setup = Effect.fnUntraced(function* (options?: {
+       | Database.Service
+       | FSUtil.Service
+       | SessionStore.Service
++      | TeamTune.Service
+       | Instance.Service
+       | SessionExecution.Service
+       | SessionInbox.Service
+diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
+index d0f01a2fb93af1bf8898417fac273a001628c302..bf2eedf34cf095d383149dbe1d72be3d72f6b0e2 100644
+--- a/packages/core/test/session-runner.test.ts
++++ b/packages/core/test/session-runner.test.ts
+@@ -24,6 +24,7 @@ import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+ import { LayerNode } from "@opencode/util/effect/layer-node"
+ import { Bus } from "@opencode/core/bus"
+ import { Event } from "@opencode/schema/event"
++import { VideoID } from "@opencode/schema/generate"
+ import { App } from "@opencode/core/app"
+ import { Permission } from "@opencode/core/permission"
+ import { EventTable } from "@opencode/core/event/sql"
+@@ -1342,6 +1343,13 @@ describe("SessionRunnerLLM", () => {
+       childID,
+     )
+     yield* background({ kind: "shell", sessionID: childID, shellID: "shell-child", command: "bun test" }, "shell-child")
++    yield* background({ kind: "codemode", sessionID, jobID: "script" }, "script")
++    const videoA = VideoID.create()
++    const videoB = VideoID.create()
++    for (const id of ["image-a", "image-b"])
++      yield* background({ kind: "image", sessionID, path: "same.png", model: "test/image" }, id)
++    for (const videoID of [videoA, videoB])
++      yield* background({ kind: "video", sessionID, path: "same.mp4", videoID }, videoID)
+     yield* background(
+       { kind: "shell", sessionID: otherSessionID, shellID: "shell-other", command: "bun build" },
+       "shell-other",
+@@ -1364,6 +1372,11 @@ describe("SessionRunnerLLM", () => {
+       { kind: "shell", sessionID, shellID: "shell-own", command: "bun dev" },
+       { kind: "subagent", sessionID, childSessionID: childID, agent: "explore", description: "Find callers" },
+       { kind: "shell", sessionID: childID, shellID: "shell-child", command: "bun test" },
++      { kind: "codemode", sessionID, jobID: "script" },
++      { kind: "image", sessionID, path: "same.png", model: "test/image", jobID: "image-a" },
++      { kind: "image", sessionID, path: "same.png", model: "test/image", jobID: "image-b" },
++      { kind: "video", sessionID, path: "same.mp4", jobID: videoA },
++      { kind: "video", sessionID, path: "same.mp4", jobID: videoB },
+     ])
+   })
+
+diff --git a/packages/core/test/subagent-report.test.ts b/packages/core/test/subagent-report.test.ts
+index fb1bba0cc76cbe67b6ae8367d201dc3358bf2c6e..0966783d7bcbacb96d6c4eaa9d211935ee11c481 100644
+--- a/packages/core/test/subagent-report.test.ts
++++ b/packages/core/test/subagent-report.test.ts
+@@ -26,6 +26,7 @@ import { SessionMessage } from "@opencode/core/session/message"
+ import { SessionRunner } from "@opencode/core/session/runner/index"
+ import { SessionProjector } from "@opencode/core/session/projector"
+ import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
++import { TeamTune } from "@opencode/core/session/teamtune"
+ import { SessionStore } from "@opencode/core/session/store"
+ import { LayerNode } from "@opencode/util/effect/layer-node"
+ import { Cause, Context, DateTime, Deferred, Effect, Exit, Layer, Schema, Scope } from "effect"
+@@ -34,7 +35,15 @@ import { testEffect } from "./lib/effect"
+
+ const it = testEffect(
+   AppNodeBuilder.build(
+-    LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionInbox.node, SessionProjector.node, Job.node]),
++    LayerNode.group([
++      TeamTune.node,
++      Database.node,
++      Bus.node,
++      SessionStore.node,
++      SessionInbox.node,
++      SessionProjector.node,
++      Job.node,
++    ]),
+   ),
+ )
+
+@@ -609,6 +618,7 @@ describe("SubagentReport outbox", () => {
+
+       const wakes: SessionID[] = []
+       const report = SubagentReport.make({
++        team: yield* TeamTune.Service,
+         store,
+         jobs,
+         inbox,
+@@ -705,6 +715,7 @@ describe("SubagentReport outbox", () => {
+       const jobs = yield* Job.Service
+       const inbox = yield* SessionInbox.Service
+       const report = SubagentReport.make({
++        team: yield* TeamTune.Service,
+         store,
+         jobs,
+         inbox,
+@@ -835,6 +846,7 @@ function buildExecution(scope: Scope.Scope, drain: Drain) {
+         Layer.provide(Layer.succeed(SessionStore.Service, store)),
+         Layer.provide(Layer.succeed(SessionInbox.Service, inbox)),
+         Layer.provide(Layer.succeed(Job.Service, jobs)),
++        Layer.provide(Layer.succeed(TeamTune.Service, yield* TeamTune.Service)),
+         Layer.provide(
+           AppNodeBuilder.build(Instance.node, [LocationServiceMap.node.replace(locations)]).pipe(Layer.fresh),
+         ),
+diff --git a/packages/core/test/teamtune.test.ts b/packages/core/test/teamtune.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..02c945a2170708360b69e9709afefad425902141
+--- /dev/null
++++ b/packages/core/test/teamtune.test.ts
+@@ -0,0 +1,1040 @@
++import { expect } from "bun:test"
++import { and, eq, sql } from "drizzle-orm"
++import { Database } from "@opencode/core/database/database"
++import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
++import { Clock, Context, Deferred, Effect, Fiber, Layer, Schedule, Schema, Stream } from "effect"
++import { type LLMRequest, StreamEvent } from "@opencode/ai/effect"
++import { ChatCompletions } from "@opencode/ai/apis"
++import { TestLLM } from "@opencode/ai/testing"
++import { Agent } from "@opencode/core/agent"
++import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
++import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
++import { Watcher } from "@opencode/core/filesystem/watcher"
++import { Job } from "@opencode/core/job"
++import { KV } from "@opencode/core/kv"
++import { LocationServiceMap } from "@opencode/core/location-service-map"
++import { Tool } from "@opencode/core/tool"
++import { PluginHooks } from "@opencode/core/plugin/hooks"
++import { Plugin } from "@opencode/core/plugin"
++import { Rpc } from "@opencode/core/rpc"
++import { Model } from "@opencode/core/model"
++import { Provider } from "@opencode/core/provider"
++import { AbsolutePath } from "@opencode/core/schema"
++import { Session } from "@opencode/core/session"
++import { SessionCompaction } from "@opencode/core/session/compaction"
++import { SessionContext } from "@opencode/core/session/context"
++import { SessionMessage } from "@opencode/core/session/message"
++import { SessionRunnerModel } from "@opencode/core/session/runner/model"
++import { LayerNode } from "@opencode/util/effect/layer-node"
++import { Global } from "@opencode/util/global"
++import { tempGlobalLayer } from "./fixture/global"
++import { offlineModels } from "./fixture/models"
++import { tmpdirScoped } from "./fixture/tmpdir"
++import { testEffect } from "./lib/effect"
++import { languageModel } from "../../ai/test/lib/model"
++
++const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Working on it", "work") })
++const testLayer = () =>
++  Layer.merge(
++    llmLayer,
++    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node, Database.node]), [
++      Global.node.replace(tempGlobalLayer),
++      offlineModels,
++      Watcher.node.replace(Watcher.configured({ enabled: false })),
++      LayerNodePlatform.aiClient.replace(llmLayer),
++      SessionRunnerModel.node.replace(
++        Layer.succeed(SessionRunnerModel.Service, {
++          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
++          resolve: (session) =>
++            Effect.succeed(
++              SessionRunnerModel.resolved(
++                languageModel({
++                  id:
++                    session.model?.id === "summary"
++                      ? "summary"
++                      : session.title === "rerouted"
++                        ? "other"
++                        : session.parentID
++                          ? "worker"
++                          : "lead",
++                  provider: "test",
++                  api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
++                }),
++                {
++                  capabilities: { tools: true, input: ["text"], output: ["text"] },
++                  cost: [],
++                  limit: { context: 200_000, output: 32_000 },
++                },
++              ),
++            ),
++        }),
++      ),
++    ]),
++  )
++const it = testEffect(testLayer())
++
++const model = Model.Ref.make({ id: Model.ID.make("worker"), providerID: Provider.ID.make("test") })
++
++const lead = Agent.ID.make("overtune-mode-teamtune")
++const setup = Effect.gen(function* () {
++  const tmp = yield* tmpdirScoped()
++  const location = { directory: AbsolutePath.make(tmp.path) }
++  const locations = yield* LocationServiceMap.Service
++  const context = yield* locations.contextEffect(location)
++  yield* Plugin.awaitActivation.pipe(Effect.provideContext(context))
++  const agents = Context.get(context, Agent.Service)
++  yield* agents.transform((editor) => {
++    editor.update(lead, (agent) => {
++      agent.mode = "primary"
++      agent.system = "[overtune:teamtune:v1]"
++    })
++    editor.update(Agent.ID.make("reviewer"), (agent) => {
++      agent.mode = "subagent"
++    })
++  })
++  const providers = Context.get(context, Provider.Service)
++  yield* providers.transform((editor) => {
++    editor.models.update(model.providerID, model.id, () => {})
++  })
++  const sessions = yield* Session.Service
++  const session = yield* sessions.create({ location, title: "Team", agent: lead, model })
++  const rpc = Context.get(context, Rpc.Service)
++  const call = (method: string, params = {}) => rpc.call("overtune.team", method, { sessionID: session.id, ...params })
++  return { call, sessions, session, agents, providers, context }
++})
++
++it.live("TeamTune requires a marked profile and a real worker, isolates settings and revokes on switch", () =>
++  Effect.gen(function* () {
++    const { call, sessions, session, agents } = yield* setup
++    expect(yield* call("get")).toEqual({ version: 1, limit: 2, active: 0, enabled: false, allowed: true })
++    const params = { worker: model, limit: 1 }
++    for (const invalid of [
++      { limit: 0 },
++      { limit: 5 },
++      { limit: 1.5 },
++      { worker: { ...model, id: "missing" } },
++      { worker: { ...model, variant: "missing" } },
++    ]) {
++      expect(yield* call("configure", { ...params, ...invalid }).pipe(Effect.flip)).toHaveProperty("type")
++    }
++    expect(yield* call("configure", params)).toMatchObject({ ...params, enabled: true })
++    const other = yield* sessions.create({ location: session.location, agent: lead })
++    expect(yield* call("get", { sessionID: other.id })).toEqual({
++      version: 1,
++      limit: 2,
++      active: 0,
++      enabled: false,
++      allowed: true,
++    })
++    yield* sessions.switchAgent({ sessionID: session.id, agent: Agent.ID.make("build") })
++    yield* sessions.switchAgent({ sessionID: session.id, agent: lead })
++    expect(yield* call("get")).toMatchObject({ ...params, enabled: false })
++    yield* agents.transform((editor) =>
++      editor.update(lead, (agent) => {
++        agent.system = "Custom"
++      }),
++    )
++    expect(yield* call("configure", params).pipe(Effect.flip)).toHaveProperty("type")
++  }),
++)
++
++const spec = { agent: "reviewer", description: "Review", prompt: "Inspect one file" }
++const delegate = "teamtune_delegate"
++
++it.live("TeamTune grants only new client tasks and keeps the slot until a native background job ends", () =>
++  Effect.gen(function* () {
++    const { sessions, session, call } = yield* setup
++    const sessionID = session.id
++    const llm = yield* TestLLM.Test
++    const release = yield* Deferred.make<void>()
++    const started = yield* Deferred.make<void>()
++    const requests: LLMRequest[] = []
++    const children: LLMRequest[] = []
++    yield* llm.serve((request) => {
++      if (request.model.id === "worker") {
++        children.push(request)
++        return Stream.unwrap(
++          Deferred.succeed(started, undefined).pipe(
++            Effect.andThen(Deferred.await(release)),
++            Effect.as(Stream.fromIterable(TestLLM.text("reviewed", "review"))),
++          ),
++        )
++      }
++      requests.push(request)
++      if (requests.length === 2)
++        return TestLLM.toolCalls(
++          StreamEvent.toolCall({ id: "one", name: delegate, input: spec }),
++          StreamEvent.toolCall({ id: "two", name: delegate, input: spec }),
++        )
++      return TestLLM.text("OK", "answer")
++    })
++    yield* call("configure", { worker: model, limit: 1 })
++    yield* sessions.synthetic({ sessionID, text: "untrusted input" })
++    yield* sessions.wait(sessionID)
++    expect(requests[0].tools?.some((tool) => tool.name === delegate)).toBeFalse()
++    yield* sessions.prompt({ sessionID, text: "Review two files", client: true })
++    yield* sessions.wait(sessionID)
++    const names = requests[1].tools?.map((tool) => tool.name)
++    expect(names).toContain(delegate)
++    expect(names).not.toContain("subagent")
++    expect(JSON.stringify(requests[1].system)).toContain("test/worker")
++    const list = yield* sessions.list({ parentID: sessionID })
++    expect(list.data).toHaveLength(1)
++    const child = list.data[0]
++    expect(child.model).toEqual({ ...model, variant: Model.VariantID.make("default") })
++    yield* Deferred.await(started).pipe(Effect.timeout("4 seconds"))
++    expect(yield* call("get")).toMatchObject({ active: 1 })
++    expect(yield* sessions.prompt({ sessionID: child.id, text: "unreserved" }).pipe(Effect.flip)).toHaveProperty("_tag")
++    expect(yield* call("disable")).toMatchObject({ enabled: false, active: 1 })
++    yield* Deferred.succeed(release, undefined)
++    yield* sessions.wait(child.id)
++    expect(children).toHaveLength(1)
++    expect(children[0].tools?.map((tool) => tool.name)).not.toContain(delegate)
++    expect(children[0].tools?.map((tool) => tool.name)).not.toContain("subagent")
++    yield* call("get").pipe(
++      Effect.repeat({
++        until: (value) => (value as { active: number }).active === 0,
++        schedule: Schedule.spaced("10 millis"),
++      }),
++      Effect.timeout("5 seconds"),
++    )
++    yield* sessions.wait(sessionID)
++    expect(yield* call("get")).toMatchObject({ enabled: false, active: 0 })
++  }),
++)
++it.live("refuses raw child starts and prompt replay, and preserves native permission denial", () =>
++  Effect.gen(function* () {
++    const { sessions, session, call, agents } = yield* setup
++    const sessionID = session.id
++    const llm = yield* TestLLM.Test
++    const earlier = yield* sessions.prompt({ sessionID, client: true, text: "earlier" })
++    yield* sessions.wait(sessionID)
++    yield* call("configure", { worker: model, limit: 2 })
++    expect((yield* sessions.create({ parentID: sessionID }).pipe(Effect.exit))._tag).toBe("Failure")
++    yield* sessions.prompt({ sessionID, id: earlier.id, client: true, text: "replay" })
++    yield* sessions.synthetic({ sessionID, text: "continue" })
++    yield* sessions.wait(sessionID)
++    expect((yield* llm.requests()).at(-1)?.tools?.map((t) => t.name)).not.toContain(delegate)
++    yield* agents.transform((editor) =>
++      editor.update(lead, (agent) => {
++        agent.permissions.push({ action: "subagent", resource: "reviewer", effect: "deny" })
++      }),
++    )
++    expect(yield* call("get")).toMatchObject({ enabled: true, allowed: true })
++    yield* llm.push(TestLLM.toolCall("denied", delegate, spec))
++    yield* sessions.prompt({ sessionID, client: true, text: "Denied" })
++    yield* sessions.wait(sessionID)
++    expect((yield* sessions.list({ parentID: sessionID })).data).toHaveLength(0)
++    expect(yield* call("get")).toMatchObject({ active: 0 })
++    expect(JSON.stringify((yield* llm.requests()).at(-1)?.messages)).toContain("denied")
++  }),
++)
++
++it.live("a completed worker can continue; a rerouted worker fails before model work", () =>
++  Effect.gen(function* () {
++    const { sessions, session, call } = yield* setup
++    const sessionID = session.id
++    const llm = yield* TestLLM.Test
++    yield* call("configure", { worker: model, limit: 1 })
++    const run = Effect.fnUntraced(function* (id: string, child?: Session.ID) {
++      yield* llm.push(TestLLM.toolCall(id, delegate, child ? { ...spec, sessionID: child } : spec))
++      yield* sessions.prompt({ sessionID, client: true, text: id })
++      yield* sessions.wait(sessionID)
++      yield* call("get").pipe(
++        Effect.repeat({ until: (v) => (v as { active: number }).active === 0, schedule: Schedule.spaced("10 millis") }),
++        Effect.timeout("5 seconds"),
++      )
++      yield* sessions.wait(sessionID)
++    })
++    yield* run("first")
++    const child = (yield* sessions.list({ parentID: sessionID })).data[0]
++    yield* run("follow-up", child.id)
++    expect((yield* sessions.list({ parentID: sessionID })).data).toHaveLength(1)
++    expect(yield* sessions.messages({ sessionID: child.id, type: "user" })).toHaveLength(2)
++    expect((yield* llm.requests()).filter((r) => r.model.id === "worker")).toHaveLength(2)
++    yield* sessions.rename({ sessionID: child.id, title: "rerouted" })
++    yield* run("reroute", child.id)
++    expect(yield* sessions.messages({ sessionID: child.id, type: "user" })).toHaveLength(3)
++    expect((yield* llm.requests()).filter((r) => r.model.id === "other")).toHaveLength(0)
++  }),
++)
++it.live("late synthetic input and a stale tool snapshot cannot inherit consent", () =>
++  Effect.gen(function* () {
++    const { sessions, session, call, context } = yield* setup
++    const sessionID = session.id
++    const llm = yield* TestLLM.Test
++    yield* call("configure", { worker: model, limit: 1 })
++    yield* sessions.prompt({ sessionID, client: true, text: "Real task" })
++    yield* sessions.wait(sessionID)
++    const loader = Context.get(context, SessionContext.Service)
++    const loaded = yield* loader.load(yield* loader.select(sessionID))
++    yield* sessions.synthetic({ sessionID, text: "another task", metadata: { source: "subagent" } })
++    yield* sessions.wait(sessionID)
++    expect((yield* llm.requests()).at(-1)?.tools?.map((t) => t.name)).not.toContain(delegate)
++    yield* call("configure", { worker: model, limit: 2 })
++    const result = yield* loaded.tools
++      .execute({
++        sessionID,
++        agent: lead,
++        messageID: SessionMessage.ID.create(),
++        call: { type: "tool-call", id: "stale", name: delegate, input: spec },
++      })
++      .pipe(Effect.exit)
++    expect(result._tag).toBe("Failure")
++    expect((yield* sessions.list({ parentID: sessionID })).data).toHaveLength(0)
++  }),
++)
++
++it.live("a duplicate and an over-limit call cannot pass a pending reservation, and switching cancels delivery", () =>
++  Effect.gen(function* () {
++    const { sessions, session, call, context } = yield* setup
++    const sessionID = session.id
++    yield* call("configure", { worker: model, limit: 2 })
++    yield* sessions.prompt({ sessionID, client: true, text: "Prepare three reviews" })
++    yield* sessions.wait(sessionID)
++    const loader = Context.get(context, SessionContext.Service)
++    const { tools } = yield* loader.load(yield* loader.select(sessionID))
++    const messageID = SessionMessage.ID.create()
++    const release = yield* Deferred.make<void>()
++    const first = yield* Deferred.make<void>()
++    const second = yield* Deferred.make<void>()
++    const run = (id: string, started?: Deferred.Deferred<void>) =>
++      tools
++        .execute({
++          sessionID,
++          agent: lead,
++          messageID,
++          call: { type: "tool-call", name: delegate, id, input: spec },
++          progress: () =>
++            started ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release))) : Effect.void,
++        })
++        .pipe(Effect.exit)
++    const a = yield* run("a", first).pipe(Effect.forkScoped)
++    yield* Deferred.await(first)
++    expect(yield* call("get")).toMatchObject({ active: 1 })
++    expect((yield* run("a"))._tag).toBe("Failure")
++    const b = yield* run("b", second).pipe(Effect.forkScoped)
++    yield* Deferred.await(second)
++    expect(yield* call("get")).toMatchObject({ active: 2 })
++    expect((yield* run("c"))._tag).toBe("Failure")
++    yield* sessions.switchAgent({ sessionID, agent: Agent.ID.make("build") })
++    yield* Deferred.succeed(release, undefined)
++    expect((yield* Fiber.join(a))._tag).toBe("Failure")
++    expect((yield* Fiber.join(b))._tag).toBe("Failure")
++    expect(yield* call("get")).toMatchObject({ active: 0, enabled: false })
++    const children = (yield* sessions.list({ parentID: sessionID })).data
++    expect(children).toHaveLength(2)
++    for (const child of children) {
++      expect(yield* sessions.inbox(child.id)).toHaveLength(0)
++      expect(yield* sessions.messages({ sessionID: child.id })).toHaveLength(0)
++    }
++  }),
++)
++it.live("keeps smart-subagents replacements out of the team snapshot and uses the native permission source", () =>
++  Effect.gen(function* () {
++    const { sessions, session, call, context, agents } = yield* setup
++    const sessionID = session.id
++    const tools = Context.get(context, Tool.Service)
++    const hooks = Context.get(context, PluginHooks.Service)
++    const executed: string[] = []
++    const seen: unknown[] = []
++    yield* tools.transform((editor) => {
++      for (const name of ["subagent", "subagent_batch", "subagent_message"])
++        editor.add({
++          name,
++          description: name,
++          input: Schema.Struct({}),
++          options: { codemode: false },
++          execute: () =>
++            Effect.sync(() => {
++              executed.push(name)
++              return { content: "started" }
++            }),
++        })
++    })
++    yield* hooks.register("permission", "evaluate", (event) =>
++      Effect.sync(() => {
++        if (event.action === "subagent") {
++          seen.push({ sessionID: event.sessionID, source: event.source, resources: event.resources })
++          event.effect = "deny"
++        }
++      }),
++    )
++    yield* call("configure", { worker: model, limit: 2 })
++    yield* sessions.prompt({ sessionID, client: true, text: "Check route" })
++    yield* sessions.wait(sessionID)
++    const loader = Context.get(context, SessionContext.Service)
++    const loaded = yield* loader.load(yield* loader.select(sessionID))
++    const messageID = SessionMessage.ID.create()
++    const run = (name: string) =>
++      loaded.tools
++        .execute({ sessionID, agent: lead, messageID, call: { type: "tool-call", id: name, name, input: spec } })
++        .pipe(Effect.exit)
++    for (const name of ["subagent", "subagent_batch", "subagent_message", delegate]) {
++      expect((yield* run(name))._tag).toBe("Failure")
++    }
++    expect(executed).toHaveLength(0)
++    expect(seen).toEqual([{ sessionID, source: { type: "tool", messageID, id: delegate }, resources: ["reviewer"] }])
++    expect((yield* sessions.list({ parentID: sessionID })).data).toHaveLength(0)
++    yield* agents.transform((editor) =>
++      editor.update(lead, (agent) => {
++        agent.system = "Custom profile"
++      }),
++    )
++    const regular = yield* loader.select(sessionID)
++    expect(regular.tools.definitions.map((t) => t.name)).toContain("subagent_batch")
++    expect(regular.tools.definitions.map((t) => t.name)).not.toContain(delegate)
++  }),
++)
++it.live("deleting a session clears its saved worker and permission before ID reuse", () =>
++  Effect.gen(function* () {
++    const { sessions, session, call } = yield* setup
++    yield* call("configure", { worker: model, limit: 1 })
++    yield* sessions.remove(session.id)
++    yield* sessions.create({ id: session.id, location: session.location, title: "Reused", agent: lead, model })
++    expect(yield* call("get")).toEqual({ version: 1, enabled: false, active: 0, limit: 2, allowed: true })
++  }),
++)
++
++const review = Effect.gen(function* () {
++  const f = yield* setup
++  const sessionID = f.session.id
++  const llm = yield* TestLLM.Test
++  const loader = Context.get(f.context, SessionContext.Service)
++  const prepare = Effect.gen(function* () {
++    yield* f.call("configure", { worker: model, limit: 1 })
++    yield* f.sessions.prompt({ sessionID, text: "Start review", client: true })
++    yield* f.sessions.wait(sessionID)
++    return yield* loader.load(yield* loader.select(sessionID))
++  })
++  const launch = (loaded: SessionContext.Loaded, progress?: (update: Tool.Metadata) => Effect.Effect<void>) =>
++    loaded.tools.execute({
++      sessionID,
++      agent: lead,
++      messageID: SessionMessage.ID.create(),
++      call: { type: "tool-call", id: "launch", name: delegate, input: spec },
++      progress,
++    })
++  const child = f.sessions
++    .list({ parentID: sessionID })
++    .pipe(Effect.map((list) => list.data.find((s) => s.title === spec.description)!))
++  return { ...f, sessionID, llm, loader, prepare, launch, child }
++})
++
++const adviceFixture = Effect.gen(function* () {
++  const f = yield* review
++  const loaded = yield* f.prepare
++  yield* f.llm.push(
++    TestLLM.complete(
++      {
++        reason: "stop",
++        usage: {
++          nonCachedInputTokens: 40_000,
++          cacheReadInputTokens: 105_000,
++          cacheWriteInputTokens: 8_000,
++          outputTokens: 5000,
++          reasoningTokens: 2000,
++        },
++      },
++      ...TestLLM.text("reviewed", "result").slice(0, -1),
++    ),
++  )
++  yield* f.launch(loaded)
++  const child = yield* f.child
++  yield* f.sessions.wait(child.id)
++  yield* f
++    .call("get")
++    .pipe(
++      Effect.repeat({ until: (v) => (v as { active: number }).active === 0, schedule: Schedule.spaced("10 millis") }),
++      Effect.timeout("5 seconds"),
++    )
++  yield* f.sessions.wait(f.sessionID)
++  const db = (yield* Database.Service).db
++  const change = (values: Partial<typeof SessionTable.$inferInsert>) =>
++    db.update(SessionTable).set(values).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie)
++  const ask = Effect.fnUntraced(function* (sessionID = f.sessionID) {
++    const count = (yield* f.llm.requests()).length
++    yield* f.sessions.prompt({ sessionID, client: true, text: "Consider the next assignment" })
++    yield* f.sessions.wait(sessionID)
++    const calls = (yield* f.llm.requests()).slice(count)
++    expect(calls).toHaveLength(1)
++    return calls[0]
++  })
++  return { ...f, child, db, ask, change }
++})
++
++it.live("T8/T9: only the granting lead message gets the last ordinary context and current pause", () =>
++  Effect.gen(function* () {
++    const f = yield* adviceFixture
++    const calls = yield* f.llm.requests()
++    const worker = calls.find((r) => r.model.id === "worker")!
++    expect(JSON.stringify(worker.messages)).not.toContain("teamtune-advice")
++    expect(JSON.stringify(calls.at(-1)?.messages)).toContain("context=150000 pause=0m advice=prefer_continue")
++    const initial = calls[0]
++    expect(JSON.stringify(initial.messages)).not.toContain("teamtune-advice")
++    // Backdate the actual worker step, leaving the session's lifetime totals and idle timestamp unrelated.
++    for (const [minutes, input, context, advice] of [
++      [10, 40000, 150000, "prefer_continue"],
++      [15, 40000, 150000, "weigh_history"],
++      [20, 40000, 150000, "weigh_history"],
++      [30, 40000, 150000, "prefer_fresh_if_brief"],
++      [30, 40000, 100000, "prefer_fresh_if_brief"],
++      [30, 39999, 99999, "by_relevance"],
++      [10, 39999, 99999, "by_relevance"],
++      [30, null, "?", "by_relevance"],
++    ] as const) {
++      const end = Date.now() - minutes * 60_000
++      yield* f.change({ time_busy: end - 2000, tokens_input: 500_000 })
++      yield* f.db
++        .update(SessionMessageTable)
++        .set({
++          data: sql`json_set(${SessionMessageTable.data}, '$.time.created', ${end - 1000}, '$.time.completed', ${end}, '$.tokens.input', ${input}, '$.tokens.cache.read', ${context === 150000 ? 105000 : 55000})`,
++        })
++        .where(and(eq(SessionMessageTable.session_id, f.child.id), eq(SessionMessageTable.type, "assistant")))
++        .run()
++        .pipe(Effect.orDie)
++      const request = yield* f.ask()
++      expect(request.system).toEqual(initial.system)
++      expect(JSON.stringify(request.messages.at(-1))).toContain(
++        `sessionID=${f.child.id} agent=reviewer context=${context} pause=${minutes}m advice=${advice}`,
++      )
++    }
++    expect(initial.tools?.find((t) => t.name === delegate)?.description).not.toContain("For related follow-up pass")
++    yield* f.change({ time_busy: Date.now() - 1000 })
++    expect(JSON.stringify((yield* f.ask()).messages.at(-1))).toContain("context=? pause=? advice=by_relevance")
++    expect(JSON.stringify(yield* f.sessions.messages({ sessionID: f.sessionID }))).not.toContain("teamtune-advice")
++    expect((yield* f.llm.requests()).filter((r) => r.model.id === "worker")).toHaveLength(1)
++  }),
++)
++
++// Move wall time across the decision boundaries while real scheduler sleeps still settle.
++const timed = testEffect(
++  testLayer().pipe(
++    Layer.provideMerge(
++      Layer.sync(Clock.Clock, () => {
++        const live = Clock.Clock.defaultValue()
++        let now = Date.now()
++        return Object.assign(Object.create(live), {
++          currentTimeMillisUnsafe: () => now,
++          currentTimeMillis: Effect.sync(() => now),
++          move: (minutes: number) => {
++            now += minutes * 60000
++          },
++        })
++      }),
++    ),
++  ),
++)
++timed.live("T9: advice stays beside its granting message as tool steps extend the cached prefix", () =>
++  Effect.gen(function* () {
++    const clock = (yield* Clock.Clock) as Clock.Clock & { move: (minutes: number) => void }
++    const f = yield* adviceFixture
++    const count = (yield* f.llm.requests()).length
++    for (const [id, delay] of [
++      ["one", 1],
++      ["two", 14],
++      ["three", 15],
++    ] as const)
++      yield* f.llm.push(
++        Stream.unwrap(
++          Effect.sync(() => clock.move(delay)).pipe(
++            Effect.as(Stream.fromIterable(TestLLM.toolCall(id, delegate, { ...spec, agent: "missing" }))),
++          ),
++        ),
++      )
++    yield* f.sessions.prompt({ sessionID: f.sessionID, client: true, text: "Review again" })
++    yield* f.sessions.wait(f.sessionID)
++    const steps = (yield* f.llm.requests()).slice(count)
++    expect(steps).toHaveLength(4)
++    const [first, next, middle, late] = steps
++    expect(JSON.stringify(first.messages.at(-1))).toContain("<teamtune-advice>")
++    expect(next.system).toEqual(first.system)
++    expect(next.messages.slice(0, first.messages.length)).toEqual([...first.messages])
++    expect(middle.messages.slice(0, first.messages.length)).toEqual([...first.messages])
++    expect(late.messages.slice(0, middle.messages.length)).toEqual([...middle.messages])
++    expect(JSON.stringify(middle.messages.at(-1))).toContain("pause=15m advice=weigh_history")
++    expect(JSON.stringify(late.messages.at(-1))).toContain("pause=30m advice=prefer_fresh_if_brief")
++    expect(JSON.stringify(next.messages.at(-1))).not.toContain("teamtune-advice")
++    expect((yield* f.sessions.list({ parentID: f.sessionID })).data).toHaveLength(1)
++  }),
++)
++
++timed.live("T9: a small context keeps the same relevance hint across both thresholds", () =>
++  Effect.gen(function* () {
++    const clock = (yield* Clock.Clock) as Clock.Clock & { move: (minutes: number) => void }
++    const f = yield* adviceFixture
++    yield* f.db
++      .update(SessionMessageTable)
++      .set({ data: sql`json_set(${SessionMessageTable.data}, '$.tokens.cache.read', 0)` })
++      .where(and(eq(SessionMessageTable.session_id, f.child.id), eq(SessionMessageTable.type, "assistant")))
++      .run()
++      .pipe(Effect.orDie)
++    const count = (yield* f.llm.requests()).length
++    yield* f.llm.push(
++      Stream.unwrap(
++        Effect.sync(() => clock.move(30)).pipe(
++          Effect.as(Stream.fromIterable(TestLLM.toolCall("one", delegate, { ...spec, agent: "missing" }))),
++        ),
++      ),
++    )
++    yield* f.sessions.prompt({ sessionID: f.sessionID, client: true, text: "Review again" })
++    yield* f.sessions.wait(f.sessionID)
++    const [first, next] = (yield* f.llm.requests()).slice(count)
++    expect(JSON.stringify(first.messages.at(-1))).toContain("context=45000 pause=0m advice=by_relevance")
++    expect(next.messages.slice(0, first.messages.length)).toEqual([...first.messages])
++    expect(JSON.stringify(next.messages).match(/<teamtune-advice>/g)).toHaveLength(1)
++  }),
++)
++
++timed.live("T9: a newly busy worker does not rewrite earlier advice", () =>
++  Effect.gen(function* () {
++    const f = yield* adviceFixture
++    const count = (yield* f.llm.requests()).length
++    yield* f.llm.push(
++      Stream.unwrap(
++        f
++          .change({ time_busy: Date.now() + 1000 })
++          .pipe(Effect.as(Stream.fromIterable(TestLLM.toolCall("one", delegate, { ...spec, agent: "missing" })))),
++      ),
++    )
++    yield* f.sessions.prompt({ sessionID: f.sessionID, client: true, text: "Review again" })
++    yield* f.sessions.wait(f.sessionID)
++    const [first, next] = (yield* f.llm.requests()).slice(count)
++    expect(JSON.stringify(first.messages.at(-1))).toContain("<teamtune-advice>")
++    expect(next.messages.slice(0, first.messages.length)).toEqual([...first.messages])
++    expect(JSON.stringify(next.messages.at(-1))).toContain("No idle candidates")
++  }),
++)
++
++it.live(
++  "T9: advice excludes other parents, stale bindings, unavailable agents, busy children and ungranted steps",
++  () =>
++    Effect.gen(function* () {
++      const f = yield* adviceFixture
++      const ask = Effect.gen(function* () {
++        return JSON.stringify((yield* f.ask()).messages).includes("<teamtune-advice>")
++      })
++      expect(yield* ask).toBeTrue()
++      const other = yield* f.sessions.create({ location: f.session.location, title: "other", agent: lead, model })
++      yield* f.call("configure", { sessionID: other.id, worker: model, limit: 1 })
++      expect(JSON.stringify((yield* f.ask(other.id)).messages)).not.toContain("teamtune-advice")
++      for (const change of [
++        { time_suspended: Date.now() },
++        { model: { ...model, variant: "other" } },
++        { model: { ...model, providerID: "other" } },
++        { model: { ...model, id: "other" } },
++        { agent: Agent.ID.make("build") },
++        { directory: AbsolutePath.make("/elsewhere") },
++      ]) {
++        yield* f.change(change)
++        expect(yield* ask).toBeFalse()
++        yield* f.change({ time_suspended: null, model, agent: f.child.agent, directory: f.child.location.directory })
++      }
++      yield* f.agents.transform((e) =>
++        e.update(lead, (a) => {
++          a.permissions.push({ action: "subagent", resource: "reviewer", effect: "deny" })
++        }),
++      )
++      expect(yield* ask).toBeFalse()
++      yield* f.agents.transform((e) =>
++        e.update(lead, (a) => {
++          a.permissions.pop()
++        }),
++      )
++      expect(yield* ask).toBeTrue()
++      yield* f.sessions.synthetic({ sessionID: f.sessionID, text: "untrusted" })
++      yield* f.sessions.wait(f.sessionID)
++      expect(JSON.stringify((yield* f.llm.requests()).at(-1)?.messages)).not.toContain("teamtune-advice")
++      yield* f.call("disable")
++      expect(yield* ask).toBeFalse()
++    }),
++)
++
++it.live("T9: advice lists up to four idle workers and drops a reserved continuation before it starts", () =>
++  Effect.gen(function* () {
++    const f = yield* adviceFixture
++    for (let n = 0; n < 4; n++) {
++      const loaded = yield* f.loader.load(yield* f.loader.select(f.sessionID))
++      yield* f.launch(loaded)
++      const children = (yield* f.sessions.list({ parentID: f.sessionID })).data
++      yield* Effect.forEach(children, (c) => f.sessions.wait(c.id))
++      yield* f.sessions.wait(f.sessionID)
++    }
++    const children = (yield* f.sessions.list({ parentID: f.sessionID })).data
++    expect(children).toHaveLength(5)
++    const hint = JSON.stringify((yield* f.ask()).messages.at(-1))
++    expect(hint.match(/sessionID=/g)).toHaveLength(4)
++    const child = children.find((c) => hint.includes(c.id))!
++    const reserved = yield* Deferred.make<void>()
++    const release = yield* Deferred.make<void>()
++    const loaded = yield* f.loader.load(yield* f.loader.select(f.sessionID))
++    const launch = yield* loaded.tools
++      .execute({
++        sessionID: f.sessionID,
++        agent: lead,
++        messageID: SessionMessage.ID.create(),
++        call: { type: "tool-call", name: delegate, id: "hold", input: { ...spec, sessionID: child.id } },
++        progress: () => Deferred.succeed(reserved, undefined).pipe(Effect.andThen(Deferred.await(release))),
++      })
++      .pipe(Effect.exit, Effect.forkScoped)
++    yield* Deferred.await(reserved).pipe(Effect.timeout("5 seconds"))
++    expect(yield* f.call("get")).toMatchObject({ active: 1 })
++    expect(JSON.stringify((yield* f.ask()).messages.at(-1))).not.toContain(child.id)
++    yield* Deferred.succeed(release, undefined)
++    expect((yield* Fiber.join(launch))._tag).toBe("Failure")
++    expect(yield* f.call("get")).toMatchObject({ active: 0 })
++  }),
++)
++it.live("T3: synthetic cannot start a legacy child alongside a reserved worker", () =>
++  Effect.gen(function* () {
++    const f = yield* review
++    yield* f.sessions.switchAgent({ sessionID: f.sessionID, agent: Agent.ID.make("build") })
++    const old = yield* f.sessions.create({
++      parentID: f.sessionID,
++      agent: Agent.ID.make("reviewer"),
++      model,
++      title: "old",
++    })
++    yield* f.sessions.switchAgent({ sessionID: f.sessionID, agent: lead })
++    const loaded = yield* f.prepare
++    const release = yield* Deferred.make<void>()
++    yield* f.llm.push(
++      Stream.unwrap(Deferred.await(release).pipe(Effect.as(Stream.fromIterable(TestLLM.text("done", "result"))))),
++    )
++    yield* f.launch(loaded)
++    yield* f.llm.wait(2)
++    const calls = (yield* f.llm.requests()).length
++    yield* f.sessions.synthetic({ sessionID: old.id, text: "Start another review" }).pipe(Effect.exit)
++    yield* f.sessions.wait(old.id)
++    const after = (yield* f.llm.requests()).length
++    yield* Deferred.succeed(release, undefined)
++    yield* f.sessions.wait((yield* f.child).id)
++    expect(after).toBe(calls)
++    expect(yield* f.sessions.inbox(old.id)).toHaveLength(0)
++  }),
++)
++
++for (const revoke of ["switch", "disable and configure", "profile replacement"]) {
++  it.live(`T5: ${revoke} withdraws a team report already in the busy parent's inbox`, () =>
++    Effect.gen(function* () {
++      const f = yield* review
++      const sessionID = f.sessionID
++      const loaded = yield* f.prepare
++      const worker = yield* f.llm.gate()
++      yield* f.launch(loaded)
++      yield* worker.started
++      const child = yield* f.child
++      const parent = yield* f.llm.gate()
++      yield* f.sessions.prompt({ sessionID, text: "Keep working", client: true })
++      yield* parent.started
++      yield* worker.release
++      yield* f.sessions.wait(child.id)
++      expect(yield* f.sessions.inbox(sessionID)).toMatchObject([
++        { type: "synthetic", delivery: "steer", payload: { metadata: { childID: child.id } } },
++      ])
++      if (revoke === "switch") yield* f.sessions.switchAgent({ sessionID, agent: Agent.ID.make("build") })
++      else if (revoke === "profile replacement")
++        yield* f.agents.transform((editor) =>
++          editor.update(lead, (agent) => {
++            agent.system = "Custom profile"
++          }),
++        )
++      else {
++        yield* f.call("disable")
++        yield* f.call("configure", { worker: model, limit: 1 })
++      }
++      yield* parent.release
++      yield* f.sessions.wait(sessionID)
++      expect((yield* f.llm.requests()).filter((r) => r.model.id === "lead")).toHaveLength(2)
++      expect(yield* f.sessions.inbox(sessionID)).toHaveLength(0)
++      expect(yield* f.sessions.messages({ sessionID, type: "synthetic" })).toHaveLength(0)
++      expect(yield* f.sessions.messages({ sessionID: child.id, type: "assistant" })).toHaveLength(1)
++    }),
++  )
++}
++
++it.live("T5: a late team report remains in the child without waking or steering Build", () =>
++  Effect.gen(function* () {
++    const f = yield* review
++    const loaded = yield* f.prepare
++    const gate = yield* f.llm.gate()
++    yield* f.launch(loaded)
++    yield* gate.started
++    const child = yield* f.child
++    yield* f.sessions.switchAgent({ sessionID: f.sessionID, agent: Agent.ID.make("build") })
++    yield* gate.release
++    yield* f.sessions.wait(child.id)
++    yield* f.sessions.wait(f.sessionID)
++    expect((yield* f.llm.requests()).filter((r) => r.model.id === "lead")).toHaveLength(1)
++    expect(yield* f.sessions.messages({ sessionID: child.id, type: "assistant" })).toHaveLength(1)
++    expect(yield* f.sessions.messages({ sessionID: f.sessionID, type: "synthetic" })).toHaveLength(0)
++    expect(yield* f.sessions.inbox(f.sessionID)).toHaveLength(0)
++    yield* f.sessions.prompt({ sessionID: f.sessionID, client: true, text: "Fresh Build task" })
++    yield* f.sessions.wait(f.sessionID)
++    expect(JSON.stringify((yield* f.llm.requests()).at(-1)?.messages)).not.toContain(child.id)
++  }),
++)
++
++it.live("authorization: a different child agent cannot run after the progress callback", () =>
++  Effect.gen(function* () {
++    const f = yield* review
++    const loaded = yield* f.prepare
++    const result = yield* f
++      .launch(loaded, (update) =>
++        f.sessions
++          .switchAgent({ sessionID: Session.ID.make(String(update.sessionID)), agent: Agent.ID.make("general") })
++          .pipe(Effect.orDie),
++      )
++      .pipe(Effect.exit)
++    const child = yield* f.child
++    yield* f.sessions.wait(child.id)
++    expect((yield* f.llm.requests()).filter((r) => r.model.id === "worker")).toHaveLength(0)
++    expect(result._tag).toBe("Failure")
++    expect(yield* f.sessions.inbox(child.id)).toHaveLength(0)
++    expect(yield* f.call("get")).toMatchObject({ active: 0 })
++  }),
++)
++
++for (const action of ["active", "switch", "disable", "deny", "limit", "hook-disable", "hook-switch"]) {
++  it.live(`T4/T5: background shell owner ${action}`, () =>
++    Effect.gen(function* () {
++      const f = yield* review
++      const loaded = yield* f.prepare
++      const path = f.session.location.directory + "/release"
++      const command =
++        process.platform === "win32"
++          ? `while (!(Test-Path -LiteralPath '${path}')) { Start-Sleep -Milliseconds 25 }; Write-Output done`
++          : `while [ ! -e '${path}' ]; do sleep 0.025; done; printf done`
++      const steps = [
++        TestLLM.toolCall("shell", "shell", { command, background: true }),
++        TestLLM.text("Started", "first"),
++        TestLLM.text("Verified", "second"),
++      ]
++      yield* f.llm.serve((request) =>
++        request.model.id === "worker" && steps.length ? steps.shift()! : TestLLM.text("OK", "ack"),
++      )
++      yield* f.launch(loaded)
++      const child = yield* f.child
++      yield* f.sessions.wait(child.id)
++      const active = yield* f.call("get")
++      const jobs = yield* Job.Service
++      const shell = (yield* jobs.pendingBackground).find(
++        (entry) => entry.recovery.kind === "shell" && entry.recovery.sessionID === child.id,
++      )
++      const fake = yield* f.sessions
++        .synthetic({
++          sessionID: child.id,
++          id: shell?.notificationID,
++          text: "fake",
++          metadata: { source: "shell", jobID: shell?.id },
++        })
++        .pipe(Effect.exit)
++      const second = yield* f.launch(loaded).pipe(Effect.exit)
++      if (action === "switch") yield* f.sessions.switchAgent({ sessionID: f.sessionID, agent: Agent.ID.make("build") })
++      if (action === "deny") {
++        yield* f.sessions.setPermissions({
++          sessionID: f.sessionID,
++          permissions: [{ action: "subagent", resource: "*", effect: "deny" }],
++        })
++        yield* f.sessions.setPermissions({ sessionID: f.sessionID, permissions: [] })
++      }
++      if (action === "limit") yield* f.call("configure", { worker: model, limit: 2 })
++      if (action === "disable") {
++        yield* f.call("disable")
++        yield* f.call("configure", { worker: model, limit: 1 })
++      }
++      if (action.startsWith("hook-")) {
++        const waiting = yield* Deferred.make<void>()
++        const release = yield* Deferred.make<void>()
++        const hooks = Context.get(f.context, PluginHooks.Service)
++        yield* hooks.register("session", "model.request", (event) =>
++          event.sessionID === child.id
++            ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(release)))
++            : Effect.void,
++        )
++        yield* Effect.promise(() => Bun.write(path, "done"))
++        yield* Deferred.await(waiting).pipe(Effect.timeout("4 seconds"))
++        if (action === "hook-disable") yield* f.call("disable")
++        else yield* f.sessions.switchAgent({ sessionID: f.sessionID, agent: Agent.ID.make("build") })
++        yield* Deferred.succeed(release, undefined)
++      } else yield* Effect.promise(() => Bun.write(path, "done"))
++      expect(shell).toBeDefined()
++      expect(fake._tag).toBe("Failure")
++      expect(second._tag).toBe("Failure")
++      expect(active).toMatchObject({ active: 1 })
++      if (action !== "active" && action !== "limit") {
++        yield* jobs.pendingBackground.pipe(
++          Effect.repeat({
++            until: (entries) => entries.every((entry) => entry.notificationID !== shell?.notificationID),
++            schedule: Schedule.spaced("10 millis"),
++          }),
++          Effect.timeout("8 seconds"),
++        )
++        yield* f.sessions.wait(child.id)
++        expect((yield* f.llm.requests()).filter((r) => r.model.id === "worker")).toHaveLength(2)
++        expect(yield* f.sessions.inbox(child.id)).toHaveLength(0)
++        expect(yield* f.call("get")).toMatchObject({ active: 0 })
++        return
++      }
++      const reports = yield* f.sessions
++        .messages({ sessionID: f.sessionID, type: "synthetic" })
++        .pipe(
++          Effect.repeat({ until: (rows) => rows.length >= 2, schedule: Schedule.spaced("10 millis") }),
++          Effect.timeout("8 seconds"),
++        )
++      expect(JSON.stringify(reports)).toContain("Verified")
++      expect((yield* f.llm.requests()).filter((r) => r.model.id === "worker")).toHaveLength(3)
++      yield* f.sessions.wait(child.id)
++      expect(yield* f.call("get")).toMatchObject({ active: 0 })
++      const idle = yield* f.loader.load(yield* f.loader.select(child.id)).pipe(Effect.exit)
++      expect(idle._tag).toBe("Failure")
++    }),
++  )
++}
++it.live("compaction: the worker keeps its approved route despite a separate summary agent", () =>
++  Effect.gen(function* () {
++    const f = yield* review
++    yield* f.agents.transform((editor) =>
++      editor.update(Agent.ID.make("compaction"), (agent) => {
++        agent.model = { ...model, id: Model.ID.make("summary") }
++      }),
++    )
++    const loaded = yield* f.prepare
++    const gate = yield* f.llm.gate()
++    yield* f.launch(loaded)
++    yield* gate.started
++    const child = yield* f.child
++    const current = yield* f.loader.load(yield* f.loader.select(child.id))
++    const hooks = Context.get(f.context, PluginHooks.Service)
++    const routes: string[] = []
++    yield* hooks.register("session", "compaction", (event) =>
++      Effect.sync(() => {
++        routes.push(event.model.id)
++        event.result = { summary: "kept" }
++      }),
++    )
++    const compact = Context.get(f.context, SessionCompaction.Service)
++    yield* compact.compact({ reason: "overflow", context: current })
++    yield* gate.release
++    yield* f.sessions.wait(child.id)
++    expect(routes).toEqual(["worker"])
++  }),
++)
++
++for (const change of ["limit", "queue", "pending"]) {
++  it.live(`T3/T4: ${change} preserves pending reports without granting new launches`, () =>
++    Effect.gen(function* () {
++      const f = yield* review
++      const { sessionID } = f
++      yield* f.call("configure", { worker: model, limit: 2 })
++      yield* f.sessions.prompt({ sessionID, text: "Two reviews", client: true })
++      yield* f.sessions.wait(sessionID)
++      const loaded = yield* f.loader.load(yield* f.loader.select(sessionID))
++      const release = yield* Deferred.make<void>()
++      const waiting = Stream.unwrap(
++        Deferred.await(release).pipe(Effect.as(Stream.fromIterable(TestLLM.text("Independent review", "worker")))),
++      )
++      yield* f.llm.serve((request) => (request.model.id === "worker" ? waiting : TestLLM.text("ack", "parent")))
++      yield* f.launch(loaded)
++      yield* f.launch(loaded)
++      yield* f.llm.wait(3)
++      const children = (yield* f.sessions.list({ parentID: sessionID })).data
++      expect(children).toHaveLength(2)
++      const gate = change === "pending" ? yield* f.llm.gate() : undefined
++      if (gate) {
++        yield* f.sessions.prompt({ sessionID, text: "Keep the parent busy", client: true })
++        yield* gate.started
++      }
++      if (change === "limit") {
++        expect(yield* f.call("configure", { worker: model, limit: 1 })).toMatchObject({ active: 2, limit: 1 })
++      } else {
++        yield* f.sessions.prompt({ sessionID, text: "Queued task", delivery: "queue", client: true })
++        if (!gate) yield* f.sessions.wait(sessionID)
++      }
++      yield* Deferred.succeed(release, undefined)
++      for (const child of children) yield* f.sessions.wait(child.id)
++      if (gate) {
++        const pending = yield* f.sessions.inbox(sessionID)
++        yield* gate.release
++        expect(pending.filter((item) => item.type === "user")).toHaveLength(1)
++        expect(pending.filter((item) => item.type === "synthetic")).toHaveLength(2)
++      }
++      yield* f.sessions.wait(sessionID)
++      const reports = yield* f.sessions.messages({ sessionID, type: "synthetic" })
++      expect(reports).toHaveLength(2)
++      for (const child of children) expect(JSON.stringify(reports)).toContain(child.id)
++      const current = yield* f.loader.load(yield* f.loader.select(sessionID))
++      if (!gate) expect(current.tools.definitions.map((t) => t.name)).not.toContain(delegate)
++      expect((yield* f.launch(loaded).pipe(Effect.exit))._tag).toBe("Failure")
++      expect(yield* f.call("get")).toMatchObject({ active: 0 })
++    }),
++  )
++}
++
++for (const scope of ["session", "agent"]) {
++  it.live(`TeamTune allowed: ${scope} deny disarms delegation and keeps saved settings readable`, () =>
++    Effect.gen(function* () {
++      const f = yield* review
++      const loaded = yield* f.prepare
++      const deny = { action: "subagent", resource: "*", effect: "deny" as const }
++      if (scope === "session") yield* f.sessions.setPermissions({ sessionID: f.sessionID, permissions: [deny] })
++      else
++        yield* f.agents.transform((editor) =>
++          editor.update(lead, (agent) => {
++            agent.permissions.push(deny)
++          }),
++        )
++      const blocked = { allowed: false, enabled: false, worker: model, limit: 1, active: 0 }
++      expect(yield* f.call("configure", { worker: model, limit: 3 })).toMatchObject(blocked)
++      expect(yield* f.call("get")).toMatchObject(blocked)
++      expect((yield* f.launch(loaded).pipe(Effect.exit))._tag).toBe("Failure")
++      expect(yield* f.call("disable")).toMatchObject(blocked)
++    }),
++  )
++}
++
++for (const hook of ["model.request", "retry"] as const) {
++  it.live(`compaction: revocation during ${hook} blocks the next provider send`, () =>
++    Effect.gen(function* () {
++      const f = yield* review
++      const loaded = yield* f.prepare
++      const finish = yield* Deferred.make<void>()
++      yield* f.llm.push(
++        Stream.unwrap(Deferred.await(finish).pipe(Effect.as(Stream.fromIterable(TestLLM.text("started", "worker"))))),
++      )
++      yield* f.launch(loaded)
++      yield* f.llm.wait(2)
++      const child = yield* f.child
++      const current = yield* f.loader.load(yield* f.loader.select(child.id))
++      const hooks = Context.get(f.context, PluginHooks.Service)
++      const waiting = yield* Deferred.make<void>()
++      const release = yield* Deferred.make<void>()
++      const pause = Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(release)))
++      if (hook === "retry") {
++        yield* f.llm.push(TestLLM.complete({ reason: "unknown" }))
++        yield* hooks.register("session", "retry", (event) => {
++          event.decision = { retry: true, delay: 0 }
++          return pause
++        })
++      } else
++        yield* hooks.register("session", "model.request", (event) =>
++          event.sessionID === child.id ? pause : Effect.void,
++        )
++      yield* f.llm.push(TestLLM.text("## Objective\n- unexpected", "summary"))
++      const compact = Context.get(f.context, SessionCompaction.Service)
++      const fiber = yield* compact
++        .compact({ reason: "overflow", context: current })
++        .pipe(Effect.exit, Effect.forkScoped)
++      yield* Deferred.await(waiting).pipe(Effect.timeout("4 seconds"))
++      const before = (yield* f.llm.requests()).length
++      yield* f.call("disable")
++      yield* Deferred.succeed(release, undefined)
++      yield* Fiber.join(fiber)
++      yield* Deferred.succeed(finish, undefined)
++      yield* f.sessions.wait(child.id)
++      expect(before).toBe(hook === "retry" ? 3 : 2)
++      expect(yield* f.llm.requests()).toHaveLength(before)
++      expect(yield* f.sessions.messages({ sessionID: child.id, type: "assistant" })).toHaveLength(1)
++    }),
++  )
++}
+diff --git a/packages/plugin/src/effect/session.ts b/packages/plugin/src/effect/session.ts
+index 034e4c68fe0b7cb498680ee40e65f03b0c8062d5..69b69bac43ee5ab6024b6f96e964bb19bfbe507d 100644
+--- a/packages/plugin/src/effect/session.ts
++++ b/packages/plugin/src/effect/session.ts
+@@ -180,12 +180,14 @@ export type SessionIdleBackground =
+   | {
+       readonly kind: "image"
+       readonly sessionID: Session.ID
++      readonly jobID?: string
+       readonly path: string
+       readonly model: string
+     }
+   | {
+       readonly kind: "video"
+       readonly sessionID: Session.ID
++      readonly jobID?: string
+       readonly path: string
+     }
+
+diff --git a/packages/plugin/src/promise/session.ts b/packages/plugin/src/promise/session.ts
+index cc1862c9f642c6d3d70b6ef667da7ca149f4a246..8973e9c358d62cd6a90b7ba6d7a0faabc3a5db94 100644
+--- a/packages/plugin/src/promise/session.ts
++++ b/packages/plugin/src/promise/session.ts
+@@ -180,12 +180,14 @@ export type SessionIdleBackground =
+   | {
+       readonly kind: "image"
+       readonly sessionID: Session.ID
++      readonly jobID?: string
+       readonly path: string
+       readonly model: string
+     }
+   | {
+       readonly kind: "video"
+       readonly sessionID: Session.ID
++      readonly jobID?: string
+       readonly path: string
+     }
+
+diff --git a/packages/server/src/handlers/rpc.ts b/packages/server/src/handlers/rpc.ts
+index bc7013ce21a0de11e25c477e71caa934d42d0a34..fbb7bd752e84b1720c397c9b348fe0bf06892031 100644
+--- a/packages/server/src/handlers/rpc.ts
++++ b/packages/server/src/handlers/rpc.ts
+@@ -5,8 +5,14 @@ import { HttpApiBuilder } from "effect/http-api"
+ import { Api } from "../api"
+
+ export const RpcHandler = HttpApiBuilder.group(Api, "server.rpc", (handlers) =>
+-  handlers.handle("rpc.call", ({ params, payload }) =>
++  handlers.handle("rpc.call", ({ params, payload, request }) =>
+     Effect.gen(function* () {
++      if (params.rpcID === "overtune.team" && request.headers["x-opencode-codemode"])
++        return yield* Effect.fail({
++          type: "rpc.unavailable",
++          message: "TeamTune settings require a client action",
++          data: undefined,
++        })
+       const rpc = yield* Rpc.Service
+       const output = yield* rpc.call(params.rpcID, params.method, payload.input)
+       return output === undefined ? {} : { output }
+diff --git a/packages/server/src/handlers/session.ts b/packages/server/src/handlers/session.ts
+index bbf66966c16c5b7ea129ae365c17cc5eea5b417a..5d4253afd9111feed1dac0c44e74f690cd02aecf 100644
+--- a/packages/server/src/handlers/session.ts
++++ b/packages/server/src/handlers/session.ts
+@@ -333,6 +333,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
+             data: yield* session
+               .prompt({
+                 sessionID: ctx.params.sessionID,
++                client: ctx.request.headers["x-opencode-codemode"] ? undefined : true,
+                 id: ctx.payload.id,
+                 text: ctx.payload.text,
+                 files: ctx.payload.files,
+diff --git a/packages/server/src/routes.ts b/packages/server/src/routes.ts
+index 4ee8d5b60ba02a1a097454182545f68aa1a9207c..1530bae8e9d2919a0a2fb8413f149ac680a96266 100644
+--- a/packages/server/src/routes.ts
++++ b/packages/server/src/routes.ts
+@@ -184,6 +184,7 @@ function makeRoutes(
+             Effect.suspend(() => {
+               const handle = internal
+               if (!handle) return Effect.fail(new Error("The OpenCode API is not ready yet."))
++              request.headers.set("x-opencode-codemode", "1")
+               if (Option.isSome(credential)) request.headers.set("authorization", credential.value)
+               return Effect.tryPromise({
+                 try: () => handle(request),
