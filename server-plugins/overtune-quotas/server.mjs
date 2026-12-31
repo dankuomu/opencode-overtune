@@ -35,6 +35,24 @@ function claudeWindows(limits) {
   })
 }
 
+function kimiWindows(data) {
+  const windows = []
+  const short = Array.isArray(data?.limits) && data.limits.find(item =>
+    item?.window?.timeUnit === "TIME_UNIT_MINUTE" && Number(item.window.duration) === 300)
+  const detail = short?.detail
+  const count = value => typeof value === "string" && value.trim() ? Number(value) : typeof value === "number" ? value : NaN
+  const limit = count(detail?.limit)
+  if (Number.isFinite(limit) && limit > 0) {
+    windows.push(...windowData(300, 100 * count(detail.remaining) / limit, Date.parse(detail.resetTime)))
+  }
+  // Kimi's overall monthly pool is separate from limit_month_code and the legacy weekly usage.
+  const month = data?.usages?.limit_month_total
+  if (typeof month?.used_ratio === "number") {
+    windows.push(...windowData(30 * 1440, (1 - month.used_ratio) * 100, Date.parse(month.reset_time)))
+  }
+  return windows
+}
+
 function agyGroups(data) {
   const usage = data.command?.data ?? data
   return usage.groups.map(({name, buckets}) => ({
@@ -147,6 +165,32 @@ function quotaTracker(ctx) {
     return codexWindows({ primary: limits?.primary_window, secondary: limits?.secondary_window })
   }
 
+  async function readKimi() {
+    const connection = ctx.integration.connection
+    const provider = "kimi-code-plan-global"
+    try {
+      const active = await connection.active(provider)
+      if (active?.method !== "key" || !active.id || active.status) return { state: "waiting" }
+      const credential = await connection.resolve(active)
+      if (credential?.type !== "key" || !credential.key) return { state: "waiting" }
+      const response = await fetch("https://api.kimi.ai/coding/v1/usages", {
+        headers: { Authorization: `Bearer ${credential.key}`, Accept: "application/json" },
+        redirect: "error", signal: AbortSignal.timeout(6000),
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return { state: "unavailable" }
+      }
+      const windows = kimiWindows(await response.json())
+      const current = await connection.active(provider)
+      if (current?.id !== active.id || current.method !== "key" || current.status) return { state: "waiting" }
+      if (!windows.length) return { state: "unavailable" }
+      return { groups: [{ windows }], account: active.id, at: Date.now(), state: "ready" }
+    } catch {
+      return { state: "unavailable" }
+    }
+  }
+
   // Coalesce requests from the panel and header, including failed attempts.
   let refresh
   async function refreshQuota(account, at) {
@@ -215,8 +259,9 @@ function quotaTracker(ctx) {
       if (event.type === "codex.rate_limits") return capture(input, event.rate_limits ?? event.rate_limit)
     },
     async read(source) {
-      const [codex, claude, antigravity] = await Promise.all([
+      const [codex, kimi, claude, antigravity] = await Promise.all([
         !source || source === "codex" ? readCodex() : undefined,
+        !source || source === "kimi" ? readKimi() : undefined,
         source && source !== "claude" ? undefined : externalQuota(async () => {
           const text = await readFile(join(homedir(), ".claude", "daily-limits.json"), "utf8")
           const windows = claudeWindows(JSON.parse(text))
@@ -227,7 +272,7 @@ function quotaTracker(ctx) {
           return agyGroups(JSON.parse(stdout))
         }),
       ])
-      return { codex, claude, antigravity }
+      return { codex, kimi, claude, antigravity }
     },
   }
 }
@@ -239,7 +284,7 @@ const quotaRpc = {
     quotas: {
       input: {
         type: "object",
-        properties: { source: { type: "string", enum: ["codex", "claude", "antigravity"] } },
+        properties: { source: { type: "string", enum: ["codex", "claude", "antigravity", "kimi"] } },
         required: ["source"],
         additionalProperties: false,
       },

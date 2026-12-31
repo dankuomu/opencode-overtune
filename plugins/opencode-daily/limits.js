@@ -3,12 +3,14 @@ const ui = require("@opencode/ui");
 module.exports = ctx => {
     const { Server, Servers, Composer, Layout, I18n, Store } = ctx.services;
     const enabled = Store.Value("showQuotaRings", true);
+    const headerScope = Store.Value("quotaHeaderScope", "all");
     const reset_icon = Store.Value("quotaResetIcon", "none");
     const changed = ctx.CreateSignal();
     const entries = new Map();
     const planner = require("./planner")(ctx, changed);
     const planKey = (server, account) => JSON.stringify([server, "codex", account, 10080]);
     const isCli = result => result.groups.some(group => group.origin === "codex-cli");
+    const names = { codex: "OpenAI", claude: "Claude", antigravity: "Antigravity", kimi: "Kimi" };
     let version = 0;
     const nativeId = "overtune-antigravity-native";
     let external;
@@ -118,7 +120,7 @@ module.exports = ctx => {
         try {
             let res = await Server.RpcAsync("overtune-quotas", "quotas", { source }, options);
             if (entries.get(key) !== request) return;
-            if (res.json?.type === "rpc.unavailable") {
+            if (source !== "kimi" && res.json?.type === "rpc.unavailable") {
                 res = await Server.RpcAsync("opencode-daily", "quotas", { source }, options);
             }
             if (res.ok) output = res.json?.output;
@@ -133,7 +135,7 @@ module.exports = ctx => {
         const retry = !output || output.state === "unavailable";
         const result = groups.length ? { kind: output.state === "stale" ? "stale" : "fresh", groups,
             at: output.account === account ? output.at : null }
-            : retry && account && request.result.groups.length
+            : retry && !mismatch && account && request.result.groups.length
                 ? { kind: "stale", groups: request.result.groups }
                 : { kind: "empty", groups: [] };
         const fresh = result.kind === "fresh";
@@ -160,6 +162,7 @@ module.exports = ctx => {
 
     function source_of(provider, model) {
         if (provider === "openai") return "codex";
+        if (provider === "kimi-code-plan-global") return "kimi";
         if (provider === "anthropic" || provider === "claude-agent") return "claude";
         if (provider === "antigravity" || (provider === "google" && model.startsWith("antigravity-"))) return "antigravity";
         return null;
@@ -175,8 +178,10 @@ module.exports = ctx => {
         const sources = [];
         const codex = connected("openai", "oauth");
         const claude = connected("anthropic", "oauth") || connected("claude-agent", "external");
+        const kimi = connected("kimi-code-plan-global", "key");
         if (codex?.id) sources.push(["codex", codex.id]);
         if (claude) sources.push(["claude", claude.id]);
+        if (kimi?.id) sources.push(["kimi", kimi.id]);
         if (!snapshot && active === "antigravity") sources.push([active, null]);
         return sources;
     }
@@ -230,17 +235,18 @@ module.exports = ctx => {
 
     function trigger(view, source, windows, model, active, header, compact, result, plan) {
         const stale = result.kind === "stale";
-        const name = source === "codex" ? "OpenAI" : source === "claude" ? "Claude" : "Antigravity";
+        const name = names[source];
         const ru = I18n.Locale().id === "ru";
         const title = (isCli(result) ? "OpenAI · Codex CLI" : active && model ? name + " · " + model : name) + (stale ? staleLabel() : "");
         const items = [];
         if (header || !compact) {
             const color = active ? "icon-base" : "icon-weak";
-            items.push(ui.icon("overtune-models-setup:" + name.toLowerCase(), { size: 16, color, opacity: active ? 1 : 0.65 }));
+            const icon = source === "kimi" ? "opencode-daily:kimi" : "overtune-models-setup:" + name.toLowerCase();
+            items.push(ui.icon(icon, { size: 16, color, opacity: active ? 1 : 0.65 }));
         }
         if (!windows.length || stale) items.push(ui.text(windows.length ? "~" : "—", { size: 12, color: "text-weak" }));
         for (const w of windows) {
-            items.push(ring(w, active, windows.length > 1));
+            items.push(ring(w, active, source === "kimi" || windows.length > 1));
             if (header && active && !compact && w.minutes === 300) {
                 const icon = reset_icon.Get();
                 if (icon !== "clock" && icon !== "reset") continue;
@@ -264,7 +270,7 @@ module.exports = ctx => {
         return ui.tooltip({ key: "limits-" + source, side: header ? "bottom" : "top" }, [button,
             ui.col({ w: 256, gap: 9 }, [
                 ui.text(title, { size: 13, weight: "semibold", fadeOut: true }),
-                ...windows.map(meter),
+                ...windows.map(w => meter(w, source)),
                 isCli(result) ? ui.text("Workspace not verified", { size: 11, color: "text-weak" }) : null,
                 plan,
                 ui.text(hint, { size: 11, color: "text-weak" }),
@@ -288,12 +294,13 @@ module.exports = ctx => {
         const model = picked?.modelId || props.model || "";
         const provider = picked?.providerId || props.provider;
         const active = provider === nativeId ? "antigravity" : source_of(provider, model);
-        const snapshot = !header || active === "antigravity" ? native() : null;
+        const activeOnly = toolbar || (header && headerScope.Get() === "active");
+        const snapshot = !header || !activeOnly || active === "antigravity" ? native() : null;
         const directory = props.directory || Composer.Directory();
         const sources = subscriptions(server, directory, active, snapshot);
         const buttons = [];
         for (const [source, account] of sources) {
-            if ((header || toolbar) && source !== active) continue;
+            if (activeOnly && source !== active) continue;
             const result = read(server, directory, source, account);
             const windows = model_windows(result.groups, model);
             if (toolbar && props.width < 54 && windows.length > 1) continue;
@@ -314,7 +321,7 @@ module.exports = ctx => {
         return Math.round((100 - window.left) * 100) / 100;
     }
 
-    function meter(window, showMissingReset = false) {
+    function meter(window, source) {
         const ru = I18n.Locale().id === "ru";
         const amount = available(window) ? spent(window) : null;
         const minutes = Math.ceil((window.reset - Date.now()) / 60000);
@@ -334,7 +341,9 @@ module.exports = ctx => {
                 amount > 0 ? ui.box({ w: amount + "%", h: 5, radius: 3, fill: "text-strong" }) : null,
             ]),
             window.reset && amount != null ? ui.text((ru ? "Сброс через " : "Resets in ") + time, { size: 10, color: "text-weak" }) :
-                showMissingReset === true ? ui.text(ru ? "Время сброса не указано" : "Reset time unavailable", { size: 10, color: "text-weak" }) : null,
+                source === "native" ? ui.text(ru ? "Время сброса не указано" : "Reset time unavailable", { size: 10, color: "text-weak" }) : null,
+            source === "kimi" && amount != null ? ui.text((ru ? "Осталось " : "Remaining ") + I18n.Number(window.left) + "% · " + I18n.Date(window.reset, "monthDayTime"),
+                { size: 10, color: "text-weak" }) : null,
         ]);
     }
 
@@ -370,12 +379,12 @@ module.exports = ctx => {
         for (const [source, account] of sources) {
             const result = read(server, directory, source, account);
             if (source === "codex") plan = planner.panel(planKey(server, account), result, isCli(result));
-            const name = source === "codex" ? (isCli(result) ? "OpenAI · Codex CLI" : "OpenAI") : source === "claude" ? "Claude" : "Antigravity";
+            const name = isCli(result) ? "OpenAI · Codex CLI" : names[source];
             const before = cards.length;
             for (const group of result.groups) {
                 const windows = group.windows.filter(w => w.reset > Date.now() && Number.isFinite(w.left));
                 if (!windows.length) continue;
-                const meters = windows.map(meter);
+                const meters = windows.map(w => meter(w, source));
                 cards.push(ui.col({ w: "full", pad: 10, gap: 7, fill: "surface-1", radius: 10 }, [
                     ui.text((group.name ? name + " · " + group.name : name) + (result.kind === "stale" ? staleLabel() : ""), { size: 13, weight: "medium" }),
                     props.width < 380 || windows.length > 2
@@ -401,7 +410,7 @@ module.exports = ctx => {
                         { size: 14, color: gemini ? "#85baff" : "#ec936e" }),
                     ui.text(group.name, { size: 13, weight: "medium" }),
                 ]));
-                content.push(...group.windows.map(window => meter(window, true)));
+                content.push(...group.windows.map(window => meter(window, "native")));
             }
             cards.push(ui.col({ w: "full", pad: 14, gap: 10, fill: "surface-1", radius: 10,
                 border: "border-base", borderWidth: 1 }, content));

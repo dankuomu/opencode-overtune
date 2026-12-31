@@ -15,6 +15,8 @@ module.exports = function (ctx, grouping, fork_markers, archive_children) {
         { key: "focusButton", store: Store.Value("showFocusButton", true), on: true, off: false, keywords: "Focus Zoom" },
         { key: "slides", store: strip, on: "visible", off: "hidden", keywords: "Artifacts Slides" },
         { key: "quotas", store: rings, on: true, off: false, keywords: "Daily Usage" },
+        // Named choices, as in upstream packages/desktop/features/settings/src/prefs.rs.
+        { key: "quotaHeaderScope", store: Store.Value("quotaHeaderScope", "all"), choices: ["all", "active"], keywords: "Daily Usage" },
         { key: "resetIcon", store: reset_icon, choices: ["none", "reset", "clock"], keywords: "Daily Usage Timer" },
     ];
 
