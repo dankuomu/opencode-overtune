@@ -350,6 +350,12 @@ export default {
                     if (item.type === "compaction" || (item.type === "synthetic" &&
                         (item.payload.metadata?.source === SOURCE || item.payload.text.startsWith("<background-result ")))) continue;
                 }
+                if ((event.type === "session.inbox.enqueued" || event.type === "session.inbox.cancelled") && !active.has(sessionID)) {
+                    const session = await ctx.session.get({ sessionID }).catch(warn);
+                    if (session?.agent !== AGENT || !(await builtin(AGENT).catch(warn))) continue;
+                    // An older inbox event must not abort work started during the lookups.
+                    if (active.has(sessionID)) continue;
+                }
                 await invalidate(sessionID).catch(warn);
             }
         };
