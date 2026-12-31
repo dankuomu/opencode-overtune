@@ -401,7 +401,7 @@ export default {
             if (!state) throw new Error("TeamTune requires native server support");
             if (tool === "execute") return;
             if (event.codemode || event.tool !== DELEGATE || event.info?.name !== DELEGATE ||
-                !state.enabled || !state.worker || !event.messageID || !event.id)
+                state.allowed === false || !state.enabled || !state.worker || !event.messageID || !event.id)
                 throw new Error("TeamTune delegation unavailable");
             const key = callKey(event.sessionID, event);
             if (direct.has(key)) throw new Error("Duplicate TeamTune call");
@@ -566,7 +566,7 @@ export default {
                 const state = await teamStatus(ctx, event.sessionID);
                 for (const name of alternatives) delete event.tools[name];
                 if (!state) delete event.tools.execute;
-                if (!state?.enabled || !state.worker) delete event.tools[DELEGATE];
+                if (!state?.enabled || state.allowed === false || !state.worker) delete event.tools[DELEGATE];
                 if (!event.tools[DELEGATE]) event.system.push({ type: "text", text:
                     "TeamTune delegation unavailable. Work yourself. If delegation matters, explain that it requires native support, permission, an available worker and a new user task." });
                 return;

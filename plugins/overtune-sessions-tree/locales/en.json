@@ -46,6 +46,8 @@
   "team.purpose": "Allow subtasks for new requests in this chat. The lead checks results. Permissions stay the same.",
   "team.lead": "Lead (chat model): {{model}}",
   "team.chat": "Choose a model below",
+  "team.denied": "Server permissions forbid subtasks",
+  "team.offline": "Offline. Worker status unknown",
   "team.pending": "Switch before enabling subtasks",
   "team.select": "Switch chat to TeamTune",
   "team.switch": "Switching chat…",

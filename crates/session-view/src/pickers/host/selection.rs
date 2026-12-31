@@ -111,8 +111,11 @@ pub(super) fn commit(host: &mut impl PickerHost, mut selected: Selection, kind: 
     }
     if draft && kind != Kind::Agent { pk.remember_draft_pick(&session, &selected); }
     let running = host.picker_running();
+    // A host can send an agent switch before submit. Keep a later pick even if it
+    // matches today's server state: insert() protects it from the old agent echo.
+    let switching = !draft && host.picker_agent_in_flight(&session, &selected.agent);
     let pk = host.pickers_mut();
-    let matches_server = !draft
+    let matches_server = !draft && !switching
         && running.as_ref().is_some_and(|cur| {
             !cur.agent.is_empty()
                 && cur.agent == selected.agent

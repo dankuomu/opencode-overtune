@@ -66,6 +66,9 @@ pub trait PickerHost: ComposerHost {
     fn picker_draft_agent(&self, requested: &str) -> String { requested.to_owned() }
     /// A host may offer an agent that always uses the current chat model.
     fn picker_keeps_model(&self, _agent: &str) -> bool { false }
+    fn picker_agent_in_flight(&self, scope: &str, agent: &str) -> bool {
+        self.pickers().selections.pending_agent(scope).is_some_and(|prior| prior != agent && self.picker_keeps_model(prior))
+    }
     fn picker_agents(&self) -> PickerItems {
         PickerItems::from_vec(self.pickers().catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect())
     }
@@ -187,7 +190,7 @@ pub trait PickerHost: ComposerHost {
         let running_agent = running.as_ref().map(|i| i.agent.as_str()).filter(|a| !a.is_empty());
         let running_model = running.as_ref().map(|i| &i.model).filter(|m| !m.id.is_empty());
         let agent = match running_agent {
-            Some(cur) => (picked.agent != cur && !picked.agent.is_empty()).then(|| picked.agent.clone()),
+            Some(cur) => ((picked.agent != cur || self.picker_agent_in_flight(&scope, &picked.agent)) && !picked.agent.is_empty()).then(|| picked.agent.clone()),
             None => (!picked.agent.is_empty() && (has_override || !pk.catalog.agents.is_empty())).then(|| picked.agent.clone()),
         };
         let model_matches = running_model.is_some_and(|cur| super::same_model(cur, &picked.model));

@@ -489,6 +489,20 @@ pub(super) fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, 
             tx.instant();
             crate::plugin_host::native::custom_diff::close_doc(app, plugin, id);
         }
+        Request::TrackTeamTuneSwitch { session, server } => {
+            if plugin.as_ref() == "overtune-sessions-tree" && app.plugins.is_builtin_plugin(plugin)
+                && crate::servers::runtime::active(app) == &server
+                && app.active_session_id() == Some(session.as_str())
+                && crate::pickers::team_mode(app) == "pending"
+            {
+                let picks = &mut app.composer_ext.pickers.selections;
+                if let Some(target) = picks.get(&session).map(|pick| crate::pickers::CommitTarget {
+                    agent: pick.agent.clone(), model: pick.model.clone(),
+                }) {
+                    picks.track_commit(&session, target);
+                }
+            }
+        }
         Request::Redraw => {}
     }
 }

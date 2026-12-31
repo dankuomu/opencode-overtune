@@ -170,6 +170,7 @@ pub enum Request {
     CustomDiffFocus { id: u64, path: String },
     /// Releases a custom diff document (`DiffDocument:Close`).
     CustomDiffClose(u64),
+    TrackTeamTuneSwitch { session: String, server: opencode_kit::servers::ServerKey },
     Redraw,
 }
 

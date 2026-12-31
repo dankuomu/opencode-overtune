@@ -10,12 +10,13 @@ const same = (a, b) => a && b && key(a) === key(b) && (a.variant || "default") =
 function status(response) {
     const data = response.json?.output;
     if (!response.ok || data?.version !== 1 || !bounded(data.limit) || typeof data.enabled !== "boolean" ||
+        (data.allowed !== undefined && typeof data.allowed !== "boolean") ||
         !Number.isSafeInteger(data.active) || data.active < 0) return;
     const w = data.worker;
-    if (data.enabled || w != null) {
+    if ((data.enabled && data.allowed !== false) || w != null) {
         if (!valid(w?.providerID) || !valid(w.id) || (w.variant != null && !valid(w.variant))) return;
     }
-    return { enabled: data.enabled, active: data.active, limit: data.limit,
+    return { enabled: data.enabled, allowed: data.allowed, active: data.active, limit: data.limit,
         worker: w && { providerID: w.providerID, id: w.id, ...(w.variant ? { variant: w.variant } : {}) } };
 }
 
@@ -45,20 +46,25 @@ function available(models, worker) {
 function step(state, event) {
     const target = state.target;
     switch (event.type) {
+        case "offline": return { phase: "offline", target: event.target };
         case "route": {
             const next = event.target;
             if (!next) return { phase: "hidden" };
-            if (next.mode === "leaving") {
-                if (target?.key === next.key && target.mode === "confirmed") return { phase: "disable", target: next };
-                return { phase: "hidden" };
-            }
+            if (next.mode === "leaving" && target?.key === next.key && target.mode === "confirmed")
+                return { phase: "disable", target: next };
+            // A restored or reconnected window may no longer remember the original pick.
+            // Read the server once and revoke only if it still has an enabled selection.
             if (next.mode === "missing" || next.mode === "child") return { phase: next.mode, target: next };
             return { phase: "get", target: next };
         }
         case "reply": {
             if (state !== event.request) return state;
             if (!event.data) return { phase: event.error, target };
-            if (target.mode === "leaving") return { phase: "hidden" };
+            if (target.mode === "leaving") {
+                if (state.phase === "get" && event.data.enabled) return { phase: "disable", target };
+                return { phase: "hidden" };
+            }
+            if (event.data.allowed === false) return { phase: "denied", target, data: event.data };
             if (target.mode === "pending") return { phase: "pending", target };
             return { phase: "ready", target, data: event.data, models: event.models,
                 worker: event.data.worker, limit: event.data.limit };
@@ -68,14 +74,16 @@ function step(state, event) {
                 return { ...state, worker: event.worker, limit: event.limit };
             break;
         case "switch":
-            if (state.phase === "pending") return { phase: "switch", target };
+            if (state.phase === "pending" || (state.phase === "denied" && target.mode === "pending"))
+                return { phase: "switch", target };
             break;
         case "configure":
             if (state.phase === "ready" && bounded(state.limit) && available(state.models, state.worker))
                 return { phase: "configure", target, worker: state.worker, limit: state.limit, models: state.models };
             break;
         case "disable":
-            if ((state.phase === "ready" && state.data.enabled) || (state.phase === "failed" && target.mode === "leaving"))
+            if ((["ready", "denied"].includes(state.phase) && state.data.enabled) ||
+                (state.phase === "failed" && target.mode === "leaving"))
                 return { phase: "disable", target, models: state.models };
             break;
         case "refresh": return { phase: "get", target };
@@ -117,6 +125,7 @@ module.exports = function (ctx) {
             if (!opts.directory || !Server.RpcAsync) return fail("unsupported");
             if (req.phase !== "disable" && (state !== req || !matches(target))) return;
             if (req.phase === "switch") {
+                Sessions.TrackTeamTuneSwitch(sessionID, target.serverId);
                 const result = await Server.RequestAsync("POST", "/api/session/" + Server.EncodeUri(sessionID) + "/agent",
                     { agent: TEAM }, opts);
                 // The route watcher follows the confirmed session.agent.selected, not this HTTP response.
@@ -125,12 +134,13 @@ module.exports = function (ctx) {
             const input = req.phase === "configure" ? { sessionID, worker: req.worker, limit: req.limit } : { sessionID };
             const response = await Server.RpcAsync("overtune.team", req.phase, input, opts);
             const data = status(response);
-            if (!data || (req.phase === "configure" && (!data.enabled || !same(data.worker, req.worker) || data.limit !== req.limit)) ||
+            if (!data || (req.phase === "configure" && data.allowed !== false &&
+                (!data.enabled || !same(data.worker, req.worker) || data.limit !== req.limit)) ||
                 (req.phase === "disable" && data.enabled))
                 return fail(req.phase === "get" ? "unsupported" : "failed");
             if (state !== req || !matches(target)) return;
             let models = req.models || [];
-            if (req.phase === "get" && target.mode === "confirmed") {
+            if (req.phase === "get" && target.mode === "confirmed" && data.allowed !== false) {
                 try { models = catalog(await Server.RequestAsync("GET", "/api/model", null, opts)); }
                 catch { /* Revocation must stay available even if the catalog fails. */ }
             }
@@ -150,7 +160,7 @@ module.exports = function (ctx) {
 
     const route = () => dispatch({ type: "route", target: current() });
     Sessions.RoutedChanged.Connect(route);
-    Server.Connected.Connect(up => up ? route() : dispatch({ type: "route" }));
+    Server.Connected.Connect(up => up ? route() : dispatch({ type: "offline", target: current() }));
     Models.Changed.Connect(() => {
         if (state.phase === "ready" && matches(state.target)) dispatch({ type: "refresh" });
     });
@@ -174,9 +184,12 @@ module.exports = function (ctx) {
         };
         const button = (type, title, disabled) => ui.button({ key: type, size: "small", text: t(title),
             disabled: !!disabled || (type !== "refresh" && !Server.CanWrite()), onPress: view.Handler(() => send({ type })) });
-        const rows = [text(t("purpose")), text(t("lead", { model: lead })), text(summary(s))];
+        const rows = [text(t("lead", { model: lead })), text(summary(s))];
+        if (s.phase !== "denied") rows.unshift(text(t("purpose")));
+        if (s.phase === "denied" && s.data.enabled) rows.push(button("disable", "revoke"));
         if (!Server.CanWrite()) rows.push(text(t("readOnly")));
-        if (s.phase === "pending") rows.push(button("switch", "select"));
+        if (s.phase === "pending" || (s.phase === "denied" && s.target.mode === "pending"))
+            rows.push(button("switch", "select"));
         if (s.phase === "ready") {
             const data = s.data;
             if (data.enabled) rows.push(text(t("current", { model: label(data.worker), limit: data.limit })),
@@ -214,7 +227,7 @@ module.exports = function (ctx) {
             }
         }
         if (s.phase === "failed" && s.target.mode === "leaving") rows.push(button("disable", "revoke"));
-        else if (["ready", "failed", "unsupported", "waiting"].includes(s.phase)) rows.push(button("refresh", "refresh"));
+        else if (["ready", "failed", "unsupported", "waiting", "denied"].includes(s.phase)) rows.push(button("refresh", "refresh"));
         return ui.col({ key: "team", w: "full", maxH: 380, scrollY: true, gap: 7, px: 8, pb: 8 }, rows);
     }
 
@@ -224,7 +237,7 @@ module.exports = function (ctx) {
             changed.Version();
             if (!visible(props)) return null;
             const label = "TeamTune · " + summary(state);
-            return { label, title: label + " · " + t("purpose"), tone: state.phase === "ready" &&
+            return { label, title: state.phase === "denied" ? label : label + " · " + t("purpose"), tone: state.phase === "ready" &&
                 state.data.enabled && available(state.models, state.data.worker) ? "accent" : "warning" };
         },
         renderMenu(view, props) {

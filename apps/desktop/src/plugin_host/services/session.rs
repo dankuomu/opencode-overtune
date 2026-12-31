@@ -154,7 +154,14 @@ fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     if window && vmx.half.is_builtin("overtune-sessions-tree") {
         method(ctx, obj, "TeamTuneMode", |ctx, _| {
             with_app("Sessions.TeamTuneMode", |app| Ok(ctx.new_str(crate::pickers::team_mode(app))))
-        })?;
+        });
+        let plugin = vmx.half.id.clone();
+        method(ctx, obj, "TrackTeamTuneSwitch", move |ctx, args| {
+            let session = arg_str(ctx, args, 0)?;
+            let server = resolve_server_key(&arg_str(ctx, args, 1)?);
+            cx::ask(&plugin, cx::Request::TrackTeamTuneSwitch { session, server });
+            Ok(Val::UNDEFINED)
+        });
     }
     lazy_signals(ctx, vmx, obj, sessions_binding::SERVICE, sessions_binding::SIGNALS)
 }

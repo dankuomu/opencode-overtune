@@ -110,6 +110,12 @@ impl Selections {
         self.0.get(scope).map(|e| e.pick.as_ref())
     }
 
+    /// Agent whose late acknowledgement could supersede a more recent local choice.
+    pub(super) fn pending_agent(&self, scope: &str) -> Option<&str> {
+        let entry = self.0.get(scope)?;
+        entry.awaiting.as_ref().or(entry.ignored.as_ref()).map(|target| target.agent.as_str())
+    }
+
     pub fn remove(&mut self, scope: &str) {
         self.0.remove(scope);
     }
