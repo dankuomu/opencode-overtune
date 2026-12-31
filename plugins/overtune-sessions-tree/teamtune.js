@@ -50,24 +50,23 @@ function step(state, event) {
         case "route": {
             const next = event.target;
             if (!next) return { phase: "hidden" };
-            if (next.mode === "leaving" && target?.key === next.key && target.mode === "confirmed")
-                return { phase: "disable", target: next };
-            // A restored or reconnected window may no longer remember the original pick.
-            // Read the server once and revoke only if it still has an enabled selection.
+            if (next.mode === "leaving") return { phase: "disable", target: next };
             if (next.mode === "missing" || next.mode === "child") return { phase: next.mode, target: next };
             return { phase: "get", target: next };
         }
         case "reply": {
             if (state !== event.request) return state;
-            if (!event.data) return { phase: event.error, target };
-            if (target.mode === "leaving") {
-                if (state.phase === "get" && event.data.enabled) return { phase: "disable", target };
-                return { phase: "hidden" };
-            }
+            if (!event.data) return { phase: event.error, target, draft: state.draft };
+            if (target.mode === "leaving") return { phase: "hidden" };
             if (event.data.allowed === false) return { phase: "denied", target, data: event.data };
             if (target.mode === "pending") return { phase: "pending", target };
             return { phase: "ready", target, data: event.data, models: event.models,
-                worker: event.data.worker, limit: event.data.limit };
+                worker: state.draft?.worker ?? event.data.worker, limit: state.draft?.limit ?? event.data.limit };
+        }
+        case "catalog": {
+            if (state.phase !== "ready") return state;
+            const edited = state.worker && (!same(state.worker, state.data.worker) || state.limit !== state.data.limit);
+            return { phase: "get", target, draft: edited ? { worker: state.worker, limit: state.limit } : undefined };
         }
         case "edit":
             if (state.phase === "ready" && bounded(event.limit) && available(state.models, event.worker))
@@ -86,13 +85,13 @@ function step(state, event) {
                 (state.phase === "failed" && target.mode === "leaving"))
                 return { phase: "disable", target, models: state.models };
             break;
-        case "refresh": return { phase: "get", target };
+        case "refresh": return { phase: "get", target, draft: state.draft };
     }
     return state;
 }
 
 module.exports = function (ctx) {
-    const { Sessions, Servers, Server, Composer, I18n, Models } = ctx.services;
+    const { Sessions, Servers, Server, Composer, I18n, Models, Store } = ctx.services;
     if (!Sessions.TeamTuneMode) return;
     const changed = ctx.CreateSignal();
     const filter = ctx.CreateEditor("");
@@ -116,6 +115,15 @@ module.exports = function (ctx) {
     // Order writes, including a revocation while configure is still in flight. Reads on
     // re-entry wait for those writes, and a stale reply can never activate a new route.
     let writing = Promise.resolve();
+    // Only addresses survive a route change or hot reload. Never queue grants.
+    const revocations = Store.Memory("teamRevocations", []);
+    function retryRevocation(key) {
+        writing = writing.then(() => {
+            if (!revocations.Get().includes(key)) return;
+            const [serverId, directory, id] = JSON.parse(key);
+            return request({ phase: "disable", target: { key, serverId, directory, id } });
+        });
+    }
     async function request(req) {
         const target = req.target;
         const opts = { server: target.serverId, directory: target.directory };
@@ -124,6 +132,7 @@ module.exports = function (ctx) {
         try {
             if (!opts.directory || !Server.RpcAsync) return fail("unsupported");
             if (req.phase !== "disable" && (state !== req || !matches(target))) return;
+            if (req.phase === "configure" && revocations.Get().includes(target.key)) return fail("failed");
             if (req.phase === "switch") {
                 Sessions.TrackTeamTuneSwitch(sessionID, target.serverId);
                 const result = await Server.RequestAsync("POST", "/api/session/" + Server.EncodeUri(sessionID) + "/agent",
@@ -138,6 +147,8 @@ module.exports = function (ctx) {
                 (!data.enabled || !same(data.worker, req.worker) || data.limit !== req.limit)) ||
                 (req.phase === "disable" && data.enabled))
                 return fail(req.phase === "get" ? "unsupported" : "failed");
+            // Acknowledge even after navigation. Only a confirmed disable clears the address.
+            if (req.phase === "disable") revocations.Set(revocations.Get().filter(key => key !== target.key));
             if (state !== req || !matches(target)) return;
             let models = req.models || [];
             if (req.phase === "get" && target.mode === "confirmed" && data.allowed !== false) {
@@ -154,17 +165,49 @@ module.exports = function (ctx) {
         state = next;
         if (event.type === "route" && filter.Text()) filter.SetText("");
         changed.Fire();
-        if (next.phase === "get") writing.then(() => request(next));
+        if (next.phase === "disable") {
+            const keys = revocations.Get();
+            if (!keys.includes(next.target.key)) revocations.Set([...keys, next.target.key]);
+        }
+        if (next.phase === "get") {
+            if (event.type !== "catalog" && revocations.Get().includes(next.target.key)) retryRevocation(next.target.key);
+            writing.then(() => request(next));
+        }
         if (["switch", "disable", "configure"].includes(next.phase)) writing = writing.then(() => request(next));
     }
 
     const route = () => dispatch({ type: "route", target: current() });
     Sessions.RoutedChanged.Connect(route);
-    Server.Connected.Connect(up => up ? route() : dispatch({ type: "offline", target: current() }));
-    Models.Changed.Connect(() => {
-        if (state.phase === "ready" && matches(state.target)) dispatch({ type: "refresh" });
+    function reconnect() {
+        const target = current();
+        // The active route already queues its own revoke before reading settings.
+        for (const key of revocations.Get()) {
+            if (key !== target?.key || target.mode === "missing" || target.mode === "child") retryRevocation(key);
+        }
+        dispatch({ type: "route", target });
+    }
+    Server.Connected.Connect(up => up ? reconnect() : dispatch({ type: "offline", target: current() }));
+    function readyServers(previous) {
+        return new Set(Servers.List().filter(s => {
+            if (s.state !== "ready") return false;
+            const health = Servers.Health(s.key);
+            // A routine probe reports checking with healthy=false, not a disconnect.
+            return health?.checking ? previous?.has(s.key) : health?.healthy !== false;
+        }).map(s => s.key));
+    }
+    let ready = readyServers();
+    Servers.Changed.Connect(() => {
+        const now = readyServers(ready);
+        for (const key of revocations.Get()) {
+            const [serverId] = JSON.parse(key);
+            if (now.has(serverId) && !ready.has(serverId)) retryRevocation(key);
+        }
+        ready = now;
     });
-    route();
+    Models.Changed.Connect(() => {
+        if (state.phase === "ready" && matches(state.target)) dispatch({ type: "catalog" });
+    });
+    reconnect();
 
     function visible(props) {
         const target = state.target;
@@ -174,7 +217,8 @@ module.exports = function (ctx) {
     function summary(s) {
         if (s.phase !== "ready") return t(s.phase);
         if (!s.models.length) return t("noModels");
-        if (s.data.worker && !available(s.models, s.data.worker)) return t("missingWorker");
+        if ((s.data.worker && !available(s.models, s.data.worker)) ||
+            (s.worker && !available(s.models, s.worker))) return t("missingWorker");
         return s.data.enabled ? t("enabled", { limit: s.data.limit }) : t("solo");
     }
     function menu(view, s, lead) {
@@ -195,6 +239,7 @@ module.exports = function (ctx) {
             if (data.enabled) rows.push(text(t("current", { model: label(data.worker), limit: data.limit })),
                 button("disable", "revoke"));
             if (!data.enabled && data.worker && !available(s.models, data.worker)) rows.push(text(label(data.worker)));
+            if (s.worker && !same(s.worker, data.worker) && !available(s.models, s.worker)) rows.push(text(label(s.worker)));
             if (s.models.length) {
                 const q = filter.Text().trim().toLowerCase();
                 const model = available(s.models, s.worker);
