@@ -65,7 +65,7 @@ module.exports = plugin.defineWindow((ctx) => {
         "stopped", "needs_input", "budget_reached", "failed"];
     const reasons = ["working", "jobs", "review", "gap", "once", "confirmed", "answered", "denied",
         "unclear", "unsafe", "blocked", "incomplete", "repeat", "input", "restart", "cancelled", "changed",
-        "attempts", "rounds", "stalls", "review_invalid", "review_error", "job_error", "execution", "send_error"];
+        "attempts", "rounds", "stalls", "review_invalid", "review_error", "job_error", "job_identity", "execution", "send_error"];
 
     function hyper_step(previous, event) {
         if (event.type === "clear") return { phase: "empty" };

@@ -187,6 +187,7 @@ export function step(state, event) {
                 evidence: [], jobs: [], received: [] });
         case "stop": return settle(state, "stopped", event.reason);
         case "failure": return settle(state, "failed", event.reason);
+        case "unidentified": return settle(state, "blocked", "job_identity");
         case "deny": return settle(state, "blocked", "denied");
         case "notice":
             if (state?.phase === "needs_input") return persist({ ...state,

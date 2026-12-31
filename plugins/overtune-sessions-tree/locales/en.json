@@ -35,6 +35,7 @@
   "hyper.review_invalid": "Review evidence could not be verified",
   "hyper.review_error": "Completion review unavailable",
   "hyper.job_error": "Background work failed",
+  "hyper.job_identity": "Media job ID missing. Check the result before continuing.",
   "hyper.execution": "Execution failed",
   "hyper.send_error": "Delivery uncertain. Check the chat before retrying",
   "hyper.trials": "Attempts: {{count}}/{{limit}}",

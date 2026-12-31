@@ -109,8 +109,9 @@ function currentTask(sessionID, state) {
 }
 
 function jobID(job) {
-    const entry = Object.entries({ child: job.childSessionID ?? job.childID, shell: job.shellID, path: job.path, job: job.jobID })
-        .find(([, id]) => typeof id === "string" && id);
+    // Image/video paths can be reused, including by another generation in this session.
+    const entry = Object.entries({ child: job.childSessionID ?? job.childID, shell: job.shellID, job: job.jobID })
+        .find(([, id]) => typeof id === "string" && id.trim());
     return entry ? fingerprint(JSON.stringify(entry)) : null;
 }
 
@@ -120,10 +121,32 @@ function continuation(state, meta) {
         meta.task === state.id && meta.round === state.rounds && meta.reviewed === state.reviewed;
 }
 
-function received(state, message) {
+function received(state, message, launched) {
     if (message.type !== "synthetic" || !message.text.startsWith("<background-result ")) return;
     const id = jobID(message.metadata ?? {});
-    if (state.jobs.includes(id) && !state.received.includes(id)) return id;
+    if ((state.jobs.includes(id) || launched?.get(id)) && !state.received.includes(id)) return id;
+}
+
+function outstanding(sessionID, background, { launched, results }, received) {
+    const running = new Set();
+    const unknown = new Set();
+    for (const job of background) {
+        if (job.sessionID !== sessionID) continue;
+        const id = jobID(job);
+        if (id) running.add(id);
+        else unknown.add(job.kind);
+    }
+    const jobs = [];
+    for (const [id, media] of launched) {
+        if (received.includes(id)) continue;
+        if (running.has(id)) jobs.push(id);
+        else if (media) {
+            // Old idle snapshots omit IDs. Core's wait can consume a notice and return plain text.
+            if (unknown.has(media) || results.some(item => item.name === "wait")) return null;
+            jobs.push(id); // A settled job can still have its notice in transit.
+        }
+    }
+    return jobs;
 }
 
 function record({ goal, evidence, attempts, used, limit, roundLimit, rounds, stalls, best, pending, reason, jobs }) {
@@ -143,18 +166,25 @@ function collect(messages, start, state, pending) {
     const results = (pending?.results ?? []).map(item => ({ ...item }));
     // experimental.idle lists the entire session. Only trust launches from this generation,
     // including nested calls recorded by packages/core/src/codemode/tool.ts.
-    const launched = new Set(pending?.launched ?? state.jobs);
-    const launch = job => {
+    // Media notices can arrive before the first idle or after the job leaves runningBackground.
+    const launched = new Map(pending?.launched ?? state.jobs.map(id => [id, null]));
+    const launch = (job, media = null) => {
         const id = jobID(job);
-        if (id && launched.size <= MAX_JOBS) launched.add(id);
+        if (id && launched.size <= MAX_JOBS) launched.set(id, media);
+        return id;
     };
-    const track = (name, metadata) => {
+    const track = (name, metadata, item) => {
+        if (name === "generate_image" || name === "generate_video") {
+            item.current = false; // A successful launch is not proof of the generated file.
+            if (!launch({ jobID: metadata?.jobID }, name === "generate_image" ? "image" : "video"))
+                return { type: "unidentified" };
+            return;
+        }
         if (!metadata) return;
         if (name === "subagent_batch" && Array.isArray(metadata.sessionIDs)) {
             for (const childID of metadata.sessionIDs) launch({ childID });
         } else if (name === "subagent" || name === "subagent_message") launch({ childID: metadata.sessionID });
-        else if (name === "shell" || name === "execute" || name === "generate_image" || name === "generate_video")
-            launch(metadata);
+        else if (name === "shell" || name === "execute") launch(metadata);
     };
     let dropped = 0;
     const add = item => {
@@ -180,7 +210,7 @@ function collect(messages, start, state, pending) {
         if (message.type === "idle" && message.outcome !== "succeeded")
             return { stop: { type: "stop", reason: "cancelled" } };
         if (message.type === "user") invalidate();
-        const job = received(state, message);
+        const job = received(state, message, launched);
         if (job && !deliveries.has(job)) {
             deliveries.add(job);
             const { metadata } = message;
@@ -203,13 +233,14 @@ function collect(messages, start, state, pending) {
             if (status !== "completed" && status !== "error") continue;
             const stop = stopReason(error);
             if (stop) return { stop };
-            if (status === "completed") {
-                track(part.name, metadata);
-                if (part.name === "execute" && Array.isArray(metadata?.toolCalls))
-                    for (const call of metadata.toolCalls) if (call?.status === "completed") track(call.tool, call.metadata);
-            }
+            const nested = part.name === "execute" && Array.isArray(metadata?.toolCalls) ? metadata.toolCalls : [];
             const text = content?.filter(item => item.type === "text").map(item => item.text).join("\n") || error?.message || "";
             const item = result(part.name, text, status, metadata, `${message.id}:${part.callID}`);
+            for (const call of [{ tool: part.name, status, metadata }, ...nested]) {
+                if (call?.status !== "completed") continue;
+                const missing = track(call.tool, call.metadata, item);
+                if (missing) return { stop: missing };
+            }
             if (metadata?.status === "running" ||
                 /^(?:write|edit|patch|apply_patch|peer_send|peer_read|message_peer|message_parent)$/.test(part.name)) item.current = false;
             add(item);
@@ -326,8 +357,8 @@ async function advance(ctx, event, work, session, builtin, notify, queued) {
         return finish({ type: "stop", reason: "cancelled" });
     if (observed.received.length || state.phase === "continuing")
         state = step(state, { type: "wake", received: observed.received }).state;
-    const jobs = [...new Set(event.background.filter(job => job.sessionID === sessionID)
-        .map(jobID).filter(id => observed.launched.has(id) && !state.received.includes(id)))];
+    const jobs = outstanding(sessionID, event.background, observed, state.received);
+    if (!jobs) return finish({ type: "unidentified" });
     const { results } = observed;
     const simple = answer && start >= 0 && !state.rounds && !results.some(item => item.status === "error") &&
         !requests.some(m => m.files?.length) &&
