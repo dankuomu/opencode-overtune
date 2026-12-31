@@ -19,7 +19,7 @@ function codexWindows(source) {
       ? source.get(`x-codex-${key}-${name.replaceAll("_", "-")}`)
       : source?.[key]?.[name]
     const used = field("used_percent")
-    if (used == null || used === "") return []
+    if (!["number", "string"].includes(typeof used) || !String(used).trim()) return []
     const minutes = Number(field("window_minutes") ?? field("limit_window_seconds") / 60)
     if (!Number.isFinite(minutes) || minutes <= 0) return []
     const reset = Number(field("reset_at")) * 1000 || Date.now() + Number(field("reset_after_seconds")) * 1000
@@ -56,43 +56,48 @@ async function externalQuota(load) {
   }
 }
 
-async function cliWindows(accountID) {
-  if (!accountID || process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY) return []
-  const auth = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "auth.json")
-  const matches = async () => JSON.parse(await readFile(auth, "utf8")).tokens?.account_id === accountID
-  if (!await matches()) return []
+// Token Sharing credentials are scoped to api.openai.com, not ChatGPT's usage API.
+// Compare identities locally. A matching email is not proof of the same workspace.
+async function cliWindows(email) {
+  if (typeof email !== "string" || !email.includes("@") || process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY) return []
   const child = spawn("codex", ["app-server", "--listen", "stdio://"], {
-    cwd: homedir(), stdio: ["pipe", "pipe", "ignore"], timeout: 10000, windowsHide: true,
+    cwd: homedir(), stdio: ["pipe", "pipe", "ignore"], timeout: 9000, windowsHide: true,
   })
   const lines = createInterface({ input: child.stdout })
   child.on("error", () => lines.close())
   child.stdin.on("error", () => lines.close())
-  const send = packet => child.stdin.write(JSON.stringify(packet) + "\n")
+  const send = (id, method, params = {}) => child.stdin.write(JSON.stringify({ id, method, params }) + "\n")
   try {
-    send({ id: 1, method: "initialize", params: { clientInfo: { name: "overtune", version: "1.0.0" } } })
+    send(1, "initialize", { clientInfo: { name: "overtune", version: "1.0.0" } })
+    let limits
     for await (const line of lines) {
-      const message = JSON.parse(line)
-      if (message.id === 1 && message.result) {
-        send({ method: "initialized", params: {} })
-        send({ id: 2, method: "account/rateLimits/read", params: {} })
-      } else if (message.id === 2) {
-        const limits = message.result?.rateLimits
-        if (!limits || !await matches()) return []
-        return [limits.primary, limits.secondary].flatMap(w =>
+      const { id, result, error } = JSON.parse(line)
+      if (error) return []
+      if (id === 1 && result) {
+        send(undefined, "initialized")
+        send(2, "account/read", { refreshToken: false })
+      } else if (id === 2 || id === 4) {
+        const account = result?.account
+        if (account?.type !== "chatgpt" || account.email?.trim().toLowerCase() !== email.trim().toLowerCase()) return []
+        if (id === 2) send(3, "account/rateLimits/read")
+        else return [limits?.primary, limits?.secondary].flatMap(w =>
           Number.isFinite(w?.windowDurationMins) && w.windowDurationMins > 0 && Number.isFinite(w.usedPercent)
             ? windowData(w.windowDurationMins, 100 - w.usedPercent, w.resetsAt * 1000) : [])
-      } else if (message.id === 1) break
+      } else if (id === 3) {
+        limits = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits
+        send(4, "account/read", { refreshToken: false })
+      }
     }
     return []
   } finally {
     lines.close()
+    child.stdin.end()
     child.kill()
   }
 }
 
 function quotaTracker(ctx) {
   let latest = null
-  let cli
   // The active connection can change between sending and receiving a model request.
   const owners = new Map()
   const key = ({ sessionID, kind }) => JSON.stringify([sessionID, kind])
@@ -125,36 +130,72 @@ function quotaTracker(ctx) {
     }
   }
 
+  // Some transports do not forward the Codex headers or rate-limit frames.
+  async function usage(credential) {
+    if (!["chatgpt-browser", "chatgpt-headless"].includes(credential.methodID) || !credential.access) return []
+    const headers = { Authorization: `Bearer ${credential.access}`, Accept: "application/json" }
+    const workspace = credential.metadata?.accountID
+    if (typeof workspace === "string" && workspace) headers["ChatGPT-Account-Id"] = workspace
+    const response = await fetch("https://chatgpt.com/backend-api/wham/usage", {
+      headers, redirect: "error", signal: AbortSignal.timeout(6000),
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      return []
+    }
+    const limits = (await response.json())?.rate_limit
+    return codexWindows({ primary: limits?.primary_window, secondary: limits?.secondary_window })
+  }
+
+  // Coalesce requests from the panel and header, including failed attempts.
+  let refresh
+  async function refreshQuota(account, at) {
+    const credential = await ctx.integration.connection.resolve(account)
+    if (credential?.type !== "oauth") return
+    const cli = credential.methodID === "chatgpt-token-sharing"
+    const windows = cli ? await cliWindows(credential.metadata?.email) : await usage(credential)
+    if (!windows.length) return
+    if (cli) {
+      const current = await ctx.integration.connection.resolve(account)
+      if (current?.methodID !== credential.methodID || current.metadata?.email !== credential.metadata.email) return
+    }
+    return { at, windows, account: account.id, origin: cli ? "codex-cli" : "openai" }
+  }
+
   async function readCodex() {
     try {
       const account = await ctx.integration.connection.active("openai")
-      if (account?.method !== "oauth" || !account.id || account.status) return { state: "disconnected", status: "Не подключено" }
-      const snapshot = latest ?? await ctx.storage.get("codex-quota-v2")
-      const windows = snapshot?.account === account.id ? snapshot.windows.filter(w => w.reset > Date.now()) : []
-      if (!windows.length) {
-        const credential = await ctx.integration.connection.resolve(account)
-        const id = credential?.metadata?.accountID
-        if (typeof id === "string" && id) {
-          if (cli?.id !== id || Date.now() - cli.at >= 60000) {
-            cli = { id, at: Date.now(), result: cliWindows(id).catch(() => []) }
-          }
-          const pending = cli
-          const limits = await pending.result
-          const current = await ctx.integration.connection.active("openai")
-          if (current?.method !== "oauth" || current.status || current.id !== account.id || pending !== cli) return { state: "changed" }
-          const verified = await ctx.integration.connection.resolve(current)
-          if (verified?.metadata?.accountID !== id) return { state: "changed" }
-          const valid = limits.filter(w => w.reset > Date.now())
-          if (valid.length) return { groups: [{ windows: valid, origin: "codex-cli" }], account: account.id, at: pending.at }
+      if (account?.method !== "oauth" || !account.id || account.status) return { state: "disconnected" }
+      let snapshot = latest ?? await ctx.storage.get("codex-quota-v2")
+      if (snapshot?.account !== account.id) snapshot = null
+      const now = Date.now()
+      const fresh = snapshot && now - snapshot.at < 300000 &&
+        snapshot.windows.some(w => w.minutes === 10080 && w.reset > now)
+      let updated
+      if (!fresh) {
+        if (refresh?.account !== account.id || now - refresh.at >= 60000) {
+          refresh = { account: account.id, at: now, result: refreshQuota(account, now).catch(() => null) }
         }
+        updated = await refresh.result
       }
       const active = await ctx.integration.connection.active("openai")
       if (active?.method !== "oauth" || active.status || active.id !== account.id) return { state: "changed" }
-      if (!snapshot || snapshot.account !== active.id) return { state: "waiting", status: "Ожидаем данные о лимите" }
-      return windows.length ? { groups: [{ windows }], account: active.id, at: snapshot.at }
-        : { state: "waiting", status: "Ожидаем обновления" }
+      if (latest?.account === account.id && (!snapshot || latest.at > snapshot.at)) snapshot = latest
+      if (updated && (!snapshot || updated.at > snapshot.at)) {
+        latest = snapshot = updated
+        // CLI identity must be checked again after a restart, not restored from disk.
+        if (snapshot.origin !== "codex-cli") {
+          try { await ctx.storage.set("codex-quota-v2", snapshot) } catch { console.warn("Could not cache Codex quota") }
+        }
+      }
+      // A failed CLI identity check must not keep showing an earlier CLI account.
+      if (!fresh && !updated && snapshot?.origin === "codex-cli" && snapshot.at <= now) return { state: "waiting" }
+      const windows = snapshot?.windows.filter(w => w.reset > Date.now()) ?? []
+      if (!windows.length) return { state: "unavailable" }
+      return { groups: [{ windows, origin: snapshot.origin ?? "openai" }], account: active.id, at: snapshot.at,
+        state: Date.now() - snapshot.at >= 300000 ? "stale" : "ready" }
     } catch {
-      return { state: "unavailable", status: "Данные недоступны" }
+      return { state: "unavailable" }
     }
   }
   return {
