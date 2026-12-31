@@ -60,6 +60,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     // HyperTune has its own task lifecycle. Native activity, permissions and branch counts stay independent.
     const hyper = new Map();
+    const hyper_revision = ctx.CreateSignal();
     const phases = ["running", "waiting", "reviewing", "continuing", "verified", "blocked",
         "stopped", "needs_input", "budget_reached", "failed"];
     const reasons = ["working", "jobs", "review", "gap", "once", "confirmed", "answered", "denied",
@@ -77,7 +78,17 @@ module.exports = plugin.defineWindow((ctx) => {
             const value = data[key];
             if (Number.isSafeInteger(value) && value >= 0 && value <= 1000000) counts[key] = value;
         }
-        return { phase: "ready", directory: previous.directory, status: data.phase, reason: data.reason, ...counts };
+        const details = {};
+        for (const key of ["goal", "question", "next"]) {
+            const value = data[key];
+            if (typeof value === "string" && value.length <= 120 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value))
+                details[key] = value;
+        }
+        if (["<", "<=", ">", ">="].includes(data.operator) && Number.isFinite(data.target)) {
+            details.target = data.operator + " " + data.target;
+            if (Number.isFinite(data.best)) details.best = data.best;
+        }
+        return { phase: "ready", directory: previous.directory, status: data.phase, reason: data.reason, ...counts, ...details };
     }
 
     function hyper_change(key, event) {
@@ -89,6 +100,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (previous?.phase === "ready" || next.phase === "ready") {
             const item = catalog?.sessions.get(key);
             if (item) update_item(item, item.session);
+            hyper_revision.Fire();
             revision.Fire();
         }
         return next;
@@ -124,13 +136,55 @@ module.exports = plugin.defineWindow((ctx) => {
         } else hyper_change(key, { type: "clear" });
     }
 
-    function hyper_hint(task) {
-        const text = ["HyperTune", I18n.T("hyper." + task.reason)];
+    function hyper_details(task) {
+        const text = [task.question || I18n.T("hyper." + task.reason)];
+        if (task.target || task.goal) text.push(I18n.T("hyper.target", { value: task.target || task.goal }));
+        if (task.best != null) text.push(I18n.T("hyper.best", { value: task.best }));
+        if (task.next) text.push(I18n.T("hyper.next", { value: task.next }));
         if (task.limit != null) text.push(I18n.T("hyper.trials", { count: task.used, limit: task.limit }));
         if (task.roundLimit != null) text.push(I18n.T("hyper.continuations", { count: task.rounds, limit: task.roundLimit }));
         if (task.jobs) text.push(I18n.T("hyper.outstanding", { count: task.jobs }));
-        return text.join(" · ");
+        return text;
     }
+
+    function hyper_hint(task) {
+        return ["HyperTune", ...hyper_details(task)].join(" · ");
+    }
+
+    function composer_task({ sessionId, directory }) {
+        const serverId = Servers.Current();
+        if (!serverId || !sessionId || !directory) return;
+        const key = session_key({ id: sessionId, serverId });
+        const task = hyper.get(key);
+        if (task?.phase !== "ready" || task.directory !== directory) return;
+        const session = Sessions.Get(sessionId, serverId);
+        if (session?.directory !== directory || session.agent !== "overtune-mode-hypertune" || session.archived ||
+            (session.parentId && !entry(state.Get(), key).fork_of)) return;
+        return task;
+    }
+
+    // Same slot as plugins/goal/init.js. The native activity and permission indicators remain separate.
+    ctx.AddComposerPill({
+        id: "hypertune",
+        show(props) {
+            hyper_revision.Version();
+            const task = composer_task(props);
+            if (!task) return null;
+            const tone = task.status === "verified" ? "success" :
+                ["running", "reviewing", "continuing", "waiting"].includes(task.status) ? "accent" : "warning";
+            return { label: "HyperTune · " + I18n.T("hyper.phase." + task.status), title: hyper_hint(task), tone };
+        },
+        renderMenu(view, props) {
+            const task = composer_task(props);
+            if (!task) return null;
+            const version = JSON.stringify([Servers.Current(), props.directory, I18n.Locale().id, hyper_revision.Version()]);
+            return view.Memo("hyper-menu-" + props.sessionId, version, () =>
+                ui.col({ key: "hyper-detail", w: "full", maxH: 240, scrollY: true, gap: 6, px: 8, pb: 8 },
+                    hyper_details(task).map((text, i) => ui.text(text, {
+                        key: "detail-" + i, size: 13, lineHeight: 20, wrap: true, dir: "auto", color: "text-chrome",
+                    }))));
+        },
+    });
 
     for (const name of ["rpc.overtune.hypertune.changed", "session.prompted", "session.user.message", "session.inbox.enqueued",
         "session.archived", "session.deleted", "session.revert.staged", "session.agent.selected",

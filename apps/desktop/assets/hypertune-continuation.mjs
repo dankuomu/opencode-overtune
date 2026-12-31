@@ -3,7 +3,8 @@ import profiles from "./profiles.json" with { type: "json" };
 import { VERSION, REVIEW, live, step, verdict, excerpt, fingerprint } from "./hypertune-decision.mjs";
 
 const BOOT = crypto.randomUUID();
-// Same lifetime as BOOT, including repeated setup() of this module. Only resumable tasks own an entry.
+// Only resumable tasks own entries. Pending excerpts stay in this process until review;
+// never write observation text to plugin storage or expose it via RPC.
 const liveTasks = new Map();
 const MAX_LIVE_TASKS = 4096;
 const STARTED = Date.now() - Math.floor(process.uptime() * 1000);
@@ -24,6 +25,34 @@ const rpc = {
     id: SOURCE, events: { changed: { schema: sessionKey } },
     methods: { status: { input: sessionKey, output: { type: "object", additionalProperties: true } } },
 };
+// Only short display labels may cross RPC. Never expose tool observations, identifiers, or the review record.
+function hint(value) {
+    if (typeof value !== "string" || value.length > 120 ||
+        !/^[\p{L}\p{M}\p{N} ,.!?()<>+=:–—-]+$/u.test(value) ||
+        /[\p{L}\p{N}]{24,}|\b(?:token|password|secret|key|bearer|auth|sudo|npm|git|curl|ssh|bash|python|node)\b|парол|секрет|токен|ключ|https?:|--/iu.test(value)) return;
+    return value.trim();
+}
+
+function status(task) {
+    const { phase, reason, rounds, roundLimit, used, limit } = task;
+    const data = { phase, reason, rounds, roundLimit, used, limit, jobs: task.jobs.length };
+    if (phase === "stopped") return data;
+    const metric = task.goal?.metric;
+    if (metric && Number.isFinite(metric.target) && ["<", "<=", ">", ">="].includes(metric.operator)) {
+        data.target = metric.target;
+        data.operator = metric.operator;
+        if (Number.isFinite(task.best?.value)) data.best = task.best.value;
+    } else {
+        const goal = hint(task.goal?.criteria?.[0]);
+        if (goal) data.goal = goal;
+    }
+    const question = phase === "needs_input" ? hint(task.question) : undefined;
+    if (question?.endsWith("?")) data.question = question;
+    const next = phase === "continuing" && hint(task.pending?.method);
+    if (next) data.next = next;
+    return data;
+}
+
 const DENIED = /declin|denied|rejected|permission|отказ|запрещ|доступ отклон/i;
 const CANCELLED = /abort|cancel|interrupted|отмен|прерван/i;
 const sameModel = (a, b) => a?.id === b?.id && a?.providerID === b?.providerID && a?.variant === b?.variant;
@@ -31,7 +60,7 @@ const eligible = session => session.agent === AGENT && !session.parentID && !ses
 
 function currentTask(sessionID, state) {
     return state?.version === VERSION && state.sessionID === sessionID && state.boot === BOOT &&
-        (!live(state) || liveTasks.get(sessionID) === state.generation);
+        (!live(state) || liveTasks.get(sessionID)?.generation === state.generation);
 }
 
 function jobID(job) {
@@ -65,14 +94,32 @@ function result(name, text, status, metadata, id) {
         status: failed ? "error" : "completed", current: true };
 }
 
-function collect(messages, start, state) {
-    const results = [];
+function collect(messages, start, state, pending) {
+    const results = (pending?.results ?? []).map(item => ({ ...item }));
+    let dropped = 0;
+    const add = item => {
+        if (results.some(previous => previous.id === item.id)) return;
+        results.push(item);
+        if (results.length > 16) {
+            const index = results.findIndex(r => r.name !== "background");
+            results.splice(index < 0 ? 0 : index, 1);
+            dropped++;
+        }
+    };
+    const invalidate = () => {
+        for (const item of results) {
+            if (item.current) item.historical = true;
+            item.current = false;
+        }
+    };
+    if (pending && pending.revision !== state.id) invalidate();
     const deliveries = new Set();
     for (const message of messages.slice(start)) {
         if (message.metadata?.goalID || ["agent-switched", "location-switched", "model-switched"].includes(message.type))
             return { stop: { type: "stop", reason: "changed" } };
         if (message.type === "idle" && message.outcome !== "succeeded")
             return { stop: { type: "stop", reason: "cancelled" } };
+        if (message.type === "user") invalidate();
         const job = received(state, message);
         if (job && !deliveries.has(job)) {
             deliveries.add(job);
@@ -80,7 +127,7 @@ function collect(messages, start, state) {
             if (metadata.state === "cancelled") return { stop: { type: "stop", reason: "cancelled" } };
             if (metadata.state !== "completed" || metadata.exit || metadata.signal || metadata.timeout || metadata.killed)
                 return { stop: { type: "failure", reason: "job_error" } };
-            results.push(result("background", message.text.split("\n").slice(1, -1).join("\n"), metadata.state, metadata, message.id));
+            add(result("background", message.text.split("\n").slice(1, -1).join("\n"), metadata.state, metadata, message.id));
         }
         if (message.type !== "assistant") continue;
         if (message.error || message.agent !== AGENT)
@@ -88,7 +135,7 @@ function collect(messages, start, state) {
         const snapshot = message.snapshot;
         if (snapshot?.end && snapshot.start !== snapshot.end && snapshot.files?.length) {
             // An edit invalidates earlier checks. Neither a snapshot nor a write is itself proof of success.
-            for (const item of results) item.current = false;
+            invalidate();
         }
         for (const part of message.content) {
             if (part.type !== "tool") continue;
@@ -99,12 +146,13 @@ function collect(messages, start, state) {
             if (status !== "completed" && status !== "error") continue;
             const text = content?.filter(item => item.type === "text").map(item => item.text).join("\n") || error?.message || "";
             const item = result(part.name, text, status, metadata, `${message.id}:${part.callID}`);
-            if (/^(?:write|edit|patch|apply_patch|peer_send|peer_read|message_peer|message_parent)$/.test(part.name)) item.current = false;
-            results.push(item);
-            if (results.length > 16) results.shift();
+            if (item.status === "error" && DENIED.test(text)) return { stop: { type: "deny" } };
+            if (metadata?.status === "running" ||
+                /^(?:write|edit|patch|apply_patch|peer_send|peer_read|message_peer|message_parent)$/.test(part.name)) item.current = false;
+            add(item);
         }
     }
-    return { results, received: [...deliveries] };
+    return { results, received: [...deliveries], dropped };
 }
 
 function inputRequired(text) {
@@ -149,10 +197,12 @@ async function advance(ctx, event, work, session, builtin, notify) {
     }
 
     const generation = state.generation;
+    const owner = liveTasks.get(sessionID);
+    let pending = owner?.generation === generation ? owner.pending : undefined;
     const valid = async () => {
         if (signal.aborted || !(await builtin(AGENT))) return false;
-        const owner = liveTasks.get(sessionID);
-        if (owner && owner !== generation && owner !== stored?.generation) return false;
+        const current = liveTasks.get(sessionID)?.generation;
+        if (current && current !== generation && current !== stored?.generation) return false;
         const latest = await ctx.session.get(input);
         return eligible(latest) && latest.location.directory === session.location.directory &&
             latest.location.workspaceID === session.location.workspaceID && latest.time.busy === session.time.busy && latest.time.idle === session.time.idle &&
@@ -170,8 +220,9 @@ async function advance(ctx, event, work, session, builtin, notify) {
             liveTasks.delete(sessionID);
             throw error;
         }
-        if (live(next) && (!signal.aborted || signal.reason === "steer")) liveTasks.set(sessionID, next.generation);
-        else liveTasks.delete(sessionID);
+        if (live(next) && (!signal.aborted || signal.reason === "steer")) {
+            liveTasks.set(sessionID, { generation: next.generation, pending });
+        } else liveTasks.delete(sessionID);
         if (signal.aborted) return false;
         await notify(sessionID);
         return !signal.aborted;
@@ -184,10 +235,14 @@ async function advance(ctx, event, work, session, builtin, notify) {
     const objective = excerpt(requests.map(m => m.text).join("\n").slice(-8000), 8000);
     if (turn.some(m => m.metadata?.goalID) || requests.some(m => stopRequest(m.text)))
         return finish({ type: "stop", reason: "cancelled" });
-    // Results before an instruction change or previous review cannot validate this revision.
-    const since = Math.max(start, user, messages.findLastIndex(m => m.id === state.reviewed)) + 1;
-    const observed = collect(messages, since, state);
+    // Receipt and review are different boundaries. Carry unreviewed observations through waits
+    // and compaction; a correction invalidates proof but leaves trial accounting available.
+    const cursor = pending?.through ?? state.reviewed;
+    const since = Math.max(start, cursor ? messages.findLastIndex(m => m.id === cursor) : -1) + 1;
+    const observed = collect(messages, since, state, pending);
     if (observed.stop) return finish(observed.stop);
+    if (observed.dropped) state = step(state, { type: "overflow" }).state;
+    pending = { through: last.id, revision: state.id, results: observed.results };
     if (event.kind === "compaction") {
         if (state.phase === "continuing" || observed.received.length)
             state = step(state, { type: "wake", received: observed.received }).state;
@@ -216,7 +271,7 @@ async function advance(ctx, event, work, session, builtin, notify) {
     if (!await save(state) || !idle.effects.includes("review")) return;
     const data = {
         ...record(state), objective, checkpoint: start < 0 ? excerpt(messages[0]?.summary ?? "", 1600) : "",
-        results: results.map(({ name, status, output, current }, i) => ({ ref: i + 1, name, status, output, current })),
+        results: results.map(({ name, status, output, current, historical }, i) => ({ ref: i + 1, name, status, output, current, historical })),
         answer: excerpt(answer, 1600),
     };
     let response;
@@ -229,6 +284,7 @@ async function advance(ctx, event, work, session, builtin, notify) {
     if (signal.aborted) return;
     const decision = step(state, { type: "review", verdict: verdict(response?.text, results, state.goal) });
     state = decision.state;
+    pending = undefined;
     if (!await save(state) || !decision.effects.includes("send")) return;
     const saved = await ctx.storage.get(key);
     if (!currentTask(sessionID, saved) || saved.generation !== state.generation || saved.id !== state.id ||
@@ -334,8 +390,7 @@ export default {
                         if (user && user.id !== task.id) return {};
                         if (!currentTask(sessionID, task)) return { phase: "stopped", reason: "restart" };
                         if (task.phase !== "stopped" && !sameModel(session.model, task.model)) return {};
-                        const { phase, reason, rounds, roundLimit, used, limit } = task;
-                        return { phase, reason, rounds, roundLimit, used, limit, jobs: task.jobs.length };
+                        return status(task);
                     },
                 });
             } catch (error) { warn(error); }
@@ -348,7 +403,7 @@ export default {
             const key = `task:${sessionID}`;
             const task = await ctx.storage.get(key);
             if (active.has(sessionID) && active.get(sessionID) !== work) return;
-            if (work?.controller.signal.reason === "steer" && task?.generation === liveTasks.get(sessionID))
+            if (work?.controller.signal.reason === "steer" && task?.generation === liveTasks.get(sessionID)?.generation)
                 liveTasks.delete(sessionID);
             if (liveTasks.has(sessionID)) return;
             if (event.type === "delete") await ctx.storage.remove(key);
