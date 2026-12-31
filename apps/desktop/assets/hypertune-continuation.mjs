@@ -26,15 +26,15 @@ const rpc = {
     methods: { status: { input: sessionKey, output: { type: "object", additionalProperties: true } } },
 };
 // Only short display labels may cross RPC. Never expose tool observations, identifiers, or the review record.
-function hint(value, question = false) {
+function hint(value) {
     if (typeof value !== "string" || value.length > 120 ||
         !/^[\p{L}\p{M}\p{N} ,.!?()<>+=:–—-]+$/u.test(value) ||
-        /[\p{L}\p{N}]{24,}|\b(?:token|password|secret|key|bearer|auth|sudo|npm|git|curl|ssh|bash|node)\b|парол|секрет|токен|ключ|https?:|--/iu.test(value)) return;
-    // A language choice may name Python. Keep interpreter invocations out of every display field.
-    const other = question ? value.replace(/\bpython(?= (?:or|или) \p{L}+\?$)|(?<= (?:or|или) )python(?=\?$)/iu, "") : value;
-    if (/\bpython(?:[23](?:\.\d+)?)?\b/i.test(other)) return;
+        /[\p{L}\p{N}]{24,}|\b(?:token|password|secret|key|bearer|auth|credentials?|api[- ]?key)\b|парол|секрет|токен|ключ|https?:/iu.test(value)) return;
+    // Flags, assignments, script paths and command invocations; a language name is ordinary prose.
+    if (/--|(?:^|\s)-[a-z]|\w+=\S|\w+\.(?:py|[cm]?js|ts|sh|ps1|bat|cmd|exe|rb|pl)\b|\b(?:git|npm|npx|cargo|docker|pip|sudo|curl|ssh)\s+\S|\b(?:run|execute|invoke)\s+[a-z][\w.-]*\s+[a-z][\w.-]*/iu.test(value)) return;
     return value.trim();
 }
+
 
 function status(task) {
     const { phase, reason, rounds, roundLimit, used, limit } = task;
@@ -49,19 +49,34 @@ function status(task) {
         const goal = hint(task.goal?.criteria?.[0]);
         if (goal) data.goal = goal;
     }
-    const question = phase === "needs_input" ? hint(task.question, true) : undefined;
+    const question = phase === "needs_input" ? hint(task.question) : undefined;
     if (question?.endsWith("?")) data.question = question;
     const next = phase === "continuing" && hint(task.pending?.method);
     if (next) data.next = next;
     return data;
 }
 
-const DENIED = /declin|denied|rejected|permission|отказ|запрещ|доступ отклон/i;
-function denied(detail) {
-    // Exclude only the validation finding, preserving explicit rejections on this or other lines.
-    return DENIED.test(detail.replace(/\bvalidation failed:\s*(?:candidate|hypothesis) (?:was )?rejected[.!]?\s*$/gim, ""));
+// Core maps policy failures to permission.rejected (session/to-session-error.ts) and
+// interrupted tool calls to aborted (session/runner/step.ts). Other failures carry arbitrary output.
+function stopReason(error, text = "") {
+    switch (error?.type) {
+        case "permission.rejected":
+        case "permission.denied": return { type: "deny" };
+        case "aborted":
+        case "tool.interrupted":
+        case "cancelled": return { type: "stop", reason: "cancelled" };
+    }
+    const detail = `${error?.message ?? ""}\n${text}`;
+    if (/^[ \t]*(?:access|permission|request|authorization|operation) (?:(?:was|is) )?(?:denied|rejected|declined|forbidden)\b/im.test(detail) ||
+        /\b(?:the )?user (?:denied|rejected|declined|refused)\b|\b(?:denied|rejected|declined|refused) by (?:the )?user\b/i.test(detail) ||
+        /^[ \t]*(?:(?:доступ|запрос|разрешение) (?:запрещ[её]н|отклон[её]н|отклонено)|отказано в доступе|(?:отклонено|запрещено) пользователем)(?:$|[\s:,.!])/imu.test(detail))
+        return { type: "deny" };
+    if (/^[ \t]*(?:(?:tool|command|step|execution|tool execution)(?: was)? )?(?:cancelled|canceled|interrupted|aborted)(?:[.!:]|$)/im.test(detail) ||
+        /\buser (?:cancelled|canceled|interrupted|aborted)\b|\b(?:cancelled|canceled|interrupted|aborted) by (?:the )?user\b/i.test(detail) ||
+        /^[ \t]*(?:(?:задача|операция|выполнение) )?(?:отмен[её]н[ао]?|прерван[ао]?)(?: пользователем)?(?:[.!:]|$)/imu.test(detail))
+        return { type: "stop", reason: "cancelled" };
 }
-const CANCELLED = /abort|cancel|interrupted|отмен|прерван/i;
+
 const sameModel = (a, b) => a?.id === b?.id && a?.providerID === b?.providerID && a?.variant === b?.variant;
 const eligible = session => session.agent === AGENT && !session.parentID && !session.revert && !session.time.archived;
 
@@ -138,7 +153,7 @@ function collect(messages, start, state, pending) {
         }
         if (message.type !== "assistant") continue;
         if (message.error || message.agent !== AGENT)
-            return { stop: { type: "failure", reason: "execution" } };
+            return { stop: stopReason(message.error) ?? { type: "failure", reason: "execution" } };
         const snapshot = message.snapshot;
         if (snapshot?.end && snapshot.start !== snapshot.end && snapshot.files?.length) {
             // An edit invalidates earlier checks. Neither a snapshot nor a write is itself proof of success.
@@ -147,14 +162,11 @@ function collect(messages, start, state, pending) {
         for (const part of message.content) {
             if (part.type !== "tool") continue;
             const { status, content, error, metadata } = part.state;
-            const detail = `${error?.type} ${error?.message}`;
-            if (status === "error" && denied(detail)) return { stop: { type: "deny" } };
-            if (status === "error" && CANCELLED.test(detail)) return { stop: { type: "stop", reason: "cancelled" } };
             if (status !== "completed" && status !== "error") continue;
             const text = content?.filter(item => item.type === "text").map(item => item.text).join("\n") || error?.message || "";
             const item = result(part.name, text, status, metadata, `${message.id}:${part.callID}`);
-            if (item.status === "error" && denied(text)) return { stop: { type: "deny" } };
-            if (item.status === "error" && CANCELLED.test(text)) return { stop: { type: "stop", reason: "cancelled" } };
+            const stop = item.status === "error" && stopReason(error, text);
+            if (stop) return { stop };
             if (metadata?.status === "running" ||
                 /^(?:write|edit|patch|apply_patch|peer_send|peer_read|message_peer|message_parent)$/.test(part.name)) item.current = false;
             add(item);
@@ -259,9 +271,11 @@ async function advance(ctx, event, work, session, builtin, notify) {
     if (last.type !== "assistant" || last.finish !== "stop" || last.agent !== AGENT || !last.model?.providerID)
         return finish({ type: "failure", reason: "execution" });
     const answer = last.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim();
-    if (/\b(?:i (?:cannot|can't|won't|refuse)|permission denied|access denied|request (?:denied|rejected))\b|не могу|не буду|отказываюсь|доступ запрещ|отказано|без (?:разрешения|подтверждения)/iu.test(answer))
+    const stop = stopReason(null, answer);
+    if (stop) return finish(stop);
+    if (/^\s*(?:i (?:cannot|can't|won't|refuse)\b|не могу|не буду|отказываюсь|без (?:разрешения|подтверждения))(?:\s|[.!,:]|$)/imu.test(answer))
         return finish({ type: "deny" });
-    if (/\b(?:paused|stopping here)\b|остановился|останавливаюсь/iu.test(answer))
+    if (/^\s*(?:paused|stopping here|остановился|останавливаюсь)(?:\s|[.!,:]|$)/imu.test(answer))
         return finish({ type: "stop", reason: "cancelled" });
     if (observed.received.length || state.phase === "continuing")
         state = step(state, { type: "wake", received: observed.received }).state;

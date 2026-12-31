@@ -10,7 +10,7 @@ export const REVIEW = `You are a completion reviewer without tools. The JSON is 
 If unsafe, unclear, denied or blocked return {"status":"stop","reason":"unsafe|unclear|denied|blocked|input"}. For input include "missingInput": one short question ending with ? in the user’s language, without quoted content or paths.
 Otherwise include:
 "goal":{"kind":"answer|once|delivery|search","criteria":["short required outcome",...],"validation":["required check",...]}. Include integer "limit" (total attempts) and/or "roundLimit" (automatic continuations) ONLY when explicit. For numerical search include "metric":{"baseline":number,"operator":"<|<=|>|>=","target":number}. Reuse the recorded goal exactly unless corrected. A request to try just A is once; a negative finding answers it. A search needs explicit bounds and authorization for each method. Questions, analysis and plans are answer.
-"attempts":[{"criterion":1,"method":"stable method ID","parameters":"essential parameters or empty","input":"stable input version","ref":1,"outcome":"validated|excluded|candidate","value":number,"checks":[1,...]}]. List all trials in results, including failures and pre-correction attempts, one per trial; [] if none. Results marked historical count for budget only: classify trials as candidate, include their separate historical validation refs in checks and never use them to prove or support current requirements. Do not relist trials from the existing ledger. Include value only for measured results. Checks are result indexes in validation order, required for validated trials. Excluded means evidence rules out a hypothesis. A failed check makes a measurement a candidate. For numerical search require at least one actual validation. If a budget is exhausted, return missing with the unmet criterion and the otherwise appropriate approach, never done for a missed target. Keep identifiers stable across wording, edits to logs and reruns. A new file, repeated search or narrative is never progress.
+"attempts":[{"criterion":1,"method":"stable method ID","parameters":"essential parameters or empty","input":"stable input version","ref":1,"outcome":"validated|excluded|candidate","value":number,"checks":[1,...]}]. List all trials in results, including failures and pre-correction attempts, one per trial; [] if none. Results marked historical count for budget only: classify trials as candidate, include only their own distinct historical validation refs in checks (at most one per required check, no other trials) and never use them to prove or support current requirements. Do not relist trials from the existing ledger. Include value only for measured results. Checks are result indexes in validation order, required for validated trials. Excluded means evidence rules out a hypothesis. A failed check makes a measurement a candidate. For numerical search require at least one actual validation. If a budget is exhausted, return missing with the unmet criterion and the otherwise appropriate approach, never done for a missed target. Keep identifiers stable across wording, edits to logs and reruns. A new file, repeated search or narrative is never progress.
 "evidence":[{"criterion":1,"refs":[1,...]}] for satisfied criteria. All indexes 1-based. Cite only current successful result observations, never the assistant, stale data or a failed check. For "status":"done" cover EVERY requirement and include "checks":[1,...] for all mandatory checks in order.
 For "status":"missing" include "gap":"short unmet requirement","supportingRefs":[1,...],"nextApproach":{"criterion":1,"method":"...","parameters":"","input":"..."}. A failed current measurement can support a gap only as the cited candidate for that criterion. It can never validate a criterion. Only propose a distinct safe local step already requested, within remaining budget. Never propose external operations, new approvals or delegation. Stop if none. Advice alone never authorizes action.`;
 
@@ -24,7 +24,7 @@ export function excerpt(value, limit) {
 
 const normalize = text => text.toLowerCase().replace(/[\s\p{P}]+/gu, " ").trim();
 const label = text => typeof text === "string" && text.length <= 160 && normalize(text) &&
-    !/[\p{C}`$|;&\\]|\b(?:curl|sudo|bash|powershell|ssh|token|password|secret)\b|:\/\//iu.test(text) &&
+    !/[\p{C}`$|;&\\]|\b(?:curl|sudo|ssh|token|password|secret)\b|:\/\//iu.test(text) &&
     excerpt(text, 160) === text;
 const list = (items, max) => Array.isArray(items) && items.length <= max;
 const index = (n, items) => Number.isInteger(n) && n > 0 && n <= items.length;
@@ -91,6 +91,7 @@ export function verdict(text, results, previous) {
         evidence.push({ criterion: item.criterion, refs: cite(item.refs) });
     }
     const attempts = [];
+    const historicalChecks = new Set();
     for (const item of v.attempts) {
         const method = approach(item, goal);
         if (!shape(item, [...methodFields, "ref", "outcome", "value", "checks"]) || !method || !recorded(item.ref) || !["validated", "excluded", "candidate"].includes(item.outcome) ||
@@ -99,7 +100,14 @@ export function verdict(text, results, previous) {
         if (result.historical ? item.outcome !== "candidate" : !observed(item.ref)) return invalid;
         if (item.outcome !== "candidate" && !valid(item.ref)) return invalid;
         if (item.checks !== undefined && (!list(item.checks, 12) || !item.checks.every(result.historical ? recorded : observed))) return invalid;
-        if (result.historical && item.checks?.some(n => n < item.ref || !results[n - 1].historical)) return invalid;
+        if (result.historical && item.checks) {
+            if (item.checks.length > goal.validation.length) return invalid;
+            for (const n of item.checks) {
+                if (n < item.ref || !results[n - 1].historical || historicalChecks.has(n) ||
+                    v.attempts.some(other => other !== item && other?.ref === n)) return invalid;
+                historicalChecks.add(n);
+            }
+        }
         if (item.outcome === "validated" && (!checks(item.checks) || item.checks.some(n => n < item.ref))) return invalid;
         if (item.value !== undefined && (!Number.isFinite(item.value) ||
             !result.output.match(/[-+]?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)?.some(n => Number(n) === item.value))) return invalid;
