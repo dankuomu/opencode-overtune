@@ -253,13 +253,19 @@ pub(super) fn apply_overtune_defaults(env: &mut BTreeMap<String, String>) -> Res
         messaging_configured |= configured_plugin(&config, "opencode-messaging");
     }
     const CONTINUATION: &str = include_str!("../../../../assets/hypertune-continuation.mjs");
+    const DECISION: &str = include_str!("../../../../assets/hypertune-decision.mjs");
     const PACKAGE: &str = r#"{"name":"overtune-hypertune","version":"1.0.0","type":"module","exports":{"./server":"./hypertune-continuation.mjs"}}"#;
     if layer.get("plugins").is_none() {
         layer["plugins"] = Value::Array(Vec::new());
     }
     {
         let paths = layer["plugins"].as_array_mut().ok_or("Overtune: plugins должен быть массивом")?;
-        let files = [("hypertune-continuation.mjs", CONTINUATION), ("profiles.json", &profiles), ("package.json", PACKAGE)];
+        let files = [
+            ("hypertune-continuation.mjs", CONTINUATION),
+            ("hypertune-decision.mjs", DECISION),
+            ("profiles.json", &profiles),
+            ("package.json", PACKAGE),
+        ];
         match bundled_directory("overtune-hypertune", &files) {
             Ok(path) => paths.push(Value::String(path)),
             Err(err) => eprintln!("Overtune: встроенные режимы недоступны: {err}"),

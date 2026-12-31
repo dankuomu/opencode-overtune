@@ -58,6 +58,89 @@ module.exports = plugin.defineWindow((ctx) => {
     const recent_bumps = new Map();
     const prompt_receipts = new Set();
 
+    // HyperTune has its own task lifecycle. Native activity, permissions and branch counts stay independent.
+    const hyper = new Map();
+    const phases = ["running", "waiting", "reviewing", "continuing", "verified", "blocked",
+        "stopped", "needs_input", "budget_reached", "failed"];
+    const reasons = ["working", "jobs", "review", "gap", "once", "confirmed", "answered", "denied",
+        "unclear", "unsafe", "blocked", "incomplete", "repeat", "input", "restart", "cancelled", "changed",
+        "attempts", "rounds", "stalls", "review_invalid", "review_error", "job_error", "execution", "send_error"];
+
+    function hyper_step(previous, event) {
+        if (event.type === "clear") return { phase: "empty" };
+        if (event.type === "read") return { phase: "loading", directory: event.directory };
+        if (previous !== event.request) return previous;
+        const data = event.data;
+        if (!phases.includes(data?.phase) || !reasons.includes(data.reason)) return { phase: "empty" };
+        const counts = {};
+        for (const key of ["rounds", "roundLimit", "jobs", "used", "limit"]) {
+            const value = data[key];
+            if (Number.isSafeInteger(value) && value >= 0 && value <= 1000000) counts[key] = value;
+        }
+        return { phase: "ready", directory: previous.directory, status: data.phase, reason: data.reason, ...counts };
+    }
+
+    function hyper_change(key, event) {
+        const previous = hyper.get(key);
+        const next = hyper_step(previous, event);
+        if (next === previous || (!previous && next.phase === "empty")) return;
+        if (next.phase === "empty") hyper.delete(key);
+        else hyper.set(key, next);
+        if (previous?.phase === "ready" || next.phase === "ready") {
+            const item = catalog?.sessions.get(key);
+            if (item) update_item(item, item.session);
+            revision.Fire();
+        }
+        return next;
+    }
+
+    function hyper_read(session) {
+        if (!session?.id || !session.serverId) return;
+        const key = session_key(session);
+        const directory = session.directory;
+        if (!directory || session.agent !== "overtune-mode-hypertune" || session.archived || session.draft ||
+            (session.parentId && !entry(state.Get(), key).fork_of) || !Server.RpcAsync) {
+            hyper_change(key, { type: "clear" });
+            return;
+        }
+        if (!hyper.has(key) && hyper.size >= 128) hyper_change(hyper.keys().next().value, { type: "clear" });
+        const request = hyper_change(key, { type: "read", directory });
+        const finish = data => hyper_change(key, { type: "reply", request, data });
+        try {
+            Server.RpcAsync("overtune.hypertune", "status", { sessionID: session.id }, {
+                server: session.serverId, directory,
+            }).then(response => finish(response.json?.output), () => finish(null));
+        } catch { finish(null); }
+    }
+
+    function hyper_event(event) {
+        const id = event_data(event)?.sessionID;
+        if (!event.serverId || !id || (event.type === "session.inbox.enqueued" &&
+            event_data(event).item?.type !== "user")) return;
+        const key = session_key({ serverId: event.serverId, id });
+        if (event.type === "rpc.overtune.hypertune.changed") {
+            const session = Sessions.Get(id, event.serverId);
+            if (session && (!event.directory || event.directory === session.directory)) hyper_read(session);
+        } else hyper_change(key, { type: "clear" });
+    }
+
+    function hyper_hint(task) {
+        const text = ["HyperTune", I18n.T("hyper." + task.reason)];
+        if (task.limit != null) text.push(I18n.T("hyper.trials", { count: task.used, limit: task.limit }));
+        if (task.roundLimit != null) text.push(I18n.T("hyper.continuations", { count: task.rounds, limit: task.roundLimit }));
+        if (task.jobs) text.push(I18n.T("hyper.outstanding", { count: task.jobs }));
+        return text.join(" · ");
+    }
+
+    for (const name of ["rpc.overtune.hypertune.changed", "session.prompted", "session.user.message", "session.inbox.enqueued",
+        "session.archived", "session.deleted", "session.revert.staged", "session.agent.selected",
+        "session.model.selected", "session.moved"]) Server.OnEvent(name, { server: "*" }).Connect(hyper_event);
+    Sessions.RoutedChanged.Connect(hyper_read);
+    if (Server.Connected) Server.Connected.Connect(up => {
+        for (const key of Array.from(hyper.keys())) hyper_change(key, { type: "clear" });
+        if (up) hyper_read(Sessions.Routed());
+    });
+
     function effective_updated(session) {
         const key = session_key(session);
         return Math.max(session.updated ?? session.created ?? 0, recent_bumps.get(key) ?? 0);
@@ -341,6 +424,7 @@ module.exports = plugin.defineWindow((ctx) => {
         revision.Fire();
     }
 
+    hyper_read(Sessions.Routed());
     Server.OnEvent("session.execution.", { server: "*" }).Connect(update_outcome);
     Server.OnEvent("session.viewed", { server: "*" }).Connect(update_outcome);
     Server.OnEvent("session.archived", { server: "*" }).Connect(update_outcome);
@@ -539,7 +623,11 @@ module.exports = plugin.defineWindow((ctx) => {
             : manual_unread.has(item.key) || unread_keys.has(item.key) ? "unread"
             : stopped.has(item.key) ? "stopped" : null;
         const status = activity === "busy" && session.waitingForSubagents ? null : activity;
-        const version = status ? session.version + ":" + status : session.version;
+        const task = hyper.get(item.key);
+        const badge = task?.phase === "ready" && session.agent === "overtune-mode-hypertune" &&
+            task.directory === session.directory ? task : null;
+        const base = status ? session.version + ":" + status : session.version;
+        const version = badge ? JSON.stringify([base, badge]) : base;
         if (item.group_id) {
             // Only mutate the group through the catalog that still owns this item.
             const group = catalog?.sessions.get(item.key) === item ? catalog.groups.get(item.group_id) : null;
@@ -556,6 +644,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         item.session = session;
         item.status = status;
+        item.hyper = badge;
         item.version = version;
     }
 
@@ -566,7 +655,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     Sessions.Changed.Connect(event => {
         if (!catalog) return;
-        const session = Sessions.Get(event.id);
+        const session = Sessions.Get(event.id, event.serverId);
         if (!session) return;
         const key = session_key(session);
         const item = catalog.sessions.get(key);
@@ -746,7 +835,7 @@ module.exports = plugin.defineWindow((ctx) => {
             catalog = null;
             revision.Fire();
         }
-        function session_row({ session, key, anchor, status, depth, children, summary, stems, last, pin_rank }) {
+        function session_row({ session, key, anchor, status, hyper, depth, children, summary, stems, last, pin_rank }) {
             const title = session.title || I18n.T("session.new");
             const origin = entry(tree, key);
             const working_agent = session.parentId && !origin.fork_of && status === "busy";
@@ -757,7 +846,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 ...(summary.waiting ? [I18n.T(STATUS[summary.waiting])] : []),
                 ...(summary.unread ? [I18n.T(STATUS.unread)] : []),
             ] : [];
-            const label = [title, ...(pin_rank ? [I18n.T("session.pinned")] : []), ...(status ? [I18n.T(STATUS[status])] : []), ...details].join(" · ");
+            const task = hyper && (!session.parentId || origin.fork_of) ? hyper : null;
+            const label = [title, ...(task ? [hyper_hint(task)] : []), ...(pin_rank ? [I18n.T("session.pinned")] : []), ...(status ? [I18n.T(STATUS[status])] : []), ...details].join(" · ");
             const original = origin.fork_of && sessions.get(origin.fork_of);
             const parent_hint = original ? "\n" + I18n.T("nest.source", { name: original.session.title || original.session.id }) : "";
             const source = origin.preview ? "\n" + I18n.T(origin.message ? "fork.after" : "fork.preview", { text: origin.preview }) : "";
@@ -795,6 +885,9 @@ module.exports = plugin.defineWindow((ctx) => {
                     ...(summary.waiting ? [indicator(summary.waiting)] : []),
                     ...(summary.unread ? [indicator("unread")] : []),
                 ])] : []),
+                ...(task && !compact ? [ui.text(I18n.T("hyper.phase." + task.status), {
+                    size: 10, color: "text-muted", shrink: true, minW: 0, fadeOut: true,
+                })] : []),
                 ...(compact && details.length && !status ? [indicator(summary.waiting || (summary.unread ? "unread" : "busy"))] : []),
                 ...(status ? [ui.row({ key: "status", layout: true, align: "center" }, [
                     working_agent ? ui.box({ key: "working-agent", w: 16, h: 16, loop: view.reducedMotion ? undefined : "blink:1.6:0.75" }, [
